@@ -760,3 +760,194 @@ fn live_odd_dimension_video_converts_to_mp4_mkv_and_mov() {
     };
     assert!(outputs[0].exists());
 }
+
+#[test]
+fn cli_dry_run_out_dir_does_not_create_directory() {
+    let dir = TempWorkDir::new("dry_run_outdir");
+    let src = dir.path().join("sample.json");
+    fs::write(&src, "{\"ok\": true}\n").unwrap();
+
+    let missing_root = dir.path().join("should-not-exist");
+    let nested_out = missing_root.join("nested");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    let out = Command::new(bin)
+        .args(["--dry-run", "--out-dir"])
+        .arg(&nested_out)
+        .arg("yaml")
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !missing_root.exists(),
+        "--dry-run must not create --out-dir {}",
+        missing_root.display()
+    );
+}
+
+#[test]
+fn live_pdf_imagemagick_fallback_renders_multipage_in_order() {
+    let backends = Backends::probe();
+    let Some(magick) = backends.image_tool() else {
+        return;
+    };
+    let dir = TempWorkDir::new("pdf_magick_fallback");
+    let pdf = dir.path().join("multi.pdf");
+
+    // Generate a 2-page PDF. Skip cleanly if ImageMagick's distro policy blocks PDF coding.
+    let create = Command::new(magick)
+        .args(["-size", "64x64", "xc:red", "-size", "64x64", "xc:blue"])
+        .arg(&pdf)
+        .output()
+        .unwrap();
+    if !create.status.success() {
+        let stderr = String::from_utf8_lossy(&create.stderr).to_ascii_lowercase();
+        if stderr.contains("security policy") || stderr.contains("not authorized") {
+            return;
+        }
+        panic!("failed to create 2-page test PDF: {stderr}");
+    }
+
+    let mut fallback_backends = backends.clone();
+    fallback_backends.pdftoppm = None;
+    let opts = ConvertOptions::default();
+
+    match convert_file(&pdf, Format::Png, &fallback_backends, &opts) {
+        Ok(Outcome::Converted {
+            outputs, backend, ..
+        }) => {
+            assert!(
+                matches!(backend.as_str(), "magick" | "convert"),
+                "unexpected backend: {backend}"
+            );
+            assert_eq!(outputs.len(), 2);
+            assert_eq!(outputs[0].file_name().unwrap(), "multi-page-1.png");
+            assert_eq!(outputs[1].file_name().unwrap(), "multi-page-2.png");
+            assert_eq!(detect_format(&outputs[0]), Some(Format::Png));
+            assert_eq!(detect_format(&outputs[1]), Some(Format::Png));
+        }
+        Ok(other) => panic!("expected Converted outcome, got {other:?}"),
+        Err(e) => {
+            let lower = e.to_ascii_lowercase();
+            if lower.contains("security policy") || lower.contains("not authorized") {
+                return;
+            }
+            panic!("ImageMagick PDF fallback failed: {e}");
+        }
+    }
+}
+
+#[test]
+fn live_archive_rejects_symlinks_and_repacks_special_filenames() {
+    let backends = Backends::probe();
+    let Some(tar) = backends.tar.as_deref().or(backends.bsdtar.as_deref()) else {
+        return;
+    };
+    let dir = TempWorkDir::new("arc_hardening");
+    let opts = ConvertOptions::default();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let evil_src = dir.path().join("evil_payload");
+        fs::create_dir_all(&evil_src).unwrap();
+        fs::write(evil_src.join("ok.txt"), "hello\n").unwrap();
+        symlink("/etc/passwd", evil_src.join("leak.txt")).unwrap();
+
+        let evil_tgz = dir.path().join("evil.tar.gz");
+        let st = Command::new(tar)
+            .current_dir(&evil_src)
+            .args(["-czf"])
+            .arg(&evil_tgz)
+            .args(["--", "./ok.txt", "./leak.txt"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let err = convert_file(&evil_tgz, Format::Tar, &backends, &opts).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(!dir.path().join("evil.tar").exists());
+    }
+
+    // Archive containing filenames starting with '-' and '@' must repack cleanly.
+    let special_src = dir.path().join("special_payload");
+    fs::create_dir_all(&special_src).unwrap();
+    fs::write(special_src.join("normal.txt"), "normal\n").unwrap();
+    fs::write(special_src.join("-dash.txt"), "dash\n").unwrap();
+    fs::write(special_src.join("@at.txt"), "at\n").unwrap();
+
+    let special_tgz = dir.path().join("special.tar.gz");
+    let st = Command::new(tar)
+        .current_dir(&special_src)
+        .args(["-czf"])
+        .arg(&special_tgz)
+        .args(["--", "./normal.txt", "./-dash.txt", "./@at.txt"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let Outcome::Converted {
+        outputs: tar_outs, ..
+    } = convert_file(&special_tgz, Format::Tar, &backends, &opts).unwrap()
+    else {
+        panic!("expected tar.gz -> tar");
+    };
+    assert!(fs::metadata(&tar_outs[0]).unwrap().len() > 0);
+
+    if backends.zip.is_some() || backends.bsdtar.is_some() || backends.seven_z.is_some() {
+        let Outcome::Converted {
+            outputs: zip_outs, ..
+        } = convert_file(&special_tgz, Format::Zip, &backends, &opts).unwrap()
+        else {
+            panic!("expected tar.gz -> zip");
+        };
+        assert_eq!(detect_format(&zip_outs[0]), Some(Format::Zip));
+    }
+
+    if backends.seven_z.is_some() {
+        let Outcome::Converted {
+            outputs: sz_outs, ..
+        } = convert_file(&special_tgz, Format::SevenZ, &backends, &opts).unwrap()
+        else {
+            panic!("expected tar.gz -> 7z");
+        };
+        assert_eq!(detect_format(&sz_outs[0]), Some(Format::SevenZ));
+    }
+}
+
+#[test]
+fn live_leading_dash_relative_image_via_cli() {
+    let backends = Backends::probe();
+    let Some(magick) = backends.image_tool() else {
+        return;
+    };
+    let dir = TempWorkDir::new("dash_img");
+    let dash_png = dir.path().join("-leading-dash.png");
+
+    let st = Command::new(magick)
+        .args(["-size", "32x32", "xc:navy"])
+        .arg(&dash_png)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let bin = env!("CARGO_BIN_EXE_convto");
+    let out = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["jpg", "--", "-leading-dash.png"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dash_jpg = dir.path().join("-leading-dash.jpg");
+    assert!(dash_jpg.exists());
+    assert_eq!(detect_format(&dash_jpg), Some(Format::Jpg));
+}
