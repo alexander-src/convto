@@ -109,10 +109,23 @@ pub fn pick_destination(
     out_dir: Option<&Path>,
     overwrite: bool,
 ) -> Result<PathBuf, String> {
+    pick_destination_inner(src, target, out_dir, overwrite, true)
+}
+
+fn pick_destination_inner(
+    src: &Path,
+    target: Format,
+    out_dir: Option<&Path>,
+    overwrite: bool,
+    create_dir: bool,
+) -> Result<PathBuf, String> {
     let dir = match out_dir {
         Some(d) => {
-            fs::create_dir_all(d)
-                .map_err(|e| format!("Failed to create output directory {}: {e}", d.display()))?;
+            if create_dir {
+                fs::create_dir_all(d).map_err(|e| {
+                    format!("Failed to create output directory {}: {e}", d.display())
+                })?;
+            }
             d.to_path_buf()
         }
         None => src
@@ -204,13 +217,19 @@ pub fn convert_file(
         ));
     }
 
-    let dest = pick_destination(src, target, opts.out_dir.as_deref(), opts.overwrite)?;
+    let backend_label = planned_backend_name(src_fmt, target, backends)?;
+    let dest = pick_destination_inner(
+        src,
+        target,
+        opts.out_dir.as_deref(),
+        opts.overwrite,
+        !opts.dry_run,
+    )?;
     let out_dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let backend_label = planned_backend_name(src_fmt, target, backends)?;
     if opts.dry_run {
         return Ok(Outcome::DryRun {
             source: src.to_path_buf(),
@@ -305,10 +324,18 @@ fn planned_backend_name(
             }
         }
         (Family::Pdf, Family::Image) => {
+            if target == Format::Webp && backends.image_tool().is_none() {
+                return Err(
+                    "PDF to WebP conversion requires ImageMagick ('magick' or 'convert')"
+                        .to_string(),
+                );
+            }
             if backends.pdftoppm.is_some() {
                 Ok("pdftoppm".to_string())
-            } else if backends.image_tool().is_some() {
+            } else if backends.magick.is_some() {
                 Ok("magick".to_string())
+            } else if backends.convert.is_some() {
+                Ok("convert".to_string())
             } else {
                 Err(
                     "PDF to image conversion requires 'pdftoppm' (poppler) or ImageMagick"
@@ -366,10 +393,16 @@ fn convert_image_file(
     let tmp = TempFileGuard::new(out_dir, target.ext());
 
     // Prefer native librsvg for crisp SVG -> PNG rendering when installed.
+    let safe_src = normalize_tool_path(src);
+    let safe_tmp = normalize_tool_path(tmp.path());
     if src_fmt == Format::Svg && target == Format::Png {
         if let Some(rsvg) = &backends.rsvg_convert {
             let mut cmd = Command::new(rsvg);
-            cmd.arg("-f").arg("png").arg("-o").arg(tmp.path()).arg(src);
+            cmd.arg("-f")
+                .arg("png")
+                .arg("-o")
+                .arg(&safe_tmp)
+                .arg(&safe_src);
             run_checked(&mut cmd, "rsvg-convert")?;
             return tmp.commit(dest);
         }
@@ -387,7 +420,7 @@ fn convert_image_file(
             .arg("192");
     }
 
-    cmd.arg(src);
+    cmd.arg(&safe_src);
 
     // Flatten animated GIF to frame 0 when targeting a static format, without using `[0]`
     // in the filename (which would break on literal brackets in filenames).
@@ -423,7 +456,7 @@ fn convert_image_file(
         cmd.arg("-quality").arg(clamped.to_string());
     }
 
-    cmd.arg(tmp.path());
+    cmd.arg(&safe_tmp);
     run_checked(&mut cmd, "magick")?;
     tmp.commit(dest)
 }
@@ -447,7 +480,7 @@ fn convert_media_file(
         .arg("error")
         .arg("-y")
         .arg("-i")
-        .arg(src);
+        .arg(normalize_tool_path(src));
 
     match target {
         Format::Mp3 => {
@@ -583,7 +616,7 @@ fn convert_media_file(
         _ => return Err(format!("Unsupported ffmpeg target format: {target}")),
     }
 
-    cmd.arg(tmp.path());
+    cmd.arg(normalize_tool_path(tmp.path()));
     run_checked(&mut cmd, "ffmpeg")?;
     tmp.commit(dest)
 }
@@ -596,6 +629,7 @@ fn convert_pdf_file(
     backends: &Backends,
     opts: &ConvertOptions,
 ) -> Result<Vec<PathBuf>, String> {
+    let safe_src = normalize_tool_path(src);
     if target == Format::Txt {
         let pdftotext = backends
             .pdftotext
@@ -603,37 +637,72 @@ fn convert_pdf_file(
             .ok_or_else(|| "PDF to text requires 'pdftotext' (poppler)".to_string())?;
         let tmp = TempFileGuard::new(out_dir, "txt");
         let mut cmd = Command::new(pdftotext);
-        cmd.arg(src).arg(tmp.path());
+        cmd.arg(&safe_src).arg(normalize_tool_path(tmp.path()));
         run_checked(&mut cmd, "pdftotext")?;
         tmp.commit(dest)?;
         return Ok(vec![dest.to_path_buf()]);
     }
 
-    let pdftoppm = backends
-        .pdftoppm
-        .as_deref()
-        .ok_or_else(|| "PDF to image requires 'pdftoppm' (poppler)".to_string())?;
-    let stage = TempDirGuard::create(out_dir)?;
-    let prefix = stage.path().join("page");
-    let mut cmd = Command::new(pdftoppm);
-    match target {
-        Format::Png | Format::Webp => {
-            cmd.arg("-png");
-        }
-        Format::Jpg => {
-            cmd.arg("-jpeg");
-        }
-        _ => return Err(format!("Unsupported PDF target: {target}")),
+    if !matches!(target, Format::Png | Format::Jpg | Format::Webp) {
+        return Err(format!("Unsupported PDF target: {target}"));
     }
-    cmd.arg("-r").arg("200").arg(src).arg(&prefix);
-    run_checked(&mut cmd, "pdftoppm")?;
+    if target == Format::Webp && backends.image_tool().is_none() {
+        return Err(
+            "PDF to WebP conversion requires ImageMagick ('magick' or 'convert')".to_string(),
+        );
+    }
+
+    let stage = TempDirGuard::create(out_dir)?;
+    if let Some(pdftoppm) = backends.pdftoppm.as_deref() {
+        let prefix = stage.path().join("page");
+        let mut cmd = Command::new(pdftoppm);
+        match target {
+            Format::Png | Format::Webp => {
+                cmd.arg("-png");
+            }
+            Format::Jpg => {
+                cmd.arg("-jpeg");
+            }
+            _ => unreachable!(),
+        }
+        cmd.arg("-r")
+            .arg("200")
+            .arg(&safe_src)
+            .arg(normalize_tool_path(&prefix));
+        run_checked(&mut cmd, "pdftoppm")?;
+    } else if let Some(tool) = backends.image_tool() {
+        let stage_ext = match target {
+            Format::Png | Format::Webp => "png",
+            Format::Jpg => "jpg",
+            _ => unreachable!(),
+        };
+        let stage_out = stage.path().join(format!("page.{stage_ext}"));
+        let mut cmd = Command::new(tool);
+        cmd.arg("-density").arg("200").arg(&safe_src);
+        if target == Format::Jpg {
+            cmd.arg("-background")
+                .arg("white")
+                .arg("-alpha")
+                .arg("remove")
+                .arg("-alpha")
+                .arg("off");
+            let q = opts.quality.unwrap_or(88).clamp(1, 100);
+            cmd.arg("-quality").arg(q.to_string());
+        }
+        cmd.arg(normalize_tool_path(&stage_out));
+        run_checked(&mut cmd, "magick")?;
+    } else {
+        return Err(
+            "PDF to image conversion requires 'pdftoppm' (poppler) or ImageMagick".to_string(),
+        );
+    }
 
     let mut pages: Vec<PathBuf> = fs::read_dir(stage.path())
         .map_err(|e| format!("Failed to read rendered PDF pages: {e}"))?
         .filter_map(|e| e.ok().map(|x| x.path()))
         .filter(|p| p.is_file())
         .collect();
-    pages.sort();
+    sort_rendered_pages(&mut pages);
 
     if pages.is_empty() {
         return Err(format!("No pages rendered from {}", src.display()));
@@ -683,6 +752,7 @@ fn convert_archive_file(
 ) -> Result<(), String> {
     let stage = TempDirGuard::create(out_dir)?;
     extract_archive_safely(src, src_fmt, stage.path(), backends)?;
+    reject_symlinks_in_dir(stage.path())?;
 
     let entries: Vec<String> = fs::read_dir(stage.path())
         .map_err(|e| format!("Failed to list extracted archive contents: {e}"))?
@@ -704,6 +774,8 @@ fn extract_archive_safely(
     stage_dir: &Path,
     backends: &Backends,
 ) -> Result<(), String> {
+    let safe_src = normalize_tool_path(src);
+    let safe_stage = normalize_tool_path(stage_dir);
     match src_fmt {
         Format::Tar | Format::TarGz | Format::TarZst | Format::TarXz | Format::TarBz2 => {
             let tar = backends
@@ -711,24 +783,24 @@ fn extract_archive_safely(
                 .as_deref()
                 .or(backends.bsdtar.as_deref())
                 .ok_or_else(|| "Extracting tar archives requires 'tar' or 'bsdtar'".to_string())?;
-            let list = run_capture(Command::new(tar).arg("-tf").arg(src), "tar")?;
+            let list = run_capture(Command::new(tar).arg("-tf").arg(&safe_src), "tar")?;
             validate_member_paths(&list)?;
             let mut cmd = Command::new(tar);
-            cmd.arg("-xf").arg(src).arg("-C").arg(stage_dir);
+            cmd.arg("-xf").arg(&safe_src).arg("-C").arg(&safe_stage);
             run_checked(&mut cmd, "tar")
         }
         Format::Zip => {
             if let Some(bsdtar) = &backends.bsdtar {
-                let list = run_capture(Command::new(bsdtar).arg("-tf").arg(src), "bsdtar")?;
+                let list = run_capture(Command::new(bsdtar).arg("-tf").arg(&safe_src), "bsdtar")?;
                 validate_member_paths(&list)?;
                 let mut cmd = Command::new(bsdtar);
-                cmd.arg("-xf").arg(src).arg("-C").arg(stage_dir);
+                cmd.arg("-xf").arg(&safe_src).arg("-C").arg(&safe_stage);
                 run_checked(&mut cmd, "bsdtar")
             } else if let Some(unzip) = &backends.unzip {
-                let list = run_capture(Command::new(unzip).args(["-Z1"]).arg(src), "unzip")?;
+                let list = run_capture(Command::new(unzip).args(["-Z1"]).arg(&safe_src), "unzip")?;
                 validate_member_paths(&list)?;
                 let mut cmd = Command::new(unzip);
-                cmd.args(["-qq"]).arg(src).arg("-d").arg(stage_dir);
+                cmd.args(["-qq"]).arg(&safe_src).arg("-d").arg(&safe_stage);
                 run_checked(&mut cmd, "unzip")
             } else if let Some(seven_z) = &backends.seven_z {
                 extract_with_7z(seven_z, src, stage_dir)
@@ -747,10 +819,12 @@ fn extract_archive_safely(
             if let Some(seven_z) = &backends.seven_z {
                 extract_with_7z(seven_z, src, stage_dir)
             } else if let Some(unrar) = &backends.unrar {
-                let list = run_capture(Command::new(unrar).arg("lb").arg(src), "unrar")?;
+                let list = run_capture(Command::new(unrar).arg("lb").arg(&safe_src), "unrar")?;
                 validate_member_paths(&list)?;
                 let mut cmd = Command::new(unrar);
-                cmd.args(["x", "-inul", "-y"]).arg(src).arg(stage_dir);
+                cmd.args(["x", "-inul", "-y"])
+                    .arg(&safe_src)
+                    .arg(&safe_stage);
                 run_checked(&mut cmd, "unrar")
             } else {
                 Err("Extracting RAR archives requires '7z' or 'unrar'".to_string())
@@ -761,11 +835,21 @@ fn extract_archive_safely(
 }
 
 fn extract_with_7z(seven_z: &Path, src: &Path, stage_dir: &Path) -> Result<(), String> {
-    let listing = run_capture(Command::new(seven_z).args(["l", "-slt"]).arg(src), "7z")?;
+    let safe_src = if !src.is_absolute() && src.to_string_lossy().starts_with('@') {
+        Path::new(".").join(src)
+    } else {
+        normalize_tool_path(src)
+    };
+    let listing = run_capture(
+        Command::new(seven_z)
+            .args(["l", "-slt", "--"])
+            .arg(&safe_src),
+        "7z",
+    )?;
     let mut paths = String::new();
     for line in listing.lines() {
         if let Some(p) = line.strip_prefix("Path = ") {
-            if p != src.to_string_lossy() {
+            if p != src.to_string_lossy() && p != safe_src.to_string_lossy() {
                 paths.push_str(p);
                 paths.push('\n');
             }
@@ -775,8 +859,56 @@ fn extract_with_7z(seven_z: &Path, src: &Path, stage_dir: &Path) -> Result<(), S
     let mut out_arg = std::ffi::OsString::from("-o");
     out_arg.push(stage_dir.as_os_str());
     let mut cmd = Command::new(seven_z);
-    cmd.args(["x", "-y", "-bd"]).arg(out_arg).arg(src);
+    cmd.args(["x", "-y", "-bd"])
+        .arg(out_arg)
+        .arg("--")
+        .arg(&safe_src);
     run_checked(&mut cmd, "7z")
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let stripped = path.trim_start_matches("./");
+    let b = stripped.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn reject_symlinks_in_dir(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "Failed to inspect extracted directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "Failed to inspect entry in extracted directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                format!(
+                    "Failed to inspect extracted archive entry {}: {e}",
+                    path.display()
+                )
+            })?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                return Err(format!(
+                    "Refusing unsafe symlink in archive: {}",
+                    rel.display()
+                ));
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_member_paths(listing: &str) -> Result<(), String> {
@@ -786,6 +918,11 @@ pub fn validate_member_paths(listing: &str) -> Result<(), String> {
             continue;
         }
         let normalized = entry.replace('\\', "/");
+        if has_windows_drive_prefix(&normalized) {
+            return Err(format!(
+                "Refusing unsafe archive drive-letter path: {entry}"
+            ));
+        }
         let path = Path::new(&normalized);
         if path.is_absolute() {
             return Err(format!("Refusing unsafe absolute archive path: {entry}"));
@@ -816,28 +953,39 @@ fn pack_archive(
             .map_err(|e| format!("Failed to read cwd: {e}"))?
             .join(out_path)
     };
+    let safe_entries: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            if entry.starts_with("./") {
+                entry.clone()
+            } else {
+                format!("./{entry}")
+            }
+        })
+        .collect();
     match target {
         Format::Zip => {
             if let Some(zip) = &backends.zip {
                 let mut cmd = Command::new(zip);
                 cmd.current_dir(stage_dir)
-                    .args(["-rq"])
+                    .args(["-rq", "--"])
                     .arg(&abs_out)
-                    .args(entries);
+                    .args(&safe_entries);
                 run_checked(&mut cmd, "zip")
             } else if let Some(bsdtar) = &backends.bsdtar {
                 let mut cmd = Command::new(bsdtar);
                 cmd.current_dir(stage_dir)
                     .args(["--format", "zip", "-cf"])
                     .arg(&abs_out)
-                    .args(entries);
+                    .arg("--")
+                    .args(&safe_entries);
                 run_checked(&mut cmd, "bsdtar")
             } else if let Some(seven_z) = &backends.seven_z {
                 let mut cmd = Command::new(seven_z);
                 cmd.current_dir(stage_dir)
-                    .args(["a", "-tzip", "-bd", "-y"])
+                    .args(["a", "-tzip", "-bd", "-y", "--"])
                     .arg(&abs_out)
-                    .args(entries);
+                    .args(&safe_entries);
                 run_checked(&mut cmd, "7z")
             } else {
                 Err("Creating ZIP archives requires 'zip', 'bsdtar', or '7z'".to_string())
@@ -850,9 +998,9 @@ fn pack_archive(
                 .ok_or_else(|| "Creating 7z archives requires '7z'".to_string())?;
             let mut cmd = Command::new(seven_z);
             cmd.current_dir(stage_dir)
-                .args(["a", "-t7z", "-bd", "-y"])
+                .args(["a", "-t7z", "-bd", "-y", "--"])
                 .arg(&abs_out)
-                .args(entries);
+                .args(&safe_entries);
             run_checked(&mut cmd, "7z")
         }
         Format::Tar | Format::TarGz | Format::TarZst | Format::TarXz | Format::TarBz2 => {
@@ -881,7 +1029,7 @@ fn pack_archive(
                 }
                 _ => unreachable!(),
             }
-            cmd.arg(&abs_out).args(entries);
+            cmd.arg(&abs_out).arg("--").args(&safe_entries);
             run_checked(&mut cmd, "tar")
         }
         _ => Err(format!("Cannot pack archive target: {target}")),
@@ -903,7 +1051,9 @@ fn convert_document_file(
     if let Some(pandoc) = &backends.pandoc {
         let tmp = TempFileGuard::new(out_dir, target.ext());
         let mut cmd = Command::new(pandoc);
-        cmd.arg(src).arg("-o").arg(tmp.path());
+        cmd.arg(normalize_tool_path(src))
+            .arg("-o")
+            .arg(normalize_tool_path(tmp.path()));
         run_checked(&mut cmd, "pandoc")?;
         return tmp.commit(dest);
     }
@@ -925,8 +1075,8 @@ fn convert_with_libreoffice(
     cmd.args(["--headless", "--convert-to"])
         .arg(target.ext())
         .arg("--outdir")
-        .arg(stage.path())
-        .arg(src);
+        .arg(normalize_tool_path(stage.path()))
+        .arg(normalize_tool_path(src));
     run_checked(&mut cmd, "libreoffice")?;
     let expected_ext = OsStr::new(target.ext());
     let produced = fs::read_dir(stage.path())
@@ -941,6 +1091,62 @@ fn convert_with_libreoffice(
             dest.display()
         )
     })
+}
+
+fn normalize_tool_path(path: &Path) -> PathBuf {
+    if !path.is_absolute() && path.to_string_lossy().starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut ia, mut ib) = (0, 0);
+    while ia < ab.len() && ib < bb.len() {
+        if ab[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
+            let a_start = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let b_start = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let a_trim = &ab[a_start..ia];
+            let b_trim = &bb[b_start..ib];
+            let a_nz = a_trim
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b"0"[..], |p| &a_trim[p..]);
+            let b_nz = b_trim
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b"0"[..], |p| &b_trim[p..]);
+            let ord = a_nz.len().cmp(&b_nz.len()).then_with(|| a_nz.cmp(b_nz));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ab[ia].cmp(&bb[ib]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+    (ab.len() - ia).cmp(&(bb.len() - ib)).then_with(|| a.cmp(b))
+}
+
+fn sort_rendered_pages(pages: &mut [PathBuf]) {
+    pages.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        natural_cmp(an, bn).then_with(|| a.cmp(b))
+    });
 }
 
 fn run_checked(cmd: &mut Command, tool: &str) -> Result<(), String> {
@@ -979,12 +1185,258 @@ fn run_capture(cmd: &mut Command, tool: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    fn empty_backends() -> Backends {
+        Backends {
+            magick: None,
+            convert: None,
+            ffmpeg: None,
+            ffprobe: None,
+            rsvg_convert: None,
+            pdftoppm: None,
+            pdftotext: None,
+            gs: None,
+            pngquant: None,
+            jpegoptim: None,
+            tar: None,
+            bsdtar: None,
+            seven_z: None,
+            zip: None,
+            unzip: None,
+            unrar: None,
+            zstd: None,
+            gzip: None,
+            bzip2: None,
+            xz: None,
+            pandoc: None,
+            libreoffice: None,
+            notify_send: None,
+            kbuildsycoca6: None,
+            kbuildsycoca5: None,
+            python3: None,
+            kdialog: None,
+            zenity: None,
+        }
+    }
+
     #[test]
     fn rejects_zip_slip_paths() {
-        assert!(validate_member_paths("dir/file.txt\nsub/a.png\n").is_ok());
+        assert!(validate_member_paths("dir/file.txt\nsub/a.png\n./normal.txt\n").is_ok());
+        assert!(validate_member_paths("dir/12:30.txt\n.hidden:1\n").is_ok());
         assert!(validate_member_paths("../evil.sh\n").is_err());
         assert!(validate_member_paths("a/../../etc/passwd\n").is_err());
         assert!(validate_member_paths("/etc/passwd\n").is_err());
         assert!(validate_member_paths("..\\windows\\evil\n").is_err());
+        // Windows drive-letter prefixes must be rejected on Linux/macOS too.
+        assert!(validate_member_paths("C:\\Windows\\System32\\evil.dll\n").is_err());
+        assert!(validate_member_paths("C:/evil.txt\n").is_err());
+        assert!(validate_member_paths("c:drive-relative.txt\n").is_err());
+        assert!(validate_member_paths("./D:/evil.txt\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_in_staging_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDirGuard::create(&std::env::temp_dir()).unwrap();
+        let nested = root.path().join("sub/deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("ok.txt"), "safe").unwrap();
+        assert!(reject_symlinks_in_dir(root.path()).is_ok());
+
+        // Nested dangling file symlink.
+        let bad_link = nested.join("leak.txt");
+        symlink("/etc/passwd", &bad_link).unwrap();
+        let err = reject_symlinks_in_dir(root.path()).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        fs::remove_file(&bad_link).unwrap();
+
+        // Top-level directory symlink pointing outside staging dir.
+        let bad_dir_link = root.path().join("escape_dir");
+        symlink("/tmp", &bad_dir_link).unwrap();
+        let err = reject_symlinks_in_dir(root.path()).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn dry_run_does_not_create_out_dir() {
+        let root = TempDirGuard::create(&std::env::temp_dir()).unwrap();
+        let src = root.path().join("config.json");
+        fs::write(&src, "{\"ok\": true}\n").unwrap();
+
+        let target_dir = root.path().join("never-created/nested");
+        let backends = empty_backends();
+        let opts = ConvertOptions {
+            dry_run: true,
+            out_dir: Some(target_dir.clone()),
+            ..Default::default()
+        };
+
+        let Outcome::DryRun {
+            destination,
+            backend,
+            ..
+        } = convert_file(&src, Format::Yaml, &backends, &opts).unwrap()
+        else {
+            panic!("expected DryRun outcome");
+        };
+        assert_eq!(destination, target_dir.join("config.yaml"));
+        assert_eq!(backend, "builtin");
+        assert!(
+            !root.path().join("never-created").exists(),
+            "dry-run must not create --out-dir"
+        );
+
+        // Without dry_run, the directory is created and the output is written.
+        let real_opts = ConvertOptions {
+            dry_run: false,
+            out_dir: Some(target_dir.clone()),
+            ..Default::default()
+        };
+        let Outcome::Converted { outputs, .. } =
+            convert_file(&src, Format::Yaml, &backends, &real_opts).unwrap()
+        else {
+            panic!("expected Converted outcome");
+        };
+        assert_eq!(outputs, vec![target_dir.join("config.yaml")]);
+        assert!(target_dir.join("config.yaml").exists());
+    }
+
+    #[test]
+    fn natural_sorts_rendered_pdf_pages() {
+        let mut pages: Vec<PathBuf> = [
+            "page-10.png",
+            "page-2.png",
+            "page-1.png",
+            "page-9.png",
+            "page-0.png",
+            "page-11.png",
+            "page-100.png",
+            "page-20.png",
+        ]
+        .into_iter()
+        .map(|name| PathBuf::from("/tmp/stage").join(name))
+        .collect();
+
+        sort_rendered_pages(&mut pages);
+        let names: Vec<&str> = pages
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "page-0.png",
+                "page-1.png",
+                "page-2.png",
+                "page-9.png",
+                "page-10.png",
+                "page-11.png",
+                "page-20.png",
+                "page-100.png",
+            ]
+        );
+
+        // Leading-zero and trailing-token ordering edge cases.
+        let mut padded: Vec<PathBuf> = ["page-10.png", "page-02.png", "page-01.png", "page-2.png"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        sort_rendered_pages(&mut padded);
+        let padded_names: Vec<&str> = padded.iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(
+            padded_names,
+            vec!["page-01.png", "page-02.png", "page-2.png", "page-10.png"]
+        );
+        assert_eq!(natural_cmp("a0001", "a1x"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn planned_backend_name_pdf_and_webp_matrix() {
+        let none = empty_backends();
+        assert!(planned_backend_name(Format::Pdf, Format::Png, &none).is_err());
+        assert!(planned_backend_name(Format::Pdf, Format::Jpg, &none).is_err());
+        assert!(planned_backend_name(Format::Pdf, Format::Webp, &none).is_err());
+        assert!(planned_backend_name(Format::Pdf, Format::Txt, &none).is_err());
+
+        // Only pdftoppm: PNG and JPG work, but WebP requires ImageMagick.
+        let mut only_ppm = empty_backends();
+        only_ppm.pdftoppm = Some(PathBuf::from("/usr/bin/pdftoppm"));
+        assert_eq!(
+            planned_backend_name(Format::Pdf, Format::Png, &only_ppm).unwrap(),
+            "pdftoppm"
+        );
+        assert_eq!(
+            planned_backend_name(Format::Pdf, Format::Jpg, &only_ppm).unwrap(),
+            "pdftoppm"
+        );
+        assert!(planned_backend_name(Format::Pdf, Format::Webp, &only_ppm).is_err());
+
+        // pdftoppm + magick: all three image targets use pdftoppm (with ImageMagick for WebP).
+        let mut ppm_and_magick = only_ppm.clone();
+        ppm_and_magick.magick = Some(PathBuf::from("/usr/bin/magick"));
+        assert_eq!(
+            planned_backend_name(Format::Pdf, Format::Webp, &ppm_and_magick).unwrap(),
+            "pdftoppm"
+        );
+
+        // Only magick: PDF -> PNG/JPG/WebP fallback reports "magick".
+        let mut only_magick = empty_backends();
+        only_magick.magick = Some(PathBuf::from("/usr/bin/magick"));
+        for target in [Format::Png, Format::Jpg, Format::Webp] {
+            assert_eq!(
+                planned_backend_name(Format::Pdf, target, &only_magick).unwrap(),
+                "magick"
+            );
+        }
+
+        // Only legacy convert: PDF -> PNG/JPG/WebP fallback reports "convert".
+        let mut only_convert = empty_backends();
+        only_convert.convert = Some(PathBuf::from("/usr/bin/convert"));
+        for target in [Format::Png, Format::Jpg, Format::Webp] {
+            assert_eq!(
+                planned_backend_name(Format::Pdf, target, &only_convert).unwrap(),
+                "convert"
+            );
+        }
+
+        let mut only_txt = empty_backends();
+        only_txt.pdftotext = Some(PathBuf::from("/usr/bin/pdftotext"));
+        assert_eq!(
+            planned_backend_name(Format::Pdf, Format::Txt, &only_txt).unwrap(),
+            "pdftotext"
+        );
+    }
+
+    #[test]
+    fn normalizes_leading_dash_relative_paths() {
+        assert_eq!(
+            normalize_tool_path(Path::new("-input.png")),
+            PathBuf::from("./-input.png")
+        );
+        assert_eq!(
+            normalize_tool_path(Path::new("--evil.pdf")),
+            PathBuf::from("./--evil.pdf")
+        );
+        assert_eq!(
+            normalize_tool_path(Path::new("-dir/clip.mp4")),
+            PathBuf::from("./-dir/clip.mp4")
+        );
+        assert_eq!(
+            normalize_tool_path(Path::new("./-input.png")),
+            PathBuf::from("./-input.png")
+        );
+        assert_eq!(
+            normalize_tool_path(Path::new("sub/-input.png")),
+            PathBuf::from("sub/-input.png")
+        );
+        assert_eq!(
+            normalize_tool_path(Path::new("/tmp/-input.png")),
+            PathBuf::from("/tmp/-input.png")
+        );
+        assert_eq!(
+            normalize_tool_path(Path::new("normal.png")),
+            PathBuf::from("normal.png")
+        );
     }
 }
