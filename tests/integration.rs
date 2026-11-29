@@ -951,3 +951,97 @@ fn live_leading_dash_relative_image_via_cli() {
     assert!(dash_jpg.exists());
     assert_eq!(detect_format(&dash_jpg), Some(Format::Jpg));
 }
+
+#[test]
+fn cli_shrink_dry_run_out_dir_is_side_effect_free() {
+    let dir = TempWorkDir::new("shrink_dry_run_outdir");
+    let src = dir.path().join("photo.png");
+    fs::write(&src, b"\x89PNG\r\n\x1a\n1234567890").unwrap();
+
+    let missing_root = dir.path().join("never-created");
+    let nested_out = missing_root.join("nested");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    let out = Command::new(bin)
+        .args(["shrink", "--dry-run", "--out-dir"])
+        .arg(&nested_out)
+        .args(["--quality", "80"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[dry-run]"), "stdout: {stdout}");
+    assert!(
+        !missing_root.exists(),
+        "shrink --dry-run must not create --out-dir"
+    );
+}
+
+#[test]
+fn live_shrink_same_dir_guard_and_tiny_target_best_effort() {
+    let backends = Backends::probe();
+    let Some(magick) = backends.image_tool() else {
+        return;
+    };
+    let dir = TempWorkDir::new("shrink_guard_tiny");
+    let src = dir.path().join("photo.jpg");
+
+    let st = Command::new(magick)
+        .args([
+            "-size", "320x240", "xc:gray", "+noise", "Random", "-quality", "98",
+        ])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let orig_bytes = fs::read(&src).unwrap();
+
+    // Pointing --out-dir at the same directory via a different lexical path with overwrite=true
+    // and in_place=false must not clobber the source file.
+    let same_dir_opts = ShrinkOptions {
+        goal: ShrinkGoal::Quality(55),
+        overwrite: true,
+        in_place: false,
+        out_dir: Some(dir.path().join(".")),
+        ..Default::default()
+    };
+    let ShrinkOutcome::Shrunk {
+        output,
+        final_bytes,
+        ..
+    } = shrink_file(&src, &backends, &same_dir_opts).unwrap()
+    else {
+        panic!("expected JPEG to shrink");
+    };
+    assert_eq!(output.file_name().unwrap(), "photo (1).jpg");
+    assert!(final_bytes < orig_bytes.len() as u64);
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        orig_bytes,
+        "source file must remain untouched without --in-place"
+    );
+
+    // Very tight byte target should trigger downscaling and return a smaller best-effort result
+    // without panicking or discarding smaller scaled candidates.
+    let tiny_opts = ShrinkOptions {
+        goal: ShrinkGoal::TargetBytes(3_000),
+        ..Default::default()
+    };
+    let ShrinkOutcome::Shrunk {
+        final_bytes: tiny_bytes,
+        ..
+    } = shrink_file(&src, &backends, &tiny_opts).unwrap()
+    else {
+        panic!("expected tiny-target JPEG shrink to succeed");
+    };
+    assert!(
+        tiny_bytes < orig_bytes.len() as u64 / 4,
+        "expected substantial reduction for tiny target, got {tiny_bytes} vs {}",
+        orig_bytes.len()
+    );
+}
