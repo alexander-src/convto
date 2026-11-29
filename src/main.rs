@@ -20,10 +20,67 @@ use convto::shrink::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_JOBS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpTopic {
+    Global,
+    Convert,
+    Shrink,
+    Install,
+    Targets,
+    Formats,
+    Doctor,
+}
+
+#[derive(Debug)]
+enum CliAction {
+    Help(HelpTopic),
+    Version,
+    Formats {
+        json_output: bool,
+    },
+    Doctor {
+        json_output: bool,
+    },
+    Targets {
+        path: PathBuf,
+        json_output: bool,
+    },
+    Install {
+        desktop: DesktopTarget,
+        all_menus: bool,
+        custom_bin: Option<PathBuf>,
+    },
+    Uninstall {
+        desktop: DesktopTarget,
+    },
+    Shrink {
+        files: Vec<String>,
+        opts: ShrinkOptions,
+        launch_gui: bool,
+        jobs: Option<usize>,
+        notify: bool,
+        json_output: bool,
+    },
+    Convert {
+        target: String,
+        files: Vec<String>,
+        opts: ConvertOptions,
+        jobs: Option<usize>,
+        notify: bool,
+        json_output: bool,
+    },
+}
 
 fn print_usage() {
-    println!(
-        "convto {VERSION} - Linux right-click file converter, shrinker, and CLI\n\
+    print_help(HelpTopic::Global);
+}
+
+fn print_help(topic: HelpTopic) {
+    match topic {
+        HelpTopic::Global => println!(
+            "convto {VERSION} - Linux right-click file converter, shrinker, and CLI\n\
 \n\
 USAGE:\n\
   convto [OPTIONS] <target> <file>...\n\
@@ -34,6 +91,7 @@ USAGE:\n\
   convto doctor\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
+  convto help [convert|shrink|targets|formats|doctor|install]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -41,7 +99,7 @@ CONVERT OPTIONS:\n\
       --force            Re-encode even when input is already in the target format\n\
   -o, --out-dir <dir>    Write converted files into <dir>\n\
   -q, --quality <1-100>  Quality preset for lossy image formats (jpg, webp, avif, jxl)\n\
-  -j, --jobs <n>         Number of parallel worker threads\n\
+  -j, --jobs <1-128>     Number of parallel worker threads\n\
       --delete-source    Delete source file after a successful conversion\n\
       --dry-run          Show planned operations without modifying files\n\
       --json             Print machine-readable JSON output (convert, shrink, targets, formats, doctor)\n\
@@ -61,15 +119,522 @@ SHRINK OPTIONS:\n\
       --gui              Open the interactive Shrink & Optimize dialog (GTK4 / kdialog / zenity)\n\
       --json             Print newline-delimited JSON status records\n\
 \n\
+Value flags accept both `--flag value` and `--flag=value`. Pass `--` before filenames starting with `-`.\n\
+\n\
 EXAMPLES:\n\
   convto png photo.webp\n\
   convto mp3 video.mp4\n\
   convto yaml config.json\n\
-  convto shrink clip.mp4 --target-size 10MB\n\
-  convto shrink photo.png --percent 40 --to webp\n\
+  convto shrink clip.mp4 --target-size=10MB\n\
+  convto shrink photo.png --percent=40 --to=webp\n\
   convto shrink --gui photo.png clip.mp4\n\
   convto install"
-    );
+        ),
+        HelpTopic::Convert => println!(
+            "USAGE:\n\
+  convto [OPTIONS] <target> [--] <file>...\n\
+  convto [OPTIONS] to <target> [--] <file>...\n\
+\n\
+OPTIONS:\n\
+  -o, --out-dir <dir>    Write converted files into <dir>\n\
+  -q, --quality <1-100>  Lossy image quality (jpg, webp, avif, jxl)\n\
+  -j, --jobs <1-128>     Number of parallel worker threads\n\
+  -f, --overwrite        Overwrite existing destination files\n\
+      --force            Re-encode even when input is already in the target format\n\
+      --delete-source    Delete source file after a successful conversion\n\
+      --dry-run          Preview planned conversions without modifying files\n\
+      --json             Print newline-delimited JSON status records\n\
+  -n, --notify           Send desktop notification on completion"
+        ),
+        HelpTopic::Shrink => println!(
+            "USAGE:\n\
+  convto shrink [OPTIONS] [--] <file>...\n\
+\n\
+GOAL OPTIONS (choose at most one):\n\
+  -s, --target-size <sz> Fit under size at highest quality (e.g. 10MB, 500KB, 2.5MiB)\n\
+  -p, --percent <1-99>   Target percentage of original file size\n\
+  -q, --quality <1-100>  Direct perceptual quality level (default: 82)\n\
+      --lossless         Lossless metadata strip and recompression only\n\
+\n\
+OTHER OPTIONS:\n\
+      --to <fmt>         Change output format while shrinking\n\
+      --max-dim <px>     Cap longest image edge or video resolution (>= 32)\n\
+      --preset <speed>   Video encoder speed: fast, medium, slow\n\
+      --hevc             Use H.265/HEVC (libx265) for MP4/MKV\n\
+      --no-two-pass      Use single-pass video bitrate encoding\n\
+      --keep-metadata    Keep metadata instead of stripping\n\
+      --in-place         Atomically replace the original file\n\
+  -o, --out-dir <dir>    Write shrunk files into <dir>\n\
+  -f, --overwrite        Overwrite existing destination files\n\
+      --force            Keep output even if not smaller than input\n\
+  -j, --jobs <1-128>     Number of parallel worker threads\n\
+      --dry-run          Preview planned shrink without modifying files\n\
+      --gui              Launch interactive Shrink & Optimize dialog\n\
+      --json             Print newline-delimited JSON status records"
+        ),
+        HelpTopic::Install => println!(
+            "USAGE:\n\
+  convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
+  convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]"
+        ),
+        HelpTopic::Targets => println!(
+            "USAGE:\n\
+  convto targets [--json] [--] <file>\n\
+\n\
+Detect the input file format (via magic bytes and extension) and list valid conversion targets."
+        ),
+        HelpTopic::Formats => println!(
+            "USAGE:\n\
+  convto formats [--json]\n\
+\n\
+List all supported format families and conversion targets."
+        ),
+        HelpTopic::Doctor => println!(
+            "USAGE:\n\
+  convto doctor [--json]\n\
+\n\
+Check available external backends, built-in data converters, GUI support, and desktop menus."
+        ),
+    }
+}
+
+fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
+    match raw.to_ascii_lowercase().as_str() {
+        "convert" | "to" => Some(HelpTopic::Convert),
+        "shrink" | "optimize" => Some(HelpTopic::Shrink),
+        "install" | "uninstall" => Some(HelpTopic::Install),
+        "targets" => Some(HelpTopic::Targets),
+        "formats" => Some(HelpTopic::Formats),
+        "doctor" => Some(HelpTopic::Doctor),
+        _ => None,
+    }
+}
+
+fn reject_bool_value(flag: &str, inline_val: Option<&str>) -> Result<(), String> {
+    if inline_val.is_some() {
+        Err(format!("option '{flag}' does not take a value"))
+    } else {
+        Ok(())
+    }
+}
+
+fn take_opt_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    inline_val: Option<&'a str>,
+    flag: &str,
+    missing_msg: &str,
+) -> Result<&'a str, String> {
+    if let Some(v) = inline_val {
+        if v.is_empty() {
+            return Err(format!("{flag} requires a non-empty value"));
+        }
+        Ok(v)
+    } else {
+        *i += 1;
+        args.get(*i)
+            .map(String::as_str)
+            .ok_or_else(|| missing_msg.to_string())
+    }
+}
+
+fn set_shrink_goal(
+    shrink_opts: &mut ShrinkOptions,
+    goal_flag: &mut Option<&'static str>,
+    flag: &'static str,
+    goal: ShrinkGoal,
+) -> Result<(), String> {
+    if let Some(prev) = *goal_flag {
+        if prev != flag {
+            return Err(format!(
+                "conflicting shrink goal options '{prev}' and '{flag}' (choose one of --target-size, --percent, --quality, or --lossless)"
+            ));
+        }
+    }
+    *goal_flag = Some(flag);
+    shrink_opts.goal = goal;
+    Ok(())
+}
+
+fn parse_args(args: &[String]) -> Result<CliAction, String> {
+    let mut notify = false;
+    let mut opts = ConvertOptions::default();
+    let mut shrink_opts = ShrinkOptions::default();
+    let mut shrink_goal_flag: Option<&'static str> = None;
+    let mut metadata_flag: Option<&'static str> = None;
+    let mut launch_gui = false;
+    let mut json_output = false;
+    let mut jobs: Option<usize> = None;
+    let mut desktop = DesktopTarget::Auto;
+    let mut all_menus = false;
+    let mut custom_bin: Option<PathBuf> = None;
+    let mut help_requested = false;
+    let mut version_requested = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline_val) = if a.starts_with("--") && a.len() > 2 {
+            match a.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (a, None),
+            }
+        } else {
+            (a, None)
+        };
+
+        match flag {
+            "-h" | "--help" => {
+                reject_bool_value(flag, inline_val)?;
+                help_requested = true;
+            }
+            "-V" | "--version" => {
+                reject_bool_value(flag, inline_val)?;
+                version_requested = true;
+            }
+            "-n" | "--notify" => {
+                reject_bool_value(flag, inline_val)?;
+                notify = true;
+            }
+            "-f" | "--overwrite" => {
+                reject_bool_value(flag, inline_val)?;
+                opts.overwrite = true;
+                shrink_opts.overwrite = true;
+            }
+            "--force" => {
+                reject_bool_value(flag, inline_val)?;
+                opts.force_same = true;
+                shrink_opts.force = true;
+            }
+            "--delete-source" => {
+                reject_bool_value(flag, inline_val)?;
+                opts.delete_source = true;
+            }
+            "--dry-run" => {
+                reject_bool_value(flag, inline_val)?;
+                opts.dry_run = true;
+                shrink_opts.dry_run = true;
+            }
+            "--all-menus" => {
+                reject_bool_value(flag, inline_val)?;
+                all_menus = true;
+            }
+            "--lossless" => {
+                reject_bool_value(flag, inline_val)?;
+                set_shrink_goal(
+                    &mut shrink_opts,
+                    &mut shrink_goal_flag,
+                    "--lossless",
+                    ShrinkGoal::Lossless,
+                )?;
+            }
+            "--hevc" => {
+                reject_bool_value(flag, inline_val)?;
+                shrink_opts.video_hevc = true;
+            }
+            "--no-two-pass" => {
+                reject_bool_value(flag, inline_val)?;
+                shrink_opts.two_pass = false;
+            }
+            "--keep-metadata" => {
+                reject_bool_value(flag, inline_val)?;
+                if let Some(prev) = metadata_flag {
+                    if prev != "--keep-metadata" {
+                        return Err(format!(
+                            "conflicting options '{prev}' and '--keep-metadata'"
+                        ));
+                    }
+                }
+                metadata_flag = Some("--keep-metadata");
+                shrink_opts.strip_metadata = false;
+            }
+            "--strip" => {
+                reject_bool_value(flag, inline_val)?;
+                if let Some(prev) = metadata_flag {
+                    if prev != "--strip" {
+                        return Err(format!("conflicting options '{prev}' and '--strip'"));
+                    }
+                }
+                metadata_flag = Some("--strip");
+                shrink_opts.strip_metadata = true;
+            }
+            "--in-place" => {
+                reject_bool_value(flag, inline_val)?;
+                shrink_opts.in_place = true;
+            }
+            "--gui" => {
+                reject_bool_value(flag, inline_val)?;
+                launch_gui = true;
+            }
+            "--json" => {
+                reject_bool_value(flag, inline_val)?;
+                json_output = true;
+            }
+            "-o" | "--out-dir" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--out-dir",
+                    "--out-dir requires a directory path",
+                )?;
+                opts.out_dir = Some(PathBuf::from(v));
+                shrink_opts.out_dir = Some(PathBuf::from(v));
+            }
+            "-q" | "--quality" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--quality",
+                    "--quality requires an integer 1..=100",
+                )?;
+                match v.parse::<u8>() {
+                    Ok(q) if (1..=100).contains(&q) => {
+                        opts.quality = Some(q);
+                        set_shrink_goal(
+                            &mut shrink_opts,
+                            &mut shrink_goal_flag,
+                            "--quality",
+                            ShrinkGoal::Quality(q),
+                        )?;
+                    }
+                    _ => {
+                        return Err(format!("invalid quality '{v}' (expected 1..=100)"));
+                    }
+                }
+            }
+            "-s" | "--target-size" | "--size" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--target-size",
+                    "--target-size requires a size (e.g. 10MB, 500KB)",
+                )?;
+                let bytes = parse_size_bytes(v)?;
+                set_shrink_goal(
+                    &mut shrink_opts,
+                    &mut shrink_goal_flag,
+                    "--target-size",
+                    ShrinkGoal::TargetBytes(bytes),
+                )?;
+            }
+            "-p" | "--percent" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--percent",
+                    "--percent requires a number 1..=99",
+                )?;
+                let cleaned = v.trim().trim_end_matches('%');
+                match cleaned.parse::<f64>() {
+                    Ok(p) if p.is_finite() && (1.0..=99.0).contains(&p) => {
+                        set_shrink_goal(
+                            &mut shrink_opts,
+                            &mut shrink_goal_flag,
+                            "--percent",
+                            ShrinkGoal::SizePercent(p),
+                        )?;
+                    }
+                    _ => {
+                        return Err(format!("invalid percentage '{v}' (expected 1..=99)"));
+                    }
+                }
+            }
+            "--to" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--to",
+                    "--to requires a target format",
+                )?;
+                match Format::parse(v) {
+                    Some(f) => shrink_opts.target_format = Some(f),
+                    None => {
+                        return Err(format!("unknown target format '{v}'"));
+                    }
+                }
+            }
+            "--max-dim" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--max-dim",
+                    "--max-dim requires a positive pixel value (e.g. 1920)",
+                )?;
+                match v.parse::<u32>() {
+                    Ok(px) if px >= 32 => shrink_opts.max_dim = Some(px),
+                    _ => {
+                        return Err(format!("invalid --max-dim '{v}' (expected >= 32)"));
+                    }
+                }
+            }
+            "--preset" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--preset",
+                    "--preset requires fast, medium, or slow",
+                )?;
+                match VideoPreset::parse(v) {
+                    Some(p) => shrink_opts.preset = p,
+                    None => {
+                        return Err(format!(
+                            "invalid --preset '{v}' (expected fast, medium, or slow)"
+                        ));
+                    }
+                }
+            }
+            "-j" | "--jobs" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--jobs",
+                    "--jobs requires a positive integer",
+                )?;
+                match v.parse::<usize>() {
+                    Ok(j) if (1..=MAX_JOBS).contains(&j) => jobs = Some(j),
+                    _ => {
+                        return Err(format!("invalid jobs '{v}' (expected 1..={MAX_JOBS})"));
+                    }
+                }
+            }
+            "--desktop" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--desktop",
+                    "--desktop requires auto|dolphin|nautilus|nemo|thunar|all",
+                )?;
+                match DesktopTarget::parse(v) {
+                    Some(d) => desktop = d,
+                    None => {
+                        return Err(format!(
+                            "unknown desktop '{v}' (expected auto|dolphin|nautilus|nemo|thunar|all)"
+                        ));
+                    }
+                }
+            }
+            "--bin" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--bin",
+                    "--bin requires a binary path",
+                )?;
+                custom_bin = Some(PathBuf::from(v));
+            }
+            "--" => {
+                positional.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{a}' (try --help)"));
+            }
+            _ => positional.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    if help_requested {
+        let topic = positional
+            .first()
+            .and_then(|t| parse_help_topic(t))
+            .unwrap_or(HelpTopic::Global);
+        return Ok(CliAction::Help(topic));
+    }
+    if version_requested {
+        return Ok(CliAction::Version);
+    }
+
+    if positional.is_empty() {
+        return Err("missing command or target format (try --help)".to_string());
+    }
+
+    match positional[0].as_str() {
+        "help" => match positional.get(1) {
+            None => Ok(CliAction::Help(HelpTopic::Global)),
+            Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
+                format!(
+                    "unknown help topic '{t}' (try: convert, shrink, targets, formats, doctor, install)"
+                )
+            }),
+        },
+        "formats" => Ok(CliAction::Formats { json_output }),
+        "doctor" => Ok(CliAction::Doctor { json_output }),
+        "targets" => {
+            let Some(path) = positional.get(1) else {
+                return Err("'convto targets' requires a file path".to_string());
+            };
+            Ok(CliAction::Targets {
+                path: PathBuf::from(path),
+                json_output,
+            })
+        }
+        "install" => Ok(CliAction::Install {
+            desktop,
+            all_menus,
+            custom_bin,
+        }),
+        "uninstall" => Ok(CliAction::Uninstall { desktop }),
+        "shrink" | "optimize" => {
+            let files = positional[1..].to_vec();
+            if files.is_empty() {
+                return Err("'convto shrink' requires at least one file".to_string());
+            }
+            if shrink_goal_flag.is_none() {
+                shrink_opts.goal = ShrinkGoal::Quality(82);
+            }
+            Ok(CliAction::Shrink {
+                files,
+                opts: shrink_opts,
+                launch_gui,
+                jobs,
+                notify,
+                json_output,
+            })
+        }
+        "to" => {
+            if positional.len() < 3 {
+                return Err(
+                    "'convto to <target> <file>...' requires a target format and at least one file"
+                        .to_string(),
+                );
+            }
+            Ok(CliAction::Convert {
+                target: positional[1].clone(),
+                files: positional[2..].to_vec(),
+                opts,
+                jobs,
+                notify,
+                json_output,
+            })
+        }
+        first => {
+            if positional.len() < 2 {
+                return Err(
+                    "expected 'convto <target> <file>...' or a subcommand (try --help)".to_string(),
+                );
+            }
+            Ok(CliAction::Convert {
+                target: first.to_string(),
+                files: positional[1..].to_vec(),
+                opts,
+                jobs,
+                notify,
+                json_output,
+            })
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -79,243 +644,57 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut notify = false;
-    let mut opts = ConvertOptions::default();
-    let mut shrink_opts = ShrinkOptions::default();
-    let mut shrink_goal_set = false;
-    let mut launch_gui = false;
-    let mut json_output = false;
-    let mut jobs: Option<usize> = None;
-    let mut desktop = DesktopTarget::Auto;
-    let mut all_menus = false;
-    let mut custom_bin: Option<PathBuf> = None;
-    let mut positional: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "-h" | "--help" => {
-                print_usage();
-                return ExitCode::SUCCESS;
-            }
-            "-V" | "--version" => {
-                println!("convto {VERSION}");
-                return ExitCode::SUCCESS;
-            }
-            "-n" | "--notify" => notify = true,
-            "-f" | "--overwrite" => {
-                opts.overwrite = true;
-                shrink_opts.overwrite = true;
-            }
-            "--force" => {
-                opts.force_same = true;
-                shrink_opts.force = true;
-            }
-            "--delete-source" => opts.delete_source = true,
-            "--dry-run" => {
-                opts.dry_run = true;
-                shrink_opts.dry_run = true;
-            }
-            "--all-menus" => all_menus = true,
-            "--lossless" => {
-                shrink_opts.goal = ShrinkGoal::Lossless;
-                shrink_goal_set = true;
-            }
-            "--hevc" => shrink_opts.video_hevc = true,
-            "--no-two-pass" => shrink_opts.two_pass = false,
-            "--keep-metadata" => shrink_opts.strip_metadata = false,
-            "--strip" => shrink_opts.strip_metadata = true,
-            "--in-place" => shrink_opts.in_place = true,
-            "--gui" => launch_gui = true,
-            "--json" => json_output = true,
-            "-o" | "--out-dir" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --out-dir requires a directory path");
-                    return ExitCode::from(2);
-                };
-                opts.out_dir = Some(PathBuf::from(v));
-                shrink_opts.out_dir = Some(PathBuf::from(v));
-            }
-            "-q" | "--quality" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --quality requires an integer 1..=100");
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u8>() {
-                    Ok(q) if (1..=100).contains(&q) => {
-                        opts.quality = Some(q);
-                        shrink_opts.goal = ShrinkGoal::Quality(q);
-                        shrink_goal_set = true;
-                    }
-                    _ => {
-                        eprintln!("error: invalid quality '{v}' (expected 1..=100)");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "-s" | "--target-size" | "--size" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --target-size requires a size (e.g. 10MB, 500KB)");
-                    return ExitCode::from(2);
-                };
-                match parse_size_bytes(v) {
-                    Ok(bytes) => {
-                        shrink_opts.goal = ShrinkGoal::TargetBytes(bytes);
-                        shrink_goal_set = true;
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "-p" | "--percent" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --percent requires a number 1..=99");
-                    return ExitCode::from(2);
-                };
-                let cleaned = v.trim().trim_end_matches('%');
-                match cleaned.parse::<f64>() {
-                    Ok(p) if (1.0..=99.0).contains(&p) => {
-                        shrink_opts.goal = ShrinkGoal::SizePercent(p);
-                        shrink_goal_set = true;
-                    }
-                    _ => {
-                        eprintln!("error: invalid percentage '{v}' (expected 1..=99)");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--to" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --to requires a target format");
-                    return ExitCode::from(2);
-                };
-                match Format::parse(v) {
-                    Some(f) => shrink_opts.target_format = Some(f),
-                    None => {
-                        eprintln!("error: unknown target format '{v}'");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--max-dim" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --max-dim requires a positive pixel value (e.g. 1920)");
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u32>() {
-                    Ok(px) if px >= 32 => shrink_opts.max_dim = Some(px),
-                    _ => {
-                        eprintln!("error: invalid --max-dim '{v}' (expected >= 32)");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--preset" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --preset requires fast, medium, or slow");
-                    return ExitCode::from(2);
-                };
-                match VideoPreset::parse(v) {
-                    Some(p) => shrink_opts.preset = p,
-                    None => {
-                        eprintln!("error: invalid --preset '{v}' (expected fast, medium, or slow)");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "-j" | "--jobs" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --jobs requires a positive integer");
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(j) if j >= 1 => jobs = Some(j),
-                    _ => {
-                        eprintln!("error: invalid jobs '{v}' (expected >= 1)");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--desktop" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --desktop requires auto|dolphin|nautilus|nemo|thunar|all");
-                    return ExitCode::from(2);
-                };
-                match DesktopTarget::parse(v) {
-                    Some(d) => desktop = d,
-                    None => {
-                        eprintln!("error: unknown desktop '{v}' (expected auto|dolphin|nautilus|nemo|thunar|all)");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--bin" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: --bin requires a binary path");
-                    return ExitCode::from(2);
-                };
-                custom_bin = Some(PathBuf::from(v));
-            }
-            "--" => {
-                positional.extend(args[i + 1..].iter().cloned());
-                break;
-            }
-            other if other.starts_with('-') => {
-                eprintln!("error: unknown option '{other}' (try --help)");
-                return ExitCode::from(2);
-            }
-            _ => positional.push(args[i].clone()),
+    let action = match parse_args(&args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
         }
-        i += 1;
-    }
+    };
 
-    if positional.is_empty() {
-        print_usage();
-        return ExitCode::from(2);
-    }
-
-    let backends = Backends::probe();
-
-    match positional[0].as_str() {
-        "formats" => {
+    match action {
+        CliAction::Help(topic) => {
+            print_help(topic);
+            ExitCode::SUCCESS
+        }
+        CliAction::Version => {
+            println!("convto {VERSION}");
+            ExitCode::SUCCESS
+        }
+        CliAction::Formats { json_output } => {
             cmd_formats(json_output);
             ExitCode::SUCCESS
         }
-        "doctor" => {
+        CliAction::Doctor { json_output } => {
+            let backends = Backends::probe();
             cmd_doctor(&backends, json_output);
             ExitCode::SUCCESS
         }
-        "targets" => {
-            let Some(path) = positional.get(1) else {
-                eprintln!("error: 'convto targets' requires a file path");
-                return ExitCode::from(2);
-            };
-            cmd_targets(Path::new(path), json_output)
+        CliAction::Targets { path, json_output } => cmd_targets(&path, json_output),
+        CliAction::Install {
+            desktop,
+            all_menus,
+            custom_bin,
+        } => {
+            let backends = Backends::probe();
+            cmd_install(desktop, all_menus, custom_bin, &backends)
         }
-        "install" => cmd_install(desktop, all_menus, custom_bin, &backends),
-        "uninstall" => cmd_uninstall(desktop, &backends),
-        "shrink" | "optimize" => {
-            let files = &positional[1..];
-            if files.is_empty() {
-                eprintln!("error: 'convto shrink' requires at least one file");
-                return ExitCode::from(2);
-            }
+        CliAction::Uninstall { desktop } => {
+            let backends = Backends::probe();
+            cmd_uninstall(desktop, &backends)
+        }
+        CliAction::Shrink {
+            files,
+            opts,
+            launch_gui,
+            jobs,
+            notify,
+            json_output,
+        } => {
+            let backends = Backends::probe();
             if launch_gui {
                 let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("convto"));
-                match launch_shrink_gui(&exe, files, notify, &backends) {
+                match launch_shrink_gui(&exe, &files, notify, &backends) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -326,43 +705,19 @@ fn main() -> ExitCode {
                     }
                 }
             } else {
-                if !shrink_goal_set {
-                    shrink_opts.goal = ShrinkGoal::Quality(82);
-                }
-                cmd_shrink(files, &backends, &shrink_opts, jobs, notify, json_output)
+                cmd_shrink(&files, &backends, &opts, jobs, notify, json_output)
             }
         }
-        "to" => {
-            if positional.len() < 3 {
-                eprintln!("error: 'convto to <target> <file>...' requires a target format and at least one file");
-                return ExitCode::from(2);
-            }
-            cmd_convert(
-                &positional[1],
-                &positional[2..],
-                &backends,
-                &opts,
-                jobs,
-                notify,
-                json_output,
-            )
-        }
-        first => {
-            if positional.len() < 2 {
-                eprintln!(
-                    "error: expected 'convto <target> <file>...' or a subcommand (try --help)"
-                );
-                return ExitCode::from(2);
-            }
-            cmd_convert(
-                first,
-                &positional[1..],
-                &backends,
-                &opts,
-                jobs,
-                notify,
-                json_output,
-            )
+        CliAction::Convert {
+            target,
+            files,
+            opts,
+            jobs,
+            notify,
+            json_output,
+        } => {
+            let backends = Backends::probe();
+            cmd_convert(&target, &files, &backends, &opts, jobs, notify, json_output)
         }
     }
 }
@@ -684,47 +1039,52 @@ fn cmd_shrink(
         })
         .clamp(1, paths.len().max(1));
 
-    let results: Vec<Result<ShrinkOutcome, String>> = if worker_count == 1 || paths.len() == 1 {
-        paths
-            .iter()
-            .map(|p| shrink_file(p, backends, opts))
-            .collect()
-    } else {
-        let queue = Arc::new(Mutex::new((
-            0usize,
-            Vec::<(usize, Result<ShrinkOutcome, String>)>::new(),
-        )));
-        let paths_arc = Arc::new(paths);
-        let backends_arc = Arc::new(backends.clone());
-        let opts_arc = Arc::new(opts.clone());
-        let mut handles = Vec::with_capacity(worker_count);
+    let results: Vec<(PathBuf, Result<ShrinkOutcome, String>)> =
+        if worker_count == 1 || paths.len() == 1 {
+            paths
+                .into_iter()
+                .map(|p| {
+                    let res = shrink_file(&p, backends, opts);
+                    (p, res)
+                })
+                .collect()
+        } else {
+            let queue = Arc::new(Mutex::new((
+                0usize,
+                Vec::<(usize, PathBuf, Result<ShrinkOutcome, String>)>::new(),
+            )));
+            let paths_arc = Arc::new(paths);
+            let backends_arc = Arc::new(backends.clone());
+            let opts_arc = Arc::new(opts.clone());
+            let mut handles = Vec::with_capacity(worker_count);
 
-        for _ in 0..worker_count {
-            let q = Arc::clone(&queue);
-            let ps = Arc::clone(&paths_arc);
-            let bs = Arc::clone(&backends_arc);
-            let os = Arc::clone(&opts_arc);
-            handles.push(thread::spawn(move || loop {
-                let next_idx = {
-                    let mut guard = q.lock().unwrap();
-                    if guard.0 >= ps.len() {
-                        break;
-                    }
-                    let idx = guard.0;
-                    guard.0 += 1;
-                    idx
-                };
-                let res = shrink_file(&ps[next_idx], &bs, &os);
-                q.lock().unwrap().1.push((next_idx, res));
-            }));
-        }
-        for h in handles {
-            let _ = h.join();
-        }
-        let mut collected = std::mem::take(&mut queue.lock().unwrap().1);
-        collected.sort_by_key(|(idx, _)| *idx);
-        collected.into_iter().map(|(_, r)| r).collect()
-    };
+            for _ in 0..worker_count {
+                let q = Arc::clone(&queue);
+                let ps = Arc::clone(&paths_arc);
+                let bs = Arc::clone(&backends_arc);
+                let os = Arc::clone(&opts_arc);
+                handles.push(thread::spawn(move || loop {
+                    let next_idx = {
+                        let mut guard = q.lock().unwrap();
+                        if guard.0 >= ps.len() {
+                            break;
+                        }
+                        let idx = guard.0;
+                        guard.0 += 1;
+                        idx
+                    };
+                    let path = ps[next_idx].clone();
+                    let res = shrink_file(&path, &bs, &os);
+                    q.lock().unwrap().1.push((next_idx, path, res));
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            let mut collected = std::mem::take(&mut queue.lock().unwrap().1);
+            collected.sort_by_key(|(idx, _, _)| *idx);
+            collected.into_iter().map(|(_, p, r)| (p, r)).collect()
+        };
 
     let mut shrunk_count = 0usize;
     let mut optimal_count = 0usize;
@@ -733,7 +1093,7 @@ fn cmd_shrink(
     let mut errors = Vec::new();
     let mut last_single = None;
 
-    for res in results {
+    for (src_path, res) in results {
         match res {
             Ok(ShrinkOutcome::Shrunk {
                 source,
@@ -813,7 +1173,7 @@ fn cmd_shrink(
             }
             Err(e) => {
                 if json_output {
-                    println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+                    println!("{}", format_shrink_error_json(&src_path, &e));
                 } else {
                     eprintln!("error: {e}");
                 }
@@ -883,15 +1243,19 @@ fn cmd_convert(
         })
         .clamp(1, paths.len().max(1));
 
-    let results: Vec<Result<Outcome, String>> = if worker_count == 1 || paths.len() == 1 {
+    let results: Vec<(PathBuf, Result<Outcome, String>)> = if worker_count == 1 || paths.len() == 1
+    {
         paths
-            .iter()
-            .map(|p| convert_file(p, target, backends, opts))
+            .into_iter()
+            .map(|p| {
+                let res = convert_file(&p, target, backends, opts);
+                (p, res)
+            })
             .collect()
     } else {
         let queue = Arc::new(Mutex::new((
             0usize,
-            Vec::<(usize, Result<Outcome, String>)>::new(),
+            Vec::<(usize, PathBuf, Result<Outcome, String>)>::new(),
         )));
         let paths_arc = Arc::new(paths);
         let backends_arc = Arc::new(backends.clone());
@@ -913,16 +1277,17 @@ fn cmd_convert(
                     guard.0 += 1;
                     idx
                 };
-                let res = convert_file(&ps[next_idx], target, &bs, &os);
-                q.lock().unwrap().1.push((next_idx, res));
+                let path = ps[next_idx].clone();
+                let res = convert_file(&path, target, &bs, &os);
+                q.lock().unwrap().1.push((next_idx, path, res));
             }));
         }
         for h in handles {
             let _ = h.join();
         }
         let mut collected = std::mem::take(&mut queue.lock().unwrap().1);
-        collected.sort_by_key(|(idx, _)| *idx);
-        collected.into_iter().map(|(_, r)| r).collect()
+        collected.sort_by_key(|(idx, _, _)| *idx);
+        collected.into_iter().map(|(_, p, r)| (p, r)).collect()
     };
 
     let mut converted_count = 0usize;
@@ -930,7 +1295,7 @@ fn cmd_convert(
     let mut errors: Vec<String> = Vec::new();
     let mut last_single_summary: Option<String> = None;
 
-    for res in results {
+    for (src_path, res) in results {
         match res {
             Ok(Outcome::Converted {
                 source,
@@ -1017,7 +1382,7 @@ fn cmd_convert(
             }
             Err(e) => {
                 if json_output {
-                    println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+                    println!("{}", format_convert_error_json(&src_path, target, &e));
                 } else {
                     eprintln!("error: {e}");
                 }
@@ -1064,6 +1429,23 @@ fn cmd_convert(
     } else {
         ExitCode::from(1)
     }
+}
+
+fn format_convert_error_json(source: &Path, target: Format, err: &str) -> String {
+    format!(
+        "{{\"status\":\"error\",\"source\":{},\"target\":{},\"error\":{}}}",
+        json_quote(&source.display().to_string()),
+        json_quote(target.ext()),
+        json_quote(err)
+    )
+}
+
+fn format_shrink_error_json(source: &Path, err: &str) -> String {
+    format!(
+        "{{\"status\":\"error\",\"source\":{},\"error\":{}}}",
+        json_quote(&source.display().to_string()),
+        json_quote(err)
+    )
 }
 
 fn json_quote(s: &str) -> String {
@@ -1115,4 +1497,314 @@ fn count_prefixed(dir: &Path, prefix: &str, suffix: &str) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_equals_syntax_across_convert_and_shrink_flags() {
+        let conv = parse_args(&svec(&[
+            "--out-dir=/tmp/out=dir",
+            "--quality=88",
+            "--jobs=4",
+            "--dry-run",
+            "--json",
+            "to",
+            "webp",
+            "photo.png",
+        ]))
+        .unwrap();
+        let CliAction::Convert {
+            target,
+            files,
+            opts,
+            jobs,
+            json_output,
+            ..
+        } = conv
+        else {
+            panic!("expected Convert action");
+        };
+        assert_eq!(target, "webp");
+        assert_eq!(files, vec!["photo.png"]);
+        assert_eq!(opts.out_dir, Some(PathBuf::from("/tmp/out=dir")));
+        assert_eq!(opts.quality, Some(88));
+        assert!(opts.dry_run);
+        assert_eq!(jobs, Some(4));
+        assert!(json_output);
+
+        let shrink_sz = parse_args(&svec(&[
+            "shrink",
+            "--target-size=2.5MiB",
+            "--to=webp",
+            "--max-dim=1280",
+            "--preset=fast",
+            "--out-dir=/tmp/shrunk",
+            "--jobs=2",
+            "--hevc",
+            "--no-two-pass",
+            "--keep-metadata",
+            "--in-place",
+            "clip.mp4",
+        ]))
+        .unwrap();
+        let CliAction::Shrink {
+            files, opts, jobs, ..
+        } = shrink_sz
+        else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(files, vec!["clip.mp4"]);
+        assert_eq!(opts.goal, ShrinkGoal::TargetBytes(2_621_440));
+        assert_eq!(opts.target_format, Some(Format::Webp));
+        assert_eq!(opts.max_dim, Some(1280));
+        assert_eq!(opts.preset, VideoPreset::Fast);
+        assert_eq!(opts.out_dir, Some(PathBuf::from("/tmp/shrunk")));
+        assert!(opts.video_hevc);
+        assert!(!opts.two_pass);
+        assert!(!opts.strip_metadata);
+        assert!(opts.in_place);
+        assert_eq!(jobs, Some(2));
+
+        let shrink_alias = parse_args(&svec(&["shrink", "--size=500KB", "photo.jpg"])).unwrap();
+        let CliAction::Shrink { opts, .. } = shrink_alias else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(opts.goal, ShrinkGoal::TargetBytes(500_000));
+
+        let shrink_pct = parse_args(&svec(&["shrink", "--percent=45%", "photo.png"])).unwrap();
+        let CliAction::Shrink { opts, .. } = shrink_pct else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(opts.goal, ShrinkGoal::SizePercent(45.0));
+
+        let inst = parse_args(&svec(&[
+            "install",
+            "--desktop=dolphin",
+            "--bin=/usr/local/bin/convto",
+            "--all-menus",
+        ]))
+        .unwrap();
+        let CliAction::Install {
+            desktop,
+            all_menus,
+            custom_bin,
+        } = inst
+        else {
+            panic!("expected Install action");
+        };
+        assert_eq!(desktop, DesktopTarget::Dolphin);
+        assert!(all_menus);
+        assert_eq!(custom_bin, Some(PathBuf::from("/usr/local/bin/convto")));
+    }
+
+    #[test]
+    fn rejects_unexpected_value_on_boolean_flags() {
+        for bad in [
+            vec!["--dry-run=foo", "yaml", "a.json"],
+            vec!["--overwrite=bar", "yaml", "a.json"],
+            vec!["--json=baz", "doctor"],
+            vec!["--force=1", "yaml", "a.json"],
+            vec!["--delete-source=true", "yaml", "a.json"],
+            vec!["--notify=1", "yaml", "a.json"],
+            vec!["--help=1"],
+            vec!["--version=1"],
+            vec!["shrink", "--in-place=1", "a.jpg"],
+            vec!["shrink", "--lossless=1", "a.jpg"],
+            vec!["shrink", "--hevc=true", "a.mp4"],
+            vec!["shrink", "--no-two-pass=false", "a.mp4"],
+            vec!["shrink", "--keep-metadata=1", "a.jpg"],
+            vec!["shrink", "--strip=1", "a.jpg"],
+            vec!["shrink", "--gui=1", "a.jpg"],
+            vec!["install", "--all-menus=true"],
+            vec!["--dry-run=", "yaml", "a.json"],
+        ] {
+            let err = parse_args(&svec(&bad)).unwrap_err();
+            assert!(
+                err.contains("does not take a value"),
+                "expected boolean-value rejection for {bad:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_double_dash_sentinel_across_commands() {
+        let conv = parse_args(&svec(&[
+            "--quality=80",
+            "jpg",
+            "--",
+            "-dash.png",
+            "--two.png",
+        ]))
+        .unwrap();
+        let CliAction::Convert {
+            target,
+            files,
+            opts,
+            ..
+        } = conv
+        else {
+            panic!("expected Convert action");
+        };
+        assert_eq!(target, "jpg");
+        assert_eq!(files, vec!["-dash.png", "--two.png"]);
+        assert_eq!(opts.quality, Some(80));
+
+        let conv_to = parse_args(&svec(&["to", "jpg", "--", "-dash.png"])).unwrap();
+        let CliAction::Convert { target, files, .. } = conv_to else {
+            panic!("expected Convert action");
+        };
+        assert_eq!(target, "jpg");
+        assert_eq!(files, vec!["-dash.png"]);
+
+        let shrink = parse_args(&svec(&[
+            "shrink",
+            "--percent=50",
+            "--",
+            "-clip.mp4",
+            "--other.mp4",
+        ]))
+        .unwrap();
+        let CliAction::Shrink { files, opts, .. } = shrink else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(files, vec!["-clip.mp4", "--other.mp4"]);
+        assert_eq!(opts.goal, ShrinkGoal::SizePercent(50.0));
+
+        let targets = parse_args(&svec(&["targets", "--json", "--", "-file.png"])).unwrap();
+        let CliAction::Targets { path, json_output } = targets else {
+            panic!("expected Targets action");
+        };
+        assert_eq!(path, PathBuf::from("-file.png"));
+        assert!(json_output);
+    }
+
+    #[test]
+    fn validates_mutually_exclusive_flags_bounds_and_invalid_values() {
+        // Conflicting shrink goals and metadata flags.
+        for conflicting in [
+            vec!["shrink", "--target-size=1MB", "--percent=50", "a.jpg"],
+            vec!["shrink", "--lossless", "--quality=80", "a.jpg"],
+            vec!["shrink", "--lossless", "--target-size=1MB", "a.jpg"],
+            vec!["shrink", "--percent=40", "--quality=75", "a.jpg"],
+            vec!["shrink", "--keep-metadata", "--strip", "a.jpg"],
+        ] {
+            let err = parse_args(&svec(&conflicting)).unwrap_err();
+            assert!(
+                err.contains("conflicting"),
+                "expected conflict error for {conflicting:?}, got: {err}"
+            );
+        }
+
+        // Jobs bounds (0 and > MAX_JOBS rejected; 1 and MAX_JOBS accepted).
+        assert!(parse_args(&svec(&["--jobs=0", "yaml", "a.json"])).is_err());
+        assert!(parse_args(&svec(&["--jobs=129", "yaml", "a.json"])).is_err());
+        assert!(parse_args(&svec(&["--jobs=abc", "yaml", "a.json"])).is_err());
+        assert!(parse_args(&svec(&["--jobs=1", "yaml", "a.json"])).is_ok());
+        assert!(parse_args(&svec(&["--jobs=128", "yaml", "a.json"])).is_ok());
+
+        // Empty inline values and out-of-range numeric/enum values.
+        for bad in [
+            vec!["--out-dir=", "yaml", "a.json"],
+            vec!["--quality=0", "jpg", "a.png"],
+            vec!["--quality=101", "jpg", "a.png"],
+            vec!["shrink", "--percent=0", "a.jpg"],
+            vec!["shrink", "--percent=100", "a.jpg"],
+            vec!["shrink", "--percent=NaN", "a.jpg"],
+            vec!["shrink", "--max-dim=16", "a.jpg"],
+            vec!["shrink", "--preset=ultra", "a.mp4"],
+            vec!["shrink", "--to=notarealformat", "a.png"],
+            vec!["shrink", "--target-size=0MB", "a.jpg"],
+            vec!["install", "--desktop=plasma99"],
+            vec!["--bogus=1", "yaml", "a.json"],
+            vec!["shrink"],
+            vec!["to", "yaml"],
+            vec!["targets"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn supports_subcommand_help_and_formats_json_errors_with_source() {
+        assert!(matches!(
+            parse_args(&svec(&["--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Global)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["shrink", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Shrink)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "shrink"])).unwrap(),
+            CliAction::Help(HelpTopic::Shrink)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["to", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Convert)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["install", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Install)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "doctor"])).unwrap(),
+            CliAction::Help(HelpTopic::Doctor)
+        ));
+        assert!(parse_args(&svec(&["help", "nope"])).is_err());
+
+        let weird_path = Path::new("/tmp/a \"quoted\" \\file.json");
+        let conv_err = format_convert_error_json(weird_path, Format::Yaml, "File not found");
+        let parsed_conv = convto::data::parse_json(&conv_err).unwrap();
+        assert_eq!(
+            parsed_conv,
+            convto::data::Value::Object(vec![
+                (
+                    "status".to_string(),
+                    convto::data::Value::Str("error".to_string())
+                ),
+                (
+                    "source".to_string(),
+                    convto::data::Value::Str(weird_path.display().to_string())
+                ),
+                (
+                    "target".to_string(),
+                    convto::data::Value::Str("yaml".to_string())
+                ),
+                (
+                    "error".to_string(),
+                    convto::data::Value::Str("File not found".to_string())
+                ),
+            ])
+        );
+
+        let shrink_err = format_shrink_error_json(weird_path, "Unsupported format");
+        let parsed_shrink = convto::data::parse_json(&shrink_err).unwrap();
+        assert_eq!(
+            parsed_shrink,
+            convto::data::Value::Object(vec![
+                (
+                    "status".to_string(),
+                    convto::data::Value::Str("error".to_string())
+                ),
+                (
+                    "source".to_string(),
+                    convto::data::Value::Str(weird_path.display().to_string())
+                ),
+                (
+                    "error".to_string(),
+                    convto::data::Value::Str("Unsupported format".to_string())
+                ),
+            ])
+        );
+    }
 }

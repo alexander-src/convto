@@ -1045,3 +1045,110 @@ fn live_shrink_same_dir_guard_and_tiny_target_best_effort() {
         orig_bytes.len()
     );
 }
+
+#[test]
+fn cli_equals_flags_and_batch_json_source_on_errors() {
+    let dir = TempWorkDir::new("cli_eq_json_err");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. --flag=value end-to-end on convert (built-in JSON -> YAML into --out-dir=...).
+    let ok_json = dir.path().join("ok.json");
+    fs::write(&ok_json, "{\"name\":\"convto\",\"n\":1}\n").unwrap();
+    let bad_json = dir.path().join("broken.json");
+    fs::write(&bad_json, "{not valid json").unwrap();
+    let missing_json = dir.path().join("missing.json");
+    let out_dir = dir.path().join("converted_out");
+
+    let out_arg = format!("--out-dir={}", out_dir.display());
+    let batch = Command::new(bin)
+        .args(["--json", "--jobs=2", &out_arg, "to", "yaml"])
+        .arg(&ok_json)
+        .arg(&missing_json)
+        .arg(&bad_json)
+        .output()
+        .unwrap();
+    assert_eq!(batch.status.code(), Some(1));
+    assert!(out_dir.join("ok.yaml").exists());
+
+    let stdout = String::from_utf8(batch.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout: {stdout}");
+
+    let mut parsed_records = Vec::new();
+    for line in &lines {
+        parsed_records.push(
+            convto::data::parse_json(line)
+                .unwrap_or_else(|e| panic!("invalid JSON line '{line}': {e}")),
+        );
+    }
+    let get_str = |val: &convto::data::Value, key: &str| -> String {
+        let convto::data::Value::Object(entries) = val else {
+            panic!("expected JSON object");
+        };
+        match entries.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+            Some(convto::data::Value::Str(s)) => s.clone(),
+            other => panic!("missing string field '{key}' in {val:?}: {other:?}"),
+        }
+    };
+
+    assert_eq!(get_str(&parsed_records[0], "status"), "converted");
+    assert_eq!(
+        get_str(&parsed_records[0], "source"),
+        ok_json.display().to_string()
+    );
+    assert_eq!(get_str(&parsed_records[1], "status"), "error");
+    assert_eq!(
+        get_str(&parsed_records[1], "source"),
+        missing_json.display().to_string()
+    );
+    assert_eq!(get_str(&parsed_records[2], "status"), "error");
+    assert_eq!(
+        get_str(&parsed_records[2], "source"),
+        bad_json.display().to_string()
+    );
+
+    // 2. Batch shrink --json errors also include "source" for every failed input.
+    let missing_png = dir.path().join("gone.png");
+    let unsupported = dir.path().join("notes.json");
+    fs::write(&unsupported, "{}").unwrap();
+    let shrink_batch = Command::new(bin)
+        .args(["shrink", "--json", "--quality=75", "--jobs=2"])
+        .arg(&missing_png)
+        .arg(&unsupported)
+        .output()
+        .unwrap();
+    assert_eq!(shrink_batch.status.code(), Some(1));
+    let shrink_stdout = String::from_utf8(shrink_batch.stdout).unwrap();
+    let shrink_lines: Vec<&str> = shrink_stdout.lines().collect();
+    assert_eq!(shrink_lines.len(), 2, "stdout: {shrink_stdout}");
+    let s0 = convto::data::parse_json(shrink_lines[0]).unwrap();
+    let s1 = convto::data::parse_json(shrink_lines[1]).unwrap();
+    assert_eq!(get_str(&s0, "status"), "error");
+    assert_eq!(get_str(&s0, "source"), missing_png.display().to_string());
+    assert_eq!(get_str(&s1, "status"), "error");
+    assert_eq!(get_str(&s1, "source"), unsupported.display().to_string());
+
+    // 3. Boolean flags reject =value with exit code 2.
+    for bad_flag in ["--dry-run=foo", "--overwrite=bar", "--json=baz"] {
+        let res = Command::new(bin)
+            .args([bad_flag, "yaml"])
+            .arg(&ok_json)
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_flag}, stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 4. Subcommand --help exits cleanly with usage info.
+    let help = Command::new(bin)
+        .args(["shrink", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8(help.stdout).unwrap();
+    assert!(help_out.contains("convto shrink"), "{help_out}");
+}
