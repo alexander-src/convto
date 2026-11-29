@@ -939,6 +939,35 @@ pub fn validate_member_paths(listing: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn safe_archive_entries(entries: &[String]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| {
+            if entry.starts_with("./") {
+                entry.clone()
+            } else {
+                format!("./{entry}")
+            }
+        })
+        .collect()
+}
+
+fn build_zip_pack_command(
+    zip: &Path,
+    stage_dir: &Path,
+    out_path: &Path,
+    safe_entries: &[String],
+) -> Command {
+    // Info-ZIP 3.0 rejects `--`; out_path is normalized/absolute and every entry is
+    // `./`-prefixed so neither can be parsed as an option flag.
+    let mut cmd = Command::new(zip);
+    cmd.current_dir(stage_dir)
+        .arg("-rq")
+        .arg(normalize_tool_path(out_path))
+        .args(safe_entries);
+    cmd
+}
+
 fn pack_archive(
     stage_dir: &Path,
     entries: &[String],
@@ -953,24 +982,11 @@ fn pack_archive(
             .map_err(|e| format!("Failed to read cwd: {e}"))?
             .join(out_path)
     };
-    let safe_entries: Vec<String> = entries
-        .iter()
-        .map(|entry| {
-            if entry.starts_with("./") {
-                entry.clone()
-            } else {
-                format!("./{entry}")
-            }
-        })
-        .collect();
+    let safe_entries = safe_archive_entries(entries);
     match target {
         Format::Zip => {
             if let Some(zip) = &backends.zip {
-                let mut cmd = Command::new(zip);
-                cmd.current_dir(stage_dir)
-                    .args(["-rq", "--"])
-                    .arg(&abs_out)
-                    .args(&safe_entries);
+                let mut cmd = build_zip_pack_command(zip, stage_dir, &abs_out, &safe_entries);
                 run_checked(&mut cmd, "zip")
             } else if let Some(bsdtar) = &backends.bsdtar {
                 let mut cmd = Command::new(bsdtar);
@@ -1157,8 +1173,10 @@ fn run_checked(cmd: &mut Command, tool: &str) -> Result<(), String> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let detail = stderr
         .lines()
+        .chain(stdout.lines())
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("non-zero exit status");
@@ -1171,8 +1189,10 @@ fn run_capture(cmd: &mut Command, tool: &str) -> Result<String, String> {
         .map_err(|e| format!("Failed to run '{tool}': {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let detail = stderr
             .lines()
+            .chain(stdout.lines())
             .map(str::trim)
             .find(|l| !l.is_empty())
             .unwrap_or("non-zero exit status");
@@ -1438,5 +1458,49 @@ mod tests {
             normalize_tool_path(Path::new("normal.png")),
             PathBuf::from("normal.png")
         );
+    }
+
+    #[test]
+    fn zip_pack_command_omits_double_dash_and_prefixes_entries() {
+        let entries = vec![
+            "normal.txt".to_string(),
+            "-dash.txt".to_string(),
+            "@at.txt".to_string(),
+            "./already.txt".to_string(),
+        ];
+        let safe = safe_archive_entries(&entries);
+        assert_eq!(
+            safe,
+            vec!["./normal.txt", "./-dash.txt", "./@at.txt", "./already.txt"]
+        );
+
+        let cmd = build_zip_pack_command(
+            Path::new("/usr/bin/zip"),
+            Path::new("/tmp/stage"),
+            Path::new("/tmp/out.zip"),
+            &safe,
+        );
+        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(!args.contains(&"--"), "Info-ZIP 3.0 rejects --: {args:?}");
+        assert_eq!(
+            args,
+            vec![
+                "-rq",
+                "/tmp/out.zip",
+                "./normal.txt",
+                "./-dash.txt",
+                "./@at.txt",
+                "./already.txt",
+            ]
+        );
+
+        let dash_dest = build_zip_pack_command(
+            Path::new("/usr/bin/zip"),
+            Path::new("/tmp/stage"),
+            Path::new("-out.zip"),
+            &safe[..1],
+        );
+        let dash_args: Vec<&str> = dash_dest.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(dash_args, vec!["-rq", "./-out.zip", "./normal.txt"]);
     }
 }
