@@ -46,6 +46,65 @@ impl VideoPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShrinkProfile {
+    Discord,
+    DiscordNitro,
+    Email,
+    Web,
+    Thumbnail,
+}
+
+impl ShrinkProfile {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "discord" => Some(Self::Discord),
+            "discord-nitro" | "discord_nitro" | "nitro" => Some(Self::DiscordNitro),
+            "email" | "mail" => Some(Self::Email),
+            "web" => Some(Self::Web),
+            "thumbnail" | "thumb" => Some(Self::Thumbnail),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::DiscordNitro => "discord-nitro",
+            Self::Email => "email",
+            Self::Web => "web",
+            Self::Thumbnail => "thumbnail",
+        }
+    }
+
+    pub fn target_bytes(self) -> u64 {
+        match self {
+            Self::Discord => 10_000_000,
+            Self::DiscordNitro => 50_000_000,
+            Self::Email => 25_000_000,
+            Self::Web => 1_000_000,
+            Self::Thumbnail => 250_000,
+        }
+    }
+
+    pub fn default_max_dim(self) -> Option<u32> {
+        match self {
+            Self::Discord | Self::DiscordNitro | Self::Email => None,
+            Self::Web => Some(1920),
+            Self::Thumbnail => Some(640),
+        }
+    }
+
+    /// Apply this profile's target byte ceiling and default max dimension
+    /// without overriding an explicit `max_dim` already set on `opts`.
+    pub fn apply_to(self, opts: &mut ShrinkOptions) {
+        opts.goal = ShrinkGoal::TargetBytes(self.target_bytes());
+        if opts.max_dim.is_none() {
+            opts.max_dim = self.default_max_dim();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShrinkOptions {
     pub goal: ShrinkGoal,
@@ -414,11 +473,15 @@ pub fn shrink_file(
             ShrinkGoal::Quality(q) => format!("quality {q}%"),
             ShrinkGoal::Lossless => "lossless optimize".to_string(),
         };
+        let dim_desc = match opts.max_dim {
+            Some(px) => format!(", max {px}px"),
+            None => String::new(),
+        };
         return Ok(ShrinkOutcome::DryRun {
             source: src.to_path_buf(),
             destination: dest,
             original_bytes,
-            detail: format!("{src_fmt} -> {out_fmt}, {goal_desc}"),
+            detail: format!("{src_fmt} -> {out_fmt}, {goal_desc}{dim_desc}"),
         });
     }
 
@@ -1117,48 +1180,236 @@ pub struct MediaInfo {
     pub has_audio: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeSection {
+    Flat,
+    Stream,
+    Format,
+}
+
+#[derive(Default)]
+struct StreamProbeRecord {
+    codec_type: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    duration: Option<f64>,
+    attached_pic: bool,
+}
+
+fn parse_positive_f64(raw: &str) -> Option<f64> {
+    let d = raw.trim().parse::<f64>().ok()?;
+    (d.is_finite() && d > 0.0).then_some(d)
+}
+
+fn parse_positive_u32(raw: &str) -> Option<u32> {
+    let v = raw.trim().parse::<u32>().ok()?;
+    (v > 0).then_some(v)
+}
+
+fn commit_stream_record(
+    stream: StreamProbeRecord,
+    width: &mut Option<u32>,
+    height: &mut Option<u32>,
+    stream_duration: &mut Option<f64>,
+    has_audio: &mut bool,
+) {
+    match stream.codec_type.as_deref() {
+        Some("audio") => {
+            *has_audio = true;
+        }
+        Some("video") if !stream.attached_pic => {
+            if width.is_none() {
+                if let Some(w) = stream.width {
+                    *width = Some(w);
+                }
+            }
+            if height.is_none() {
+                if let Some(h) = stream.height {
+                    *height = Some(h);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if !stream.attached_pic {
+        if let Some(d) = stream.duration {
+            *stream_duration = Some(stream_duration.map_or(d, |prev| prev.max(d)));
+        }
+    }
+}
+
 pub fn parse_ffprobe_output(text: &str) -> Result<MediaInfo, String> {
-    let mut duration_secs = 0.0f64;
+    let mut format_duration: Option<f64> = None;
+    let mut stream_duration: Option<f64> = None;
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut bit_rate: Option<u64> = None;
     let mut has_audio = false;
 
+    let mut section = ProbeSection::Flat;
+    let mut current_stream: Option<StreamProbeRecord> = None;
+
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if let Some(v) = line.strip_prefix("duration=") {
-            if let Ok(d) = v.trim().parse::<f64>() {
-                if d.is_finite() && d > 0.0 {
-                    duration_secs = d;
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "[STREAM]" => {
+                if let Some(prev) = current_stream.take() {
+                    commit_stream_record(
+                        prev,
+                        &mut width,
+                        &mut height,
+                        &mut stream_duration,
+                        &mut has_audio,
+                    );
                 }
+                section = ProbeSection::Stream;
+                current_stream = Some(StreamProbeRecord::default());
+                continue;
             }
-        } else if line == "codec_type=audio" {
-            has_audio = true;
-        } else if let Some(v) = line.strip_prefix("width=") {
-            if width.is_none() {
-                if let Ok(w) = v.trim().parse::<u32>() {
-                    if w > 0 {
-                        width = Some(w);
+            "[/STREAM]" => {
+                if let Some(prev) = current_stream.take() {
+                    commit_stream_record(
+                        prev,
+                        &mut width,
+                        &mut height,
+                        &mut stream_duration,
+                        &mut has_audio,
+                    );
+                }
+                section = ProbeSection::Flat;
+                continue;
+            }
+            "[FORMAT]" => {
+                if let Some(prev) = current_stream.take() {
+                    commit_stream_record(
+                        prev,
+                        &mut width,
+                        &mut height,
+                        &mut stream_duration,
+                        &mut has_audio,
+                    );
+                }
+                section = ProbeSection::Format;
+                continue;
+            }
+            "[/FORMAT]" => {
+                section = ProbeSection::Flat;
+                continue;
+            }
+            _ => {}
+        }
+
+        match section {
+            ProbeSection::Stream => {
+                let rec = current_stream.get_or_insert_with(StreamProbeRecord::default);
+                if let Some(v) = line.strip_prefix("codec_type=") {
+                    rec.codec_type = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("width=") {
+                    if rec.width.is_none() {
+                        rec.width = parse_positive_u32(v);
+                    }
+                } else if let Some(v) = line.strip_prefix("height=") {
+                    if rec.height.is_none() {
+                        rec.height = parse_positive_u32(v);
+                    }
+                } else if let Some(v) = line.strip_prefix("duration=") {
+                    if let Some(d) = parse_positive_f64(v) {
+                        rec.duration = Some(d);
+                    }
+                } else if let Some(v) = line.strip_prefix("DISPOSITION:attached_pic=") {
+                    if v.trim() == "1" {
+                        rec.attached_pic = true;
                     }
                 }
             }
-        } else if let Some(v) = line.strip_prefix("height=") {
-            if height.is_none() {
-                if let Ok(h) = v.trim().parse::<u32>() {
-                    if h > 0 {
-                        height = Some(h);
+            ProbeSection::Format => {
+                if let Some(v) = line.strip_prefix("duration=") {
+                    if let Some(d) = parse_positive_f64(v) {
+                        format_duration = Some(d);
+                    }
+                } else if let Some(v) = line.strip_prefix("bit_rate=") {
+                    if let Ok(br) = v.trim().parse::<u64>() {
+                        if br > 0 {
+                            bit_rate = Some(br);
+                        }
                     }
                 }
             }
-        } else if let Some(v) = line.strip_prefix("bit_rate=") {
-            if let Ok(br) = v.trim().parse::<u64>() {
-                if br > 0 {
-                    bit_rate = Some(br);
+            ProbeSection::Flat => {
+                if let Some(v) = line.strip_prefix("codec_type=") {
+                    if let Some(prev) = current_stream.take() {
+                        commit_stream_record(
+                            prev,
+                            &mut width,
+                            &mut height,
+                            &mut stream_duration,
+                            &mut has_audio,
+                        );
+                    }
+                    let codec = v.trim().to_string();
+                    if codec == "audio" {
+                        has_audio = true;
+                    }
+                    current_stream = Some(StreamProbeRecord {
+                        codec_type: Some(codec),
+                        ..Default::default()
+                    });
+                } else if let Some(v) = line.strip_prefix("width=") {
+                    if let Some(rec) = current_stream.as_mut() {
+                        if rec.width.is_none() {
+                            rec.width = parse_positive_u32(v);
+                        }
+                    }
+                } else if let Some(v) = line.strip_prefix("height=") {
+                    if let Some(rec) = current_stream.as_mut() {
+                        if rec.height.is_none() {
+                            rec.height = parse_positive_u32(v);
+                        }
+                    }
+                } else if let Some(v) = line.strip_prefix("DISPOSITION:attached_pic=") {
+                    if let Some(rec) = current_stream.as_mut() {
+                        if v.trim() == "1" {
+                            rec.attached_pic = true;
+                        }
+                    }
+                } else if let Some(v) = line.strip_prefix("duration=") {
+                    if let Some(d) = parse_positive_f64(v) {
+                        if let Some(rec) = current_stream.as_mut() {
+                            if rec.duration.is_none() {
+                                rec.duration = Some(d);
+                            } else {
+                                format_duration = Some(d);
+                            }
+                        } else {
+                            format_duration = Some(d);
+                        }
+                    }
+                } else if let Some(v) = line.strip_prefix("bit_rate=") {
+                    if let Ok(br) = v.trim().parse::<u64>() {
+                        if br > 0 {
+                            bit_rate = Some(br);
+                        }
+                    }
                 }
             }
         }
     }
 
+    if let Some(prev) = current_stream.take() {
+        commit_stream_record(
+            prev,
+            &mut width,
+            &mut height,
+            &mut stream_duration,
+            &mut has_audio,
+        );
+    }
+
+    let duration_secs = format_duration.or(stream_duration).unwrap_or(0.0);
     if !duration_secs.is_finite() || duration_secs <= 0.0 {
         return Err("Could not determine media duration from ffprobe output".to_string());
     }
@@ -1182,9 +1433,9 @@ pub fn probe_media(src: &Path, backends: &Backends) -> Result<MediaInfo, String>
             "-v",
             "error",
             "-show_entries",
-            "format=duration,bit_rate:stream=codec_type,width,height",
+            "format=duration,bit_rate:stream=codec_type,width,height,duration:stream_disposition=attached_pic",
             "-of",
-            "default=noprint_wrappers=1",
+            "default",
         ])
         .arg(normalize_tool_path(src))
         .output()
@@ -1947,5 +2198,151 @@ duration=4.5\n";
         );
         let expected_max = format!("--size={}", i32::MAX);
         assert!(huge.get_args().any(|a| a == expected_max.as_str()));
+    }
+
+    #[test]
+    fn shrink_profile_parse_values_and_max_dim_override() {
+        let cases = [
+            ("discord", ShrinkProfile::Discord, 10_000_000, None),
+            ("DISCORD", ShrinkProfile::Discord, 10_000_000, None),
+            (
+                "discord-nitro",
+                ShrinkProfile::DiscordNitro,
+                50_000_000,
+                None,
+            ),
+            ("nitro", ShrinkProfile::DiscordNitro, 50_000_000, None),
+            ("email", ShrinkProfile::Email, 25_000_000, None),
+            ("web", ShrinkProfile::Web, 1_000_000, Some(1920)),
+            ("thumbnail", ShrinkProfile::Thumbnail, 250_000, Some(640)),
+            (" thumb ", ShrinkProfile::Thumbnail, 250_000, Some(640)),
+        ];
+        for (input, expected, bytes, max_dim) in cases {
+            let p = ShrinkProfile::parse(input)
+                .unwrap_or_else(|| panic!("expected profile for {input:?}"));
+            assert_eq!(p, expected);
+            assert_eq!(p.target_bytes(), bytes);
+            assert_eq!(p.default_max_dim(), max_dim);
+            assert_eq!(ShrinkProfile::parse(p.as_str()), Some(expected));
+        }
+
+        // VideoPreset names must never collide with ShrinkProfile names.
+        for speed in [
+            "fast", "faster", "medium", "balanced", "slow", "high", "quality",
+        ] {
+            assert!(VideoPreset::parse(speed).is_some());
+            assert_eq!(ShrinkProfile::parse(speed), None);
+        }
+        assert_eq!(ShrinkProfile::parse("unknown"), None);
+
+        // apply_to sets default max_dim when unset, and preserves explicit max_dim.
+        let mut opts = ShrinkOptions::default();
+        ShrinkProfile::Web.apply_to(&mut opts);
+        assert_eq!(opts.goal, ShrinkGoal::TargetBytes(1_000_000));
+        assert_eq!(opts.max_dim, Some(1920));
+
+        let mut custom = ShrinkOptions {
+            max_dim: Some(1280),
+            ..Default::default()
+        };
+        ShrinkProfile::Thumbnail.apply_to(&mut custom);
+        assert_eq!(custom.goal, ShrinkGoal::TargetBytes(250_000));
+        assert_eq!(custom.max_dim, Some(1280));
+    }
+
+    #[test]
+    fn parses_ffprobe_sections_stream_duration_fallback_and_video_scoping() {
+        // Format duration=N/A falls back to stream duration; audio stream before video
+        // stream must not pollute video dimensions.
+        let webm_or_gif = "\
+[STREAM]
+codec_type=audio
+width=300
+height=300
+duration=7.250000
+DISPOSITION:attached_pic=0
+[/STREAM]
+[STREAM]
+codec_type=video
+width=1280
+height=720
+duration=7.500000
+DISPOSITION:attached_pic=0
+[/STREAM]
+[FORMAT]
+duration=N/A
+bit_rate=N/A
+[/FORMAT]
+";
+        let info = parse_ffprobe_output(webm_or_gif).unwrap();
+        assert!((info.duration_secs - 7.5).abs() < 1e-6);
+        assert_eq!(info.width, Some(1280));
+        assert_eq!(info.height, Some(720));
+        assert_eq!(info.bit_rate, None);
+        assert!(info.has_audio);
+
+        // Format duration takes precedence over stream duration when both are present.
+        let prefer_format = "\
+[STREAM]
+codec_type=video
+width=1920
+height=1080
+duration=9.500000
+DISPOSITION:attached_pic=0
+[/STREAM]
+[FORMAT]
+duration=10.250000
+bit_rate=3000000
+[/FORMAT]
+";
+        let fmt_info = parse_ffprobe_output(prefer_format).unwrap();
+        assert!((fmt_info.duration_secs - 10.25).abs() < 1e-6);
+        assert_eq!(fmt_info.width, Some(1920));
+        assert_eq!(fmt_info.height, Some(1080));
+        assert_eq!(fmt_info.bit_rate, Some(3_000_000));
+        assert!(!fmt_info.has_audio);
+
+        // Attached cover art stream must be ignored for video dimensions and fallback duration.
+        let cover_art_audio = "\
+[STREAM]
+codec_type=video
+width=600
+height=600
+duration=0.040000
+DISPOSITION:attached_pic=1
+[/STREAM]
+[STREAM]
+codec_type=audio
+duration=182.400000
+DISPOSITION:attached_pic=0
+[/STREAM]
+[FORMAT]
+duration=N/A
+bit_rate=192000
+[/FORMAT]
+";
+        let cover_info = parse_ffprobe_output(cover_art_audio).unwrap();
+        assert!((cover_info.duration_secs - 182.4).abs() < 1e-6);
+        assert_eq!(cover_info.width, None);
+        assert_eq!(cover_info.height, None);
+        assert_eq!(cover_info.bit_rate, Some(192_000));
+        assert!(cover_info.has_audio);
+
+        // Flat (headerless) output with audio stream before video stream still scopes width/height.
+        let flat_audio_first = "\
+codec_type=audio
+width=111
+height=222
+duration=5.0
+codec_type=video
+width=854
+height=480
+duration=5.2
+";
+        let flat_info = parse_ffprobe_output(flat_audio_first).unwrap();
+        assert!((flat_info.duration_secs - 5.2).abs() < 1e-6);
+        assert_eq!(flat_info.width, Some(854));
+        assert_eq!(flat_info.height, Some(480));
+        assert!(flat_info.has_audio);
     }
 }

@@ -344,10 +344,12 @@ fn planned_backend_name(
             }
         }
         (Family::Archive, Family::Archive) => {
-            if backends.has_archives() {
-                Ok("archive".to_string())
+            let extract = planned_archive_extract_tool(src_fmt, backends)?;
+            let pack = planned_archive_pack_tool(target, backends)?;
+            if extract == pack {
+                Ok(extract.to_string())
             } else {
-                Err("Archive conversion requires 'tar', 'bsdtar', or '7z'".to_string())
+                Ok(format!("{extract}+{pack}"))
             }
         }
         (Family::Document, Family::Document | Family::Pdf) => {
@@ -362,6 +364,114 @@ fn planned_backend_name(
             }
         }
         _ => Err(format!("Unsupported conversion: {src_fmt} -> {target}")),
+    }
+}
+
+fn planned_archive_extract_tool(
+    src_fmt: Format,
+    backends: &Backends,
+) -> Result<&'static str, String> {
+    match src_fmt {
+        Format::Tar | Format::TarGz | Format::TarXz | Format::TarBz2 => {
+            if backends.tar.is_some() {
+                Ok("tar")
+            } else if backends.bsdtar.is_some() {
+                Ok("bsdtar")
+            } else {
+                Err("Extracting tar archives requires 'tar' or 'bsdtar'".to_string())
+            }
+        }
+        Format::TarZst => {
+            let tool = if backends.tar.is_some() {
+                "tar"
+            } else if backends.bsdtar.is_some() {
+                "bsdtar"
+            } else {
+                return Err(
+                    "Extracting tar.zst archives requires 'tar' or 'bsdtar' and 'zstd'".to_string(),
+                );
+            };
+            if backends.zstd.is_none() {
+                return Err("Extracting tar.zst archives requires 'zstd'".to_string());
+            }
+            Ok(tool)
+        }
+        Format::Zip => {
+            if backends.bsdtar.is_some() {
+                Ok("bsdtar")
+            } else if backends.unzip.is_some() {
+                Ok("unzip")
+            } else if backends.seven_z.is_some() {
+                Ok("7z")
+            } else {
+                Err("Extracting ZIP archives requires 'bsdtar', 'unzip', or '7z'".to_string())
+            }
+        }
+        Format::SevenZ => {
+            if backends.seven_z.is_some() {
+                Ok("7z")
+            } else {
+                Err("Extracting 7z archives requires '7z'".to_string())
+            }
+        }
+        Format::Rar => {
+            if backends.seven_z.is_some() {
+                Ok("7z")
+            } else if backends.unrar.is_some() {
+                Ok("unrar")
+            } else {
+                Err("Extracting RAR archives requires '7z' or 'unrar'".to_string())
+            }
+        }
+        _ => Err(format!("Unsupported archive format: {src_fmt}")),
+    }
+}
+
+fn planned_archive_pack_tool(target: Format, backends: &Backends) -> Result<&'static str, String> {
+    match target {
+        Format::Zip => {
+            if backends.zip.is_some() {
+                Ok("zip")
+            } else if backends.bsdtar.is_some() {
+                Ok("bsdtar")
+            } else if backends.seven_z.is_some() {
+                Ok("7z")
+            } else {
+                Err("Creating ZIP archives requires 'zip', 'bsdtar', or '7z'".to_string())
+            }
+        }
+        Format::SevenZ => {
+            if backends.seven_z.is_some() {
+                Ok("7z")
+            } else {
+                Err("Creating 7z archives requires '7z'".to_string())
+            }
+        }
+        Format::Tar | Format::TarGz | Format::TarXz | Format::TarBz2 => {
+            if backends.tar.is_some() {
+                Ok("tar")
+            } else if backends.bsdtar.is_some() {
+                Ok("bsdtar")
+            } else {
+                Err("Creating tar archives requires 'tar' or 'bsdtar'".to_string())
+            }
+        }
+        Format::TarZst => {
+            let tool = if backends.tar.is_some() {
+                "tar"
+            } else if backends.bsdtar.is_some() {
+                "bsdtar"
+            } else {
+                return Err(
+                    "Creating tar.zst archives requires 'tar' or 'bsdtar' and 'zstd'".to_string(),
+                );
+            };
+            if backends.zstd.is_none() {
+                return Err("Creating tar.zst archives requires 'zstd'".to_string());
+            }
+            Ok(tool)
+        }
+        _ => Err(format!("Cannot pack archive target: {target}")),
     }
 }
 
@@ -778,6 +888,9 @@ fn extract_archive_safely(
     let safe_stage = normalize_tool_path(stage_dir);
     match src_fmt {
         Format::Tar | Format::TarGz | Format::TarZst | Format::TarXz | Format::TarBz2 => {
+            if src_fmt == Format::TarZst && backends.zstd.is_none() {
+                return Err("Extracting tar.zst archives requires 'zstd'".to_string());
+            }
             let tar = backends
                 .tar
                 .as_deref()
@@ -1041,6 +1154,9 @@ fn pack_archive(
                     cmd.arg("-cJf");
                 }
                 Format::TarZst => {
+                    if backends.zstd.is_none() {
+                        return Err("Creating tar.zst archives requires 'zstd'".to_string());
+                    }
                     cmd.arg("--zstd").arg("-cf");
                 }
                 _ => unreachable!(),
@@ -1502,5 +1618,110 @@ mod tests {
         );
         let dash_args: Vec<&str> = dash_dest.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(dash_args, vec!["-rq", "./-out.zip", "./normal.txt"]);
+    }
+
+    #[test]
+    fn planned_backend_name_archive_matrix_checks_extract_and_pack_tools() {
+        let mut only_tar = empty_backends();
+        only_tar.tar = Some(PathBuf::from("/usr/bin/tar"));
+
+        assert_eq!(
+            planned_backend_name(Format::TarGz, Format::Tar, &only_tar).unwrap(),
+            "tar"
+        );
+        // Only tar cannot handle zip, 7z, rar, or tar.zst.
+        let err_to_zip = planned_backend_name(Format::TarGz, Format::Zip, &only_tar).unwrap_err();
+        assert!(
+            err_to_zip.contains("zip") && err_to_zip.contains("bsdtar"),
+            "{err_to_zip}"
+        );
+
+        let err_from_zip = planned_backend_name(Format::Zip, Format::Tar, &only_tar).unwrap_err();
+        assert!(
+            err_from_zip.contains("unzip") && err_from_zip.contains("bsdtar"),
+            "{err_from_zip}"
+        );
+
+        let err_to_7z = planned_backend_name(Format::TarGz, Format::SevenZ, &only_tar).unwrap_err();
+        assert!(err_to_7z.contains("7z"), "{err_to_7z}");
+
+        let err_from_7z = planned_backend_name(Format::SevenZ, Format::Tar, &only_tar).unwrap_err();
+        assert!(err_from_7z.contains("7z"), "{err_from_7z}");
+
+        let err_from_rar = planned_backend_name(Format::Rar, Format::Tar, &only_tar).unwrap_err();
+        assert!(
+            err_from_rar.contains("unrar") && err_from_rar.contains("7z"),
+            "{err_from_rar}"
+        );
+
+        let err_to_zst =
+            planned_backend_name(Format::TarGz, Format::TarZst, &only_tar).unwrap_err();
+        assert!(err_to_zst.contains("zstd"), "{err_to_zst}");
+
+        let err_from_zst =
+            planned_backend_name(Format::TarZst, Format::Tar, &only_tar).unwrap_err();
+        assert!(err_from_zst.contains("zstd"), "{err_from_zst}");
+
+        // Adding zstd unlocks tar.zst in both directions.
+        let mut tar_and_zstd = only_tar.clone();
+        tar_and_zstd.zstd = Some(PathBuf::from("/usr/bin/zstd"));
+        assert_eq!(
+            planned_backend_name(Format::TarGz, Format::TarZst, &tar_and_zstd).unwrap(),
+            "tar"
+        );
+        assert_eq!(
+            planned_backend_name(Format::TarZst, Format::Tar, &tar_and_zstd).unwrap(),
+            "tar"
+        );
+
+        // Asymmetric zip vs unzip availability.
+        let mut tar_and_zip = only_tar.clone();
+        tar_and_zip.zip = Some(PathBuf::from("/usr/bin/zip"));
+        assert_eq!(
+            planned_backend_name(Format::TarGz, Format::Zip, &tar_and_zip).unwrap(),
+            "tar+zip"
+        );
+        assert!(planned_backend_name(Format::Zip, Format::Tar, &tar_and_zip).is_err());
+
+        let mut tar_and_unzip = only_tar.clone();
+        tar_and_unzip.unzip = Some(PathBuf::from("/usr/bin/unzip"));
+        assert_eq!(
+            planned_backend_name(Format::Zip, Format::Tar, &tar_and_unzip).unwrap(),
+            "unzip+tar"
+        );
+        assert!(planned_backend_name(Format::TarGz, Format::Zip, &tar_and_unzip).is_err());
+
+        // unrar + tar handles rar -> tar.gz, not rar -> 7z.
+        let mut tar_and_unrar = only_tar.clone();
+        tar_and_unrar.unrar = Some(PathBuf::from("/usr/bin/unrar"));
+        assert_eq!(
+            planned_backend_name(Format::Rar, Format::TarGz, &tar_and_unrar).unwrap(),
+            "unrar+tar"
+        );
+        assert!(planned_backend_name(Format::Rar, Format::SevenZ, &tar_and_unrar).is_err());
+
+        // 7z alone handles zip/7z/rar pairs, but not tar output.
+        let mut only_7z = empty_backends();
+        only_7z.seven_z = Some(PathBuf::from("/usr/bin/7z"));
+        assert_eq!(
+            planned_backend_name(Format::SevenZ, Format::Zip, &only_7z).unwrap(),
+            "7z"
+        );
+        assert_eq!(
+            planned_backend_name(Format::Rar, Format::SevenZ, &only_7z).unwrap(),
+            "7z"
+        );
+        assert!(planned_backend_name(Format::SevenZ, Format::Tar, &only_7z).is_err());
+
+        // End-to-end --dry-run reports missing archive tools cleanly instead of falsely succeeding.
+        let root = TempDirGuard::create(&std::env::temp_dir()).unwrap();
+        let src_tgz = root.path().join("bundle.tar.gz");
+        fs::write(&src_tgz, b"\x1f\x8b\x08dummy").unwrap();
+        let dry_opts = ConvertOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let dry_err = convert_file(&src_tgz, Format::SevenZ, &only_tar, &dry_opts).unwrap_err();
+        assert!(dry_err.contains("7z"), "unexpected dry-run err: {dry_err}");
     }
 }

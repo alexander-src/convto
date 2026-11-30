@@ -16,7 +16,7 @@ use convto::format::{detect_format, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file, ShrinkGoal, ShrinkOptions,
-    ShrinkOutcome, VideoPreset,
+    ShrinkOutcome, ShrinkProfile, VideoPreset,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -109,10 +109,11 @@ SHRINK OPTIONS:\n\
   -p, --percent <1-99>   Target percentage of original file size at highest quality\n\
   -q, --quality <1-100>  Direct perceptual quality level (default: 82)\n\
       --lossless         Lossless metadata strip + maximum lossless compression only\n\
+      --profile <name>   Named target profile: discord, discord-nitro, email, web, thumbnail\n\
       --to <fmt>         Optionally change format while shrinking (e.g. webp, avif, mp4, opus)\n\
       --hevc             Use H.265/HEVC (libx265) for MP4/MKV video shrinking\n\
       --max-dim <px>     Cap longest image edge or video resolution (e.g. 1920, 1280)\n\
-      --preset <speed>   Video encoder speed: fast, medium, slow (default: medium)\n\
+      --preset <name>    Video encoder speed (fast, medium, slow) or shrink profile name\n\
       --no-two-pass      Use single-pass video bitrate encoding instead of two-pass\n\
       --keep-metadata    Keep EXIF/GPS/media metadata (default strips metadata)\n\
       --in-place         Atomically replace the original file instead of saving *-shrunk\n\
@@ -155,11 +156,14 @@ GOAL OPTIONS (choose at most one):\n\
   -p, --percent <1-99>   Target percentage of original file size\n\
   -q, --quality <1-100>  Direct perceptual quality level (default: 82)\n\
       --lossless         Lossless metadata strip and recompression only\n\
+      --profile <name>   Named target profile (also accepted by --preset):\n\
+                           discord (10MB), discord-nitro (50MB), email (25MB),\n\
+                           web (1MB, max 1920px), thumbnail (250KB, max 640px)\n\
 \n\
 OTHER OPTIONS:\n\
       --to <fmt>         Change output format while shrinking\n\
-      --max-dim <px>     Cap longest image edge or video resolution (>= 32)\n\
-      --preset <speed>   Video encoder speed: fast, medium, slow\n\
+      --max-dim <px>     Cap longest image edge or video resolution (>= 32; overrides profile)\n\
+      --preset <name>    Video encoder speed (fast, medium, slow) or shrink profile name\n\
       --hevc             Use H.265/HEVC (libx265) for MP4/MKV\n\
       --no-two-pass      Use single-pass video bitrate encoding\n\
       --keep-metadata    Keep metadata instead of stripping\n\
@@ -247,7 +251,7 @@ fn set_shrink_goal(
     if let Some(prev) = *goal_flag {
         if prev != flag {
             return Err(format!(
-                "conflicting shrink goal options '{prev}' and '{flag}' (choose one of --target-size, --percent, --quality, or --lossless)"
+                "conflicting shrink goal options '{prev}' and '{flag}' (choose one of --target-size, --percent, --quality, --lossless, or --profile)"
             ));
         }
     }
@@ -261,6 +265,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut opts = ConvertOptions::default();
     let mut shrink_opts = ShrinkOptions::default();
     let mut shrink_goal_flag: Option<&'static str> = None;
+    let mut shrink_profile: Option<ShrinkProfile> = None;
     let mut metadata_flag: Option<&'static str> = None;
     let mut launch_gui = false;
     let mut json_output = false;
@@ -474,21 +479,67 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     }
                 }
             }
+            "--profile" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--profile",
+                    "--profile requires discord, discord-nitro, email, web, or thumbnail",
+                )?;
+                let Some(profile) = ShrinkProfile::parse(v) else {
+                    return Err(format!(
+                        "invalid --profile '{v}' (expected discord, discord-nitro, email, web, or thumbnail)"
+                    ));
+                };
+                if let Some(prev) = shrink_profile {
+                    if prev != profile {
+                        return Err(format!(
+                            "conflicting shrink profiles '{}' and '{}'",
+                            prev.as_str(),
+                            profile.as_str()
+                        ));
+                    }
+                }
+                set_shrink_goal(
+                    &mut shrink_opts,
+                    &mut shrink_goal_flag,
+                    "--profile",
+                    ShrinkGoal::TargetBytes(profile.target_bytes()),
+                )?;
+                shrink_profile = Some(profile);
+            }
             "--preset" => {
                 let v = take_opt_value(
                     args,
                     &mut i,
                     inline_val,
                     "--preset",
-                    "--preset requires fast, medium, or slow",
+                    "--preset requires fast, medium, slow, or a shrink profile (discord, discord-nitro, email, web, thumbnail)",
                 )?;
-                match VideoPreset::parse(v) {
-                    Some(p) => shrink_opts.preset = p,
-                    None => {
-                        return Err(format!(
-                            "invalid --preset '{v}' (expected fast, medium, or slow)"
-                        ));
+                if let Some(p) = VideoPreset::parse(v) {
+                    shrink_opts.preset = p;
+                } else if let Some(profile) = ShrinkProfile::parse(v) {
+                    if let Some(prev) = shrink_profile {
+                        if prev != profile {
+                            return Err(format!(
+                                "conflicting shrink profiles '{}' and '{}'",
+                                prev.as_str(),
+                                profile.as_str()
+                            ));
+                        }
                     }
+                    set_shrink_goal(
+                        &mut shrink_opts,
+                        &mut shrink_goal_flag,
+                        "--profile",
+                        ShrinkGoal::TargetBytes(profile.target_bytes()),
+                    )?;
+                    shrink_profile = Some(profile);
+                } else {
+                    return Err(format!(
+                        "invalid --preset '{v}' (expected fast, medium, slow, or a shrink profile: discord, discord-nitro, email, web, thumbnail)"
+                    ));
                 }
             }
             "-j" | "--jobs" => {
@@ -590,6 +641,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             let files = positional[1..].to_vec();
             if files.is_empty() {
                 return Err("'convto shrink' requires at least one file".to_string());
+            }
+            if let Some(profile) = shrink_profile {
+                if shrink_opts.max_dim.is_none() {
+                    shrink_opts.max_dim = profile.default_max_dim();
+                }
             }
             if shrink_goal_flag.is_none() {
                 shrink_opts.goal = ShrinkGoal::Quality(82);
@@ -834,6 +890,11 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
             "optional perceptual PNG quantization",
         ),
         (
+            "jpegoptim",
+            backends.jpegoptim.as_deref(),
+            "optional fast JPEG shrink & lossless metadata strip",
+        ),
+        (
             "tar",
             backends.tar.as_deref(),
             "tar / tar.gz / tar.zst / tar.xz / tar.bz2",
@@ -844,6 +905,17 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
             "zip / tar archive extraction & packing",
         ),
         ("7z", backends.seven_z.as_deref(), "7z / zip / rar archives"),
+        ("zip", backends.zip.as_deref(), "zip archive creation"),
+        (
+            "unzip",
+            backends.unzip.as_deref(),
+            "zip archive extraction fallback",
+        ),
+        (
+            "unrar",
+            backends.unrar.as_deref(),
+            "rar archive extraction fallback",
+        ),
         ("zstd", backends.zstd.as_deref(), "tar.zst compression"),
         (
             "pandoc",
@@ -1806,5 +1878,91 @@ mod tests {
                 ),
             ])
         );
+    }
+
+    #[test]
+    fn parses_shrink_profiles_via_profile_and_preset_with_max_dim_override_and_conflicts() {
+        let web = parse_args(&svec(&["shrink", "--profile", "web", "photo.jpg"])).unwrap();
+        let CliAction::Shrink { opts, .. } = web else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(opts.goal, ShrinkGoal::TargetBytes(1_000_000));
+        assert_eq!(opts.max_dim, Some(1920));
+
+        // Explicit --max-dim overrides profile default regardless of flag order.
+        for args in [
+            vec!["shrink", "--profile=web", "--max-dim=1280", "photo.jpg"],
+            vec!["shrink", "--max-dim=1280", "--profile=web", "photo.jpg"],
+            vec!["shrink", "--preset=thumbnail", "--max-dim=320", "photo.jpg"],
+            vec!["shrink", "--max-dim=320", "--preset=thumbnail", "photo.jpg"],
+        ] {
+            let act = parse_args(&svec(&args)).unwrap();
+            let CliAction::Shrink { opts, .. } = act else {
+                panic!("expected Shrink action");
+            };
+            let expected_dim = if args.iter().any(|a| a.contains("1280")) {
+                1280
+            } else {
+                320
+            };
+            assert_eq!(opts.max_dim, Some(expected_dim), "args={args:?}");
+        }
+
+        // Video speed preset and profile name can be combined cleanly.
+        let combo = parse_args(&svec(&[
+            "shrink",
+            "--preset=discord-nitro",
+            "--preset=slow",
+            "clip.mp4",
+        ]))
+        .unwrap();
+        let CliAction::Shrink { opts, .. } = combo else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(opts.goal, ShrinkGoal::TargetBytes(50_000_000));
+        assert_eq!(opts.max_dim, None);
+        assert_eq!(opts.preset, VideoPreset::Slow);
+
+        // Email and Discord profiles.
+        let discord = parse_args(&svec(&["shrink", "--preset", "discord", "clip.mp4"])).unwrap();
+        let CliAction::Shrink { opts, .. } = discord else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(opts.goal, ShrinkGoal::TargetBytes(10_000_000));
+        assert_eq!(opts.max_dim, None);
+
+        let email = parse_args(&svec(&["shrink", "--profile=email", "doc.pdf"])).unwrap();
+        let CliAction::Shrink { opts, .. } = email else {
+            panic!("expected Shrink action");
+        };
+        assert_eq!(opts.goal, ShrinkGoal::TargetBytes(25_000_000));
+        assert_eq!(opts.max_dim, None);
+
+        // Conflicting goal flags and conflicting profiles must fail cleanly.
+        for bad in [
+            vec![
+                "shrink",
+                "--profile",
+                "web",
+                "--target-size",
+                "5MB",
+                "a.jpg",
+            ],
+            vec!["shrink", "--target-size=5MB", "--preset=discord", "a.mp4"],
+            vec!["shrink", "--profile=thumbnail", "--percent=50", "a.jpg"],
+            vec!["shrink", "--profile=web", "--quality=80", "a.jpg"],
+            vec!["shrink", "--profile=web", "--lossless", "a.jpg"],
+            vec!["shrink", "--profile=web", "--profile=discord", "a.jpg"],
+            vec!["shrink", "--profile=web", "--preset=email", "a.jpg"],
+        ] {
+            let err = parse_args(&svec(&bad)).unwrap_err();
+            assert!(
+                err.contains("conflicting"),
+                "expected conflict error for {bad:?}, got: {err}"
+            );
+        }
+
+        assert!(parse_args(&svec(&["shrink", "--profile=bogus", "a.jpg"])).is_err());
+        assert!(parse_args(&svec(&["shrink", "--profile=", "a.jpg"])).is_err());
     }
 }
