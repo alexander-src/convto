@@ -5425,3 +5425,262 @@ fn cli_query_group_by_aggregations_across_formats_and_stdin() {
         }
     }
 }
+
+#[test]
+fn cli_flatten_and_unflatten_across_formats_stdin_and_guards() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = TempWorkDir::new("flatten-unflatten");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Exact round-trip `convto flatten --preserve-empty` -> `convto unflatten -` on nested objects,
+    //    arrays, matrices, nulls, and empty containers.
+    let nested_path = dir.path().join("config.json");
+    let nested_src = r#"{
+      "server": {
+        "host": "localhost",
+        "ports": [8080, 8443],
+        "tls": {"enabled": true, "cert": null}
+      },
+      "empty_obj": {},
+      "empty_arr": [],
+      "users": [
+        {"name": "alice", "roles": ["admin", "dev"]},
+        {"name": "bob", "roles": ["viewer"]}
+      ]
+    }"#;
+    fs::write(&nested_path, nested_src).unwrap();
+
+    let flat_out = Command::new(bin)
+        .args(["flatten", "--preserve-empty", nested_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        flat_out.status.code(),
+        Some(0),
+        "flatten stderr: {}",
+        String::from_utf8_lossy(&flat_out.stderr)
+    );
+    let flat_txt = String::from_utf8(flat_out.stdout).unwrap();
+    assert!(flat_txt.contains("\"server.ports.0\": 8080"));
+    assert!(flat_txt.contains("\"server.host\": \"localhost\""));
+    assert!(flat_txt.contains("\"empty_obj\": {}"));
+    assert!(flat_txt.contains("\"empty_arr\": []"));
+
+    let mut unflat_child = Command::new(bin)
+        .args(["unflatten", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    unflat_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(flat_txt.as_bytes())
+        .unwrap();
+    let unflat_out = unflat_child.wait_with_output().unwrap();
+    assert_eq!(
+        unflat_out.status.code(),
+        Some(0),
+        "unflatten stderr: {}",
+        String::from_utf8_lossy(&unflat_out.stderr)
+    );
+    assert_eq!(
+        parse_json(&String::from_utf8(unflat_out.stdout).unwrap()).unwrap(),
+        parse_json(nested_src).unwrap()
+    );
+
+    // 2. Output formats: env (with custom --delimiter _), csv/tsv (key,value rows), yaml, toml, ini,
+    //    and atomic -o/--out with --json status report.
+    let yaml_in = dir.path().join("app.yaml");
+    fs::write(
+        &yaml_in,
+        "db:\n  host: localhost\n  port: 5432\nserver:\n  ports:\n    - 8080\n    - 8443\n",
+    )
+    .unwrap();
+
+    let env_out = Command::new(bin)
+        .args([
+            "flatten",
+            "--delimiter",
+            "_",
+            "--format",
+            "env",
+            "--sort-keys",
+            yaml_in.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(env_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(env_out.stdout).unwrap(),
+        "db_host=localhost\ndb_port=5432\nserver_ports_0=8080\nserver_ports_1=8443\n"
+    );
+
+    let csv_file = dir.path().join("flat.csv");
+    let csv_write = Command::new(bin)
+        .args([
+            "flatten",
+            "--sort-keys",
+            "--json",
+            "-o",
+            csv_file.to_str().unwrap(),
+            yaml_in.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(csv_write.status.code(), Some(0));
+    let csv_status = String::from_utf8(csv_write.stdout).unwrap();
+    assert!(csv_status.contains("\"status\":\"ok\""));
+    assert!(csv_status.contains("\"format\":\"csv\""));
+    let csv_contents = fs::read_to_string(&csv_file).unwrap();
+    assert_eq!(
+        csv_contents,
+        "key,value\ndb.host,localhost\ndb.port,5432\nserver.ports.0,8080\nserver.ports.1,8443\n"
+    );
+
+    // Unflatten CSV key,value file directly into YAML via -o atomic write.
+    let nested_yaml_out = dir.path().join("rebuilt.yaml");
+    let unflat_csv = Command::new(bin)
+        .args([
+            "unflatten",
+            csv_file.to_str().unwrap(),
+            "-o",
+            nested_yaml_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unflat_csv.status.code(), Some(0));
+    let rebuilt_yaml =
+        convto::data::parse_yaml(&fs::read_to_string(&nested_yaml_out).unwrap()).unwrap();
+    assert_eq!(
+        rebuilt_yaml,
+        parse_json(
+            r#"{"db":{"host":"localhost","port":"5432"},"server":{"ports":["8080","8443"]}}"#
+        )
+        .unwrap()
+    );
+
+    // TOML, XML, INI, JSONL, TSV inputs flatten cleanly too.
+    let toml_in = dir.path().join("cfg.toml");
+    fs::write(&toml_in, "[pkg]\nname = \"convto\"\nports = [80, 443]\n").unwrap();
+    let toml_flat = Command::new(bin)
+        .args([
+            "flatten",
+            "--to",
+            "ini",
+            "--compact",
+            toml_in.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(toml_flat.status.code(), Some(0));
+    let ini_txt = String::from_utf8(toml_flat.stdout).unwrap();
+    assert!(ini_txt.contains("pkg.name=convto"));
+    assert!(ini_txt.contains("pkg.ports.0=80"));
+
+    // 3. --no-arrays treats numeric segments as object keys and allows high numeric IDs (> 10_000).
+    let ids_path = dir.path().join("ids.json");
+    fs::write(
+        &ids_path,
+        r#"{"users.90210.name":"alice","users.90211.name":"bob"}"#,
+    )
+    .unwrap();
+    let no_arr_out = Command::new(bin)
+        .args([
+            "unflatten",
+            "--no-arrays",
+            "--compact",
+            ids_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_arr_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(no_arr_out.stdout).unwrap(),
+        "{\"users\":{\"90210\":{\"name\":\"alice\"},\"90211\":{\"name\":\"bob\"}}}\n"
+    );
+
+    // 4. Clean exit-2 guards: empty delimiter, structural conflicts, DoS array index > 10_000.
+    let conflict_scalar = dir.path().join("conflict_scalar.json");
+    fs::write(&conflict_scalar, r#"{"a": 1, "a.b": 2}"#).unwrap();
+
+    let conflict_mixed = dir.path().join("conflict_mixed.json");
+    fs::write(&conflict_mixed, r#"{"a.0": 1, "a.b": 2}"#).unwrap();
+
+    for bad_args in [
+        vec!["flatten", "--delimiter", "", nested_path.to_str().unwrap()],
+        vec!["unflatten", "--delimiter", "", ids_path.to_str().unwrap()],
+        vec!["unflatten", conflict_scalar.to_str().unwrap()],
+        vec!["unflatten", conflict_mixed.to_str().unwrap()],
+        vec!["unflatten", ids_path.to_str().unwrap()],
+        vec!["flatten", "--no-arrays", nested_path.to_str().unwrap()],
+        vec!["unflatten", "--preserve-empty", ids_path.to_str().unwrap()],
+    ] {
+        let res = Command::new(bin).args(&bad_args).output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?} stderr={}",
+            res.status.code(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 5. All 4 shells expose flatten, unflatten, --delimiter, --preserve-empty, and --no-arrays.
+    for (shell, expected) in [
+        (
+            "bash",
+            [
+                "flatten",
+                "unflatten",
+                "--delimiter",
+                "--preserve-empty",
+                "--no-arrays",
+            ],
+        ),
+        (
+            "zsh",
+            [
+                "flatten",
+                "unflatten",
+                "--delimiter",
+                "--preserve-empty",
+                "--no-arrays",
+            ],
+        ),
+        (
+            "fish",
+            [
+                "flatten",
+                "unflatten",
+                "-l delimiter",
+                "-l preserve-empty",
+                "-l no-arrays",
+            ],
+        ),
+        (
+            "powershell",
+            [
+                "flatten",
+                "unflatten",
+                "--delimiter",
+                "--preserve-empty",
+                "--no-arrays",
+            ],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}

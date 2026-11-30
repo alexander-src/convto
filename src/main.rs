@@ -27,6 +27,10 @@ use convto::detect::{find_in_path, Backends};
 use convto::diff::{
     diff_files, format_diff_json, format_diff_text, parse_max_changes, DiffOutputFormat,
 };
+use convto::flatten::{
+    flatten_file, parse_flatten_output_format, unflatten_file, validate_flatten_output_format,
+    FlattenOptions, UnflattenOptions,
+};
 use convto::fmt_cmd::{format_fmt_json, format_fmt_text, format_paths, FmtMode, FmtOptions};
 use convto::format::{detect_format, format_from_path, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
@@ -62,6 +66,8 @@ enum HelpTopic {
     Diff,
     Query,
     Merge,
+    Flatten,
+    Unflatten,
     Fmt,
     Stats,
     Schema,
@@ -110,6 +116,26 @@ enum CliAction {
         out_path: Option<PathBuf>,
         array_strategy: ArrayMergeStrategy,
         data_format: DataFormatOptions,
+        json_output: bool,
+    },
+    Flatten {
+        path: PathBuf,
+        delimiter: String,
+        preserve_empty: bool,
+        from_format: Option<Format>,
+        target_format: Option<Format>,
+        data_format: DataFormatOptions,
+        out_path: Option<PathBuf>,
+        json_output: bool,
+    },
+    Unflatten {
+        path: PathBuf,
+        delimiter: String,
+        no_arrays: bool,
+        from_format: Option<Format>,
+        target_format: Option<Format>,
+        data_format: DataFormatOptions,
+        out_path: Option<PathBuf>,
         json_output: bool,
     },
     Fmt {
@@ -216,6 +242,8 @@ USAGE:\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
   convto query [--where <expr>] [--group-by <field> [--sum|--avg|--min|--max <field>]] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
+  convto flatten [--delimiter <str>] [--preserve-empty] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
+  convto unflatten [--delimiter <str>] [--no-arrays] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
   convto stats [-r] [--from <fmt>] [--json] <path>...\n\
   convto schema [--title <title>] [--strict] [--no-formats] [--format json|yaml|toml] [--compact] [-o <file>] [--from <fmt>] <path|->\n\
@@ -228,7 +256,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|query|merge|fmt|stats|schema|validate|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|merge|flatten|unflatten|fmt|stats|schema|validate|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -439,6 +467,65 @@ EXAMPLES:\n\
   convto merge base.yaml prod.toml local.env -o merged.json\n\
   convto merge --array-strategy unique --sort-keys --to yaml base.json extra.json"
         ),
+        HelpTopic::Flatten => println!(
+            "USAGE:\n\
+  convto flatten [OPTIONS] [--] <path|->\n\
+\n\
+Flatten a nested structured data file (json, jsonl/ndjson, yaml, toml, ini,\n\
+env, xml, csv, tsv) or stdin (-) into a single flat key-value object using\n\
+deterministic delimited paths (e.g. server.ports.0 = 8080, db.host = \"localhost\").\n\
+\n\
+OPTIONS:\n\
+      --delimiter <str>    Key path delimiter (default: '.'; must not be empty)\n\
+      --preserve-empty     Keep empty objects ({{}}) and empty arrays ([]) in flat output\n\
+      --from <fmt>         Force input format (json, jsonl, yaml, toml, ini, env, xml, csv, tsv; stdin defaults to json)\n\
+      --to <fmt>           Output format: json (default), yaml, toml, env, csv, tsv, or ini\n\
+      --format <fmt>       Alias for --to (csv/tsv emit key,value rows; env emits KEY=VAL)\n\
+  -o, --out <file>         Atomically write flattened output to <file> (default: stdout)\n\
+      --compact            Emit minified single-line JSON (or compact YAML/TOML/INI)\n\
+      --sort-keys          Sort flattened keys alphabetically\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML output (default: 2)\n\
+      --json               Print JSON summary when writing to -o/--out (or JSON output to stdout)\n\
+\n\
+EXIT STATUS:\n\
+  0  Flattened cleanly\n\
+  2  Invalid CLI options, empty delimiter, depth limit exceeded, unsupported format, parse, or I/O error\n\
+\n\
+EXAMPLES:\n\
+  convto flatten config.yaml\n\
+  convto flatten --delimiter _ --format env config.json\n\
+  convto flatten --format csv --sort-keys settings.toml -o flat.csv\n\
+  cat config.json | convto flatten --preserve-empty -"
+        ),
+        HelpTopic::Unflatten => println!(
+            "USAGE:\n\
+  convto unflatten [OPTIONS] [--] <path|->\n\
+\n\
+Reconstruct nested objects and arrays from flat delimited key-value pairs\n\
+(including CSV/TSV key,value rows) read from a structured data file or stdin (-).\n\
+\n\
+OPTIONS:\n\
+      --delimiter <str>    Key path delimiter (default: '.'; must not be empty)\n\
+      --no-arrays          Treat numeric path segments as object keys rather than array indices\n\
+      --from <fmt>         Force input format (json, jsonl, yaml, toml, ini, env, xml, csv, tsv; stdin defaults to json)\n\
+      --to <fmt>           Output format: json (default), jsonl, yaml, toml, ini, env, xml, csv, or tsv\n\
+      --format <fmt>       Alias for --to\n\
+  -o, --out <file>         Atomically write nested output to <file> (default: stdout)\n\
+      --compact            Emit minified single-line JSON (or compact YAML/TOML/INI/XML)\n\
+      --sort-keys          Recursively sort reconstructed object keys\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML/XML output (default: 2)\n\
+      --json               Print JSON summary when writing to -o/--out (or JSON output to stdout)\n\
+\n\
+EXIT STATUS:\n\
+  0  Unflattened cleanly\n\
+  2  Invalid CLI options, empty delimiter, structural conflict, array index > 10000, parse, or I/O error\n\
+\n\
+EXAMPLES:\n\
+  convto unflatten flat.json -o nested.yaml\n\
+  convto unflatten --delimiter _ .env --to json\n\
+  convto unflatten --no-arrays flat_ids.json\n\
+  convto flatten config.json --format csv | convto unflatten - --from csv"
+        ),
         HelpTopic::Fmt => println!(
             "USAGE:\n\
   convto fmt [OPTIONS] [--] <path>...\n\
@@ -627,6 +714,8 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "diff" => Some(HelpTopic::Diff),
         "query" => Some(HelpTopic::Query),
         "merge" => Some(HelpTopic::Merge),
+        "flatten" => Some(HelpTopic::Flatten),
+        "unflatten" => Some(HelpTopic::Unflatten),
         "fmt" | "format" => Some(HelpTopic::Fmt),
         "stats" => Some(HelpTopic::Stats),
         "schema" => Some(HelpTopic::Schema),
@@ -732,6 +821,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut schema_strict = false;
     let mut schema_no_formats = false;
     let mut validate_schema: Option<PathBuf> = None;
+    let mut flatten_delimiter: Option<String> = None;
+    let mut flatten_preserve_empty = false;
+    let mut unflatten_no_arrays = false;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
     let mut all_menus = false;
@@ -1297,6 +1389,27 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 validate_schema = Some(PathBuf::from(v));
             }
+            "--delimiter" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--delimiter",
+                    "--delimiter requires a non-empty delimiter string (e.g. '.', '_', '/')",
+                )?;
+                if v.is_empty() {
+                    return Err("--delimiter must not be empty".to_string());
+                }
+                flatten_delimiter = Some(v.to_string());
+            }
+            "--preserve-empty" => {
+                reject_bool_value(flag, inline_val)?;
+                flatten_preserve_empty = true;
+            }
+            "--no-arrays" => {
+                reject_bool_value(flag, inline_val)?;
+                unflatten_no_arrays = true;
+            }
             "--profile" => {
                 let v = take_opt_value(
                     args,
@@ -1436,7 +1549,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, fmt, stats, schema, validate, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, flatten, unflatten, fmt, stats, schema, validate, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -1647,6 +1760,133 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 out_path: merge_out,
                 array_strategy,
                 data_format: opts.data_format,
+                json_output,
+            })
+        }
+        "flatten" => {
+            if positional.len() < 2 {
+                return Err(
+                    "'convto flatten' requires an input file path or '-' for stdin: convto flatten <path|->"
+                        .to_string(),
+                );
+            }
+            if positional.len() > 2 {
+                return Err(
+                    "'convto flatten' accepts a single input file path or '-' for stdin".to_string(),
+                );
+            }
+            if used_out_dir {
+                return Err(
+                    "'convto flatten' writes a single output file: use -o/--out <file> instead of --out-dir"
+                        .to_string(),
+                );
+            }
+            if unflatten_no_arrays {
+                return Err("'--no-arrays' is only supported for 'convto unflatten'".to_string());
+            }
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            let to_fmt = match shrink_opts.target_format {
+                Some(fmt) => Some(validate_flatten_output_format(fmt)?),
+                None => None,
+            };
+            let fmt_flag = match format_arg.as_deref() {
+                Some(raw) => Some(parse_flatten_output_format(raw)?),
+                None => None,
+            };
+            if let (Some(a), Some(b)) = (to_fmt, fmt_flag) {
+                if a != b {
+                    return Err(format!(
+                        "conflicting options '--to {a}' and '--format {b}'"
+                    ));
+                }
+            }
+            let target_format = to_fmt.or(fmt_flag);
+            if json_output && merge_out.is_none() {
+                if let Some(f) = target_format {
+                    if f != Format::Json {
+                        return Err(format!("conflicting options '--json' and format '{f}'"));
+                    }
+                }
+            }
+            Ok(CliAction::Flatten {
+                path: PathBuf::from(&positional[1]),
+                delimiter: flatten_delimiter.unwrap_or_else(|| ".".to_string()),
+                preserve_empty: flatten_preserve_empty,
+                from_format,
+                target_format,
+                data_format: opts.data_format,
+                out_path: merge_out,
+                json_output,
+            })
+        }
+        "unflatten" => {
+            if positional.len() < 2 {
+                return Err(
+                    "'convto unflatten' requires an input file path or '-' for stdin: convto unflatten <path|->"
+                        .to_string(),
+                );
+            }
+            if positional.len() > 2 {
+                return Err(
+                    "'convto unflatten' accepts a single input file path or '-' for stdin"
+                        .to_string(),
+                );
+            }
+            if used_out_dir {
+                return Err(
+                    "'convto unflatten' writes a single output file: use -o/--out <file> instead of --out-dir"
+                        .to_string(),
+                );
+            }
+            if flatten_preserve_empty {
+                return Err(
+                    "'--preserve-empty' is only supported for 'convto flatten'".to_string(),
+                );
+            }
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            let to_fmt = match shrink_opts.target_format {
+                Some(fmt) if fmt.family() == Family::Data => Some(fmt),
+                Some(fmt) => {
+                    return Err(format!(
+                        "invalid --to format '{fmt}' ({}): 'convto unflatten' supports structured data formats only (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)",
+                        fmt.family()
+                    ));
+                }
+                None => None,
+            };
+            let fmt_flag = match format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            if let (Some(a), Some(b)) = (to_fmt, fmt_flag) {
+                if a != b {
+                    return Err(format!(
+                        "conflicting options '--to {a}' and '--format {b}'"
+                    ));
+                }
+            }
+            let target_format = to_fmt.or(fmt_flag);
+            if json_output && merge_out.is_none() {
+                if let Some(f) = target_format {
+                    if f != Format::Json {
+                        return Err(format!("conflicting options '--json' and format '{f}'"));
+                    }
+                }
+            }
+            Ok(CliAction::Unflatten {
+                path: PathBuf::from(&positional[1]),
+                delimiter: flatten_delimiter.unwrap_or_else(|| ".".to_string()),
+                no_arrays: unflatten_no_arrays,
+                from_format,
+                target_format,
+                data_format: opts.data_format,
+                out_path: merge_out,
                 json_output,
             })
         }
@@ -1993,6 +2233,46 @@ fn main() -> ExitCode {
                 data_format,
             };
             cmd_merge(&files, &merge_opts, json_output)
+        }
+        CliAction::Flatten {
+            path,
+            delimiter,
+            preserve_empty,
+            from_format,
+            target_format,
+            data_format,
+            out_path,
+            json_output,
+        } => {
+            let flatten_opts = FlattenOptions {
+                delimiter: &delimiter,
+                preserve_empty,
+                from_format,
+                target_format,
+                data_format,
+                out_path: out_path.as_deref(),
+            };
+            cmd_flatten(&path, &flatten_opts, json_output)
+        }
+        CliAction::Unflatten {
+            path,
+            delimiter,
+            no_arrays,
+            from_format,
+            target_format,
+            data_format,
+            out_path,
+            json_output,
+        } => {
+            let unflatten_opts = UnflattenOptions {
+                delimiter: &delimiter,
+                no_arrays,
+                from_format,
+                target_format,
+                data_format,
+                out_path: out_path.as_deref(),
+            };
+            cmd_unflatten(&path, &unflatten_opts, json_output)
         }
         CliAction::Fmt {
             files,
@@ -2564,6 +2844,80 @@ fn cmd_stats(files: &[String], cfg: &StatsCliConfig<'_>) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn cmd_flatten(path: &Path, opts: &FlattenOptions<'_>, json_output: bool) -> ExitCode {
+    match flatten_file(path, opts) {
+        Ok(res) => {
+            if let Some(ref dest) = res.output_path {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"ok\",\"output\":{},\"input_format\":{},\"format\":{},\"output_bytes\":{}}}",
+                        json_quote(&dest.display().to_string()),
+                        json_quote(res.input_format.ext()),
+                        json_quote(res.output_format.ext()),
+                        res.output_bytes
+                    );
+                } else {
+                    println!(
+                        "Flattened {} -> {} ({}, {})",
+                        path.display(),
+                        dest.display(),
+                        res.output_format,
+                        format_bytes(res.output_bytes as u64)
+                    );
+                }
+            } else {
+                print!("{}", res.rendered);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_unflatten(path: &Path, opts: &UnflattenOptions<'_>, json_output: bool) -> ExitCode {
+    match unflatten_file(path, opts) {
+        Ok(res) => {
+            if let Some(ref dest) = res.output_path {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"ok\",\"output\":{},\"input_format\":{},\"format\":{},\"output_bytes\":{}}}",
+                        json_quote(&dest.display().to_string()),
+                        json_quote(res.input_format.ext()),
+                        json_quote(res.output_format.ext()),
+                        res.output_bytes
+                    );
+                } else {
+                    println!(
+                        "Unflattened {} -> {} ({}, {})",
+                        path.display(),
+                        dest.display(),
+                        res.output_format,
+                        format_bytes(res.output_bytes as u64)
+                    );
+                }
+            } else {
+                print!("{}", res.rendered);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -5839,5 +6193,103 @@ mod tests {
             parse_args(&svec(&["help", "schema"])).unwrap(),
             CliAction::Help(HelpTopic::Schema)
         ));
+    }
+
+    #[test]
+    fn parses_flatten_and_unflatten_subcommand_flags_and_rejects_conflicts() {
+        let fl = parse_args(&svec(&[
+            "flatten",
+            "--delimiter=_",
+            "--preserve-empty",
+            "--from",
+            "yaml",
+            "--format=env",
+            "--sort-keys",
+            "-o",
+            "out.env",
+            "-",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            fl,
+            CliAction::Flatten {
+                ref path,
+                ref delimiter,
+                preserve_empty: true,
+                from_format: Some(Format::Yaml),
+                target_format: Some(Format::Env),
+                out_path: Some(_),
+                ..
+            } if path == Path::new("-") && delimiter == "_"
+        ));
+
+        let uf = parse_args(&svec(&[
+            "unflatten",
+            "--delimiter",
+            "/",
+            "--no-arrays",
+            "--from=csv",
+            "--to",
+            "yaml",
+            "--compact",
+            "flat.csv",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            uf,
+            CliAction::Unflatten {
+                ref path,
+                ref delimiter,
+                no_arrays: true,
+                from_format: Some(Format::Csv),
+                target_format: Some(Format::Yaml),
+                ..
+            } if path == Path::new("flat.csv") && delimiter == "/"
+        ));
+
+        assert!(matches!(
+            parse_args(&svec(&["flatten", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Flatten)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["unflatten", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Unflatten)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "flatten"])).unwrap(),
+            CliAction::Help(HelpTopic::Flatten)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "unflatten"])).unwrap(),
+            CliAction::Help(HelpTopic::Unflatten)
+        ));
+
+        for bad in [
+            vec!["flatten"],
+            vec!["flatten", "a.json", "b.json"],
+            vec!["flatten", "--delimiter", "", "a.json"],
+            vec!["flatten", "--delimiter=", "a.json"],
+            vec!["flatten", "--no-arrays", "a.json"],
+            vec!["flatten", "--preserve-empty=1", "a.json"],
+            vec!["flatten", "--out-dir", "out", "a.json"],
+            vec!["flatten", "--format=xml", "a.json"],
+            vec!["flatten", "--to", "png", "a.json"],
+            vec!["flatten", "--to", "yaml", "--format", "toml", "a.json"],
+            vec!["flatten", "--json", "--format=csv", "a.json"],
+            vec!["unflatten"],
+            vec!["unflatten", "a.json", "b.json"],
+            vec!["unflatten", "--delimiter", "", "a.json"],
+            vec!["unflatten", "--preserve-empty", "a.json"],
+            vec!["unflatten", "--no-arrays=true", "a.json"],
+            vec!["unflatten", "--out-dir", "out", "a.json"],
+            vec!["unflatten", "--to", "png", "a.json"],
+            vec!["unflatten", "--to", "yaml", "--format", "json", "a.json"],
+            vec!["unflatten", "--json", "--format=yaml", "a.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }
