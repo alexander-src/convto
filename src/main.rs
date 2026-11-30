@@ -42,6 +42,10 @@ use convto::query::{
     format_query_value, parse_query_path, parse_select_fields, parse_where_clause,
     query_file_with_options_and_from, QueryError, QueryOptions, QueryOutputFormat,
 };
+use convto::redact::{
+    format_redact_report_json, format_redact_report_text, parse_key_list, parse_redact_paths,
+    redact_file, RedactOptions, RedactRules, DEFAULT_REPLACEMENT,
+};
 use convto::schema::{load_schema_file, schema_file, SchemaOptions, SchemaOutputFormat};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
@@ -68,6 +72,7 @@ enum HelpTopic {
     Query,
     Merge,
     Patch,
+    Redact,
     Flatten,
     Unflatten,
     Fmt,
@@ -128,6 +133,17 @@ enum CliAction {
         data_format: DataFormatOptions,
         out_path: Option<PathBuf>,
         mode: PatchMode,
+        json_output: bool,
+    },
+    Redact {
+        path: PathBuf,
+        rules: RedactRules,
+        from_format: Option<Format>,
+        target_format: Option<Format>,
+        data_format: DataFormatOptions,
+        out_path: Option<PathBuf>,
+        report: bool,
+        fail_if_found: bool,
         json_output: bool,
     },
     Flatten {
@@ -255,6 +271,7 @@ USAGE:\n\
   convto query [--where <expr>] [--group-by <field> [--sum|--avg|--min|--max <field>]] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto patch [--check|-i|-o <file>] [--from <fmt>] [--to|--format <fmt>] [--compact|--indent <1-8>] [--sort-keys] <doc|-> <patch>\n\
+  convto redact [--default-secrets|--presets] [--keys <k1,k2>] [--key-contains <s1,s2>] [--paths <p1,p2>] [--replacement <str>] [--keep-prefix <N>] [--report] [--fail-if-found] [--from <fmt>] [-t|--to <fmt>] [-o <file>] <path|->\n\
   convto flatten [--delimiter <str>] [--preserve-empty] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
   convto unflatten [--delimiter <str>] [--no-arrays] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
@@ -269,7 +286,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|query|merge|patch|flatten|unflatten|fmt|stats|schema|validate|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|merge|patch|redact|flatten|unflatten|fmt|stats|schema|validate|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -512,6 +529,46 @@ EXAMPLES:\n\
   convto patch --in-place Cargo.toml bump.yaml\n\
   convto patch --check settings.json guard.patch.json\n\
   cat config.yaml | convto patch --from yaml --to json - changes.json"
+        ),
+        HelpTopic::Redact => println!(
+            "USAGE:\n\
+  convto redact [OPTIONS] [--] <path|->\n\
+\n\
+Redact secrets and sensitive fields across any structured data file (json,\n\
+jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv) or stdin (-) with zero\n\
+external tools. When none of --keys, --key-contains, or --paths are given,\n\
+--default-secrets is enabled automatically.\n\
+\n\
+OPTIONS:\n\
+      --default-secrets    Match built-in secret keys (password, token, api_key, secret, dsn, ...) and value prefixes (ghp_, github_pat_, sk-, AKIA, -----BEGIN )\n\
+      --presets            Alias for --default-secrets\n\
+      --keys <k1,k2,...>   Case-insensitive exact key names to redact (repeatable)\n\
+      --key-contains <s..> Case-insensitive key substrings to redact (repeatable)\n\
+      --paths <p1,p2,...>  Explicit dot or JSON-Pointer paths (e.g. db.password,/auth/token,users[*].ssn; repeatable)\n\
+      --replacement <str>  Replacement text (default: [REDACTED])\n\
+      --keep-prefix <N>    Keep the first N Unicode chars of non-empty strings before replacement\n\
+      --report             Print only redacted paths and count (never leaks original secret values)\n\
+      --fail-if-found      Exit 1 when one or more values are redacted (for CI leak scanning)\n\
+      --from <fmt>         Force input format (stdin defaults to json)\n\
+  -t, --to <fmt>           Output format (alias --format; default: -o extension or input format)\n\
+  -o, --output <file>      Atomically write redacted output to <file> (alias --out; default: stdout)\n\
+      --pretty             Pretty-print output (default; conflicts with --compact)\n\
+      --compact            Emit minified single-line JSON (or compact YAML/TOML/INI/XML)\n\
+      --sort-keys          Recursively sort object keys in redacted output\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML/XML output (default: 2)\n\
+      --json               Emit JSON report with --report or JSON status with -o/--output\n\
+\n\
+EXIT STATUS:\n\
+  0  Redacted cleanly (or zero secrets found under --fail-if-found)\n\
+  1  One or more secrets were redacted and --fail-if-found was set\n\
+  2  Invalid CLI options, depth limit exceeded, unsupported format, parse, or I/O error\n\
+\n\
+EXAMPLES:\n\
+  convto redact .env\n\
+  convto redact --default-secrets --keep-prefix 4 config.yaml -o config.safe.yaml\n\
+  convto redact --keys email --paths db.password,/auth/token users.json\n\
+  convto redact --default-secrets --report --json --fail-if-found secrets.toml\n\
+  cat config.json | convto redact --default-secrets --compact -"
         ),
         HelpTopic::Flatten => println!(
             "USAGE:\n\
@@ -761,6 +818,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "query" => Some(HelpTopic::Query),
         "merge" => Some(HelpTopic::Merge),
         "patch" => Some(HelpTopic::Patch),
+        "redact" => Some(HelpTopic::Redact),
         "flatten" => Some(HelpTopic::Flatten),
         "unflatten" => Some(HelpTopic::Unflatten),
         "fmt" | "format" => Some(HelpTopic::Fmt),
@@ -871,6 +929,15 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut flatten_delimiter: Option<String> = None;
     let mut flatten_preserve_empty = false;
     let mut unflatten_no_arrays = false;
+    let mut pretty_flag = false;
+    let mut redact_keys_raw: Vec<String> = Vec::new();
+    let mut redact_key_contains_raw: Vec<String> = Vec::new();
+    let mut redact_paths_raw: Vec<String> = Vec::new();
+    let mut redact_default_secrets = false;
+    let mut redact_replacement: Option<String> = None;
+    let mut redact_keep_prefix: Option<usize> = None;
+    let mut redact_report = false;
+    let mut redact_fail_if_found = false;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
     let mut all_menus = false;
@@ -1079,13 +1146,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     used_out_dir = true;
                 }
             }
-            "--out" => {
+            "--out" | "--output" => {
                 let v = take_opt_value(
                     args,
                     &mut i,
                     inline_val,
-                    "--out",
-                    "--out requires an output file path",
+                    flag,
+                    "--out/--output requires an output file path",
                 )?;
                 merge_out = Some(PathBuf::from(v));
             }
@@ -1196,12 +1263,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     }
                 }
             }
-            "--to" => {
+            "-t" | "--to" => {
                 let v = take_opt_value(
                     args,
                     &mut i,
                     inline_val,
-                    "--to",
+                    flag,
                     "--to requires a target format",
                 )?;
                 match Format::parse(v) {
@@ -1243,8 +1310,18 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 )?;
                 opts.audio_bitrate = Some(parse_audio_bitrate(v)?);
             }
+            "--pretty" => {
+                reject_bool_value(flag, inline_val)?;
+                if opts.data_format.compact {
+                    return Err("conflicting options '--pretty' and '--compact'".to_string());
+                }
+                pretty_flag = true;
+            }
             "--compact" => {
                 reject_bool_value(flag, inline_val)?;
+                if pretty_flag {
+                    return Err("conflicting options '--pretty' and '--compact'".to_string());
+                }
                 if opts.data_format.indent.is_some() {
                     return Err("conflicting options '--compact' and '--indent'".to_string());
                 }
@@ -1457,6 +1534,71 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 reject_bool_value(flag, inline_val)?;
                 unflatten_no_arrays = true;
             }
+            "--keys" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--keys",
+                    "--keys requires one or more comma-separated key names",
+                )?;
+                redact_keys_raw.push(v.to_string());
+            }
+            "--key-contains" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--key-contains",
+                    "--key-contains requires one or more comma-separated key substrings",
+                )?;
+                redact_key_contains_raw.push(v.to_string());
+            }
+            "--paths" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--paths",
+                    "--paths requires one or more comma-separated dot or JSON-Pointer paths",
+                )?;
+                redact_paths_raw.push(v.to_string());
+            }
+            "--presets" | "--default-secrets" => {
+                reject_bool_value(flag, inline_val)?;
+                redact_default_secrets = true;
+            }
+            "--replacement" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--replacement",
+                    "--replacement requires a replacement string (e.g. '[REDACTED]')",
+                )?;
+                redact_replacement = Some(v.to_string());
+            }
+            "--keep-prefix" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--keep-prefix",
+                    "--keep-prefix requires a non-negative integer",
+                )?;
+                let n = v.trim().parse::<usize>().map_err(|_| {
+                    format!("invalid --keep-prefix '{v}' (expected non-negative integer)")
+                })?;
+                redact_keep_prefix = Some(n);
+            }
+            "--report" => {
+                reject_bool_value(flag, inline_val)?;
+                redact_report = true;
+            }
+            "--fail-if-found" => {
+                reject_bool_value(flag, inline_val)?;
+                redact_fail_if_found = true;
+            }
             "--profile" => {
                 let v = take_opt_value(
                     args,
@@ -1596,7 +1738,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, patch, flatten, unflatten, fmt, stats, schema, validate, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, patch, redact, flatten, unflatten, fmt, stats, schema, validate, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -1896,6 +2038,100 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 data_format: opts.data_format,
                 out_path: merge_out,
                 mode,
+                json_output,
+            })
+        }
+        "redact" => {
+            if positional.len() < 2 {
+                return Err(
+                    "'convto redact' requires an input file path or '-' for stdin: convto redact <path|->"
+                        .to_string(),
+                );
+            }
+            if positional.len() > 2 {
+                return Err(
+                    "'convto redact' accepts a single input file path or '-' for stdin".to_string(),
+                );
+            }
+            if used_out_dir {
+                return Err(
+                    "'convto redact' writes a single output file: use -o/--output <file> instead of --out-dir"
+                        .to_string(),
+                );
+            }
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            let to_fmt = match shrink_opts.target_format {
+                Some(fmt) if fmt.family() == Family::Data => Some(fmt),
+                Some(fmt) => {
+                    return Err(format!(
+                        "invalid --to format '{fmt}' ({}): 'convto redact' supports structured data formats only (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)",
+                        fmt.family()
+                    ));
+                }
+                None => None,
+            };
+            let fmt_flag = match format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            if let (Some(a), Some(b)) = (to_fmt, fmt_flag) {
+                if a != b {
+                    return Err(format!(
+                        "conflicting options '--to {a}' and '--format {b}'"
+                    ));
+                }
+            }
+            let mut target_format = to_fmt.or(fmt_flag);
+            if json_output && !redact_report && merge_out.is_none() {
+                if let Some(f) = target_format {
+                    if f != Format::Json {
+                        return Err(format!("conflicting options '--json' and format '{f}'"));
+                    }
+                } else {
+                    target_format = Some(Format::Json);
+                }
+            }
+            let mut keys = Vec::new();
+            for raw in &redact_keys_raw {
+                for item in parse_key_list(raw, "--keys")? {
+                    if !keys.contains(&item) {
+                        keys.push(item);
+                    }
+                }
+            }
+            let mut key_contains = Vec::new();
+            for raw in &redact_key_contains_raw {
+                for item in parse_key_list(raw, "--key-contains")? {
+                    if !key_contains.contains(&item) {
+                        key_contains.push(item);
+                    }
+                }
+            }
+            let mut paths = Vec::new();
+            for raw in &redact_paths_raw {
+                paths.extend(parse_redact_paths(raw)?);
+            }
+            let rules = RedactRules {
+                keys,
+                key_contains,
+                paths,
+                default_secrets: redact_default_secrets,
+                replacement: redact_replacement
+                    .unwrap_or_else(|| DEFAULT_REPLACEMENT.to_string()),
+                keep_prefix: redact_keep_prefix,
+            };
+            Ok(CliAction::Redact {
+                path: PathBuf::from(&positional[1]),
+                rules,
+                from_format,
+                target_format,
+                data_format: opts.data_format,
+                out_path: merge_out,
+                report: redact_report,
+                fail_if_found: redact_fail_if_found,
                 json_output,
             })
         }
@@ -2388,6 +2624,27 @@ fn main() -> ExitCode {
                 mode,
             };
             cmd_patch(&doc_path, &patch_path, &patch_opts, json_output)
+        }
+        CliAction::Redact {
+            path,
+            rules,
+            from_format,
+            target_format,
+            data_format,
+            out_path,
+            report,
+            fail_if_found,
+            json_output,
+        } => {
+            let redact_opts = RedactOptions {
+                rules,
+                from_format,
+                target_format,
+                data_format,
+                out_path: out_path.as_deref(),
+                report_only: report,
+            };
+            cmd_redact(&path, &redact_opts, report, fail_if_found, json_output)
         }
         CliAction::Flatten {
             path,
@@ -3076,6 +3333,61 @@ fn cmd_patch(
                 println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&msg));
             } else {
                 eprintln!("error: {msg}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_redact(
+    path: &Path,
+    opts: &RedactOptions<'_>,
+    report: bool,
+    fail_if_found: bool,
+    json_output: bool,
+) -> ExitCode {
+    match redact_file(path, opts) {
+        Ok(res) => {
+            if report {
+                if json_output {
+                    print!("{}", format_redact_report_json(&res.hits));
+                } else {
+                    print!("{}", format_redact_report_text(&res.hits));
+                }
+            } else if let Some(ref dest) = res.output_path {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"ok\",\"output\":{},\"input_format\":{},\"format\":{},\"redacted_count\":{},\"output_bytes\":{}}}",
+                        json_quote(&dest.display().to_string()),
+                        json_quote(res.input_format.ext()),
+                        json_quote(res.output_format.ext()),
+                        res.hits.len(),
+                        res.output_bytes
+                    );
+                } else {
+                    println!(
+                        "Redacted {} -> {} ({} redacted, {}, {})",
+                        path.display(),
+                        dest.display(),
+                        res.hits.len(),
+                        res.output_format,
+                        format_bytes(res.output_bytes as u64)
+                    );
+                }
+            } else {
+                print!("{}", res.rendered);
+            }
+            if fail_if_found && !res.hits.is_empty() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
             }
             ExitCode::from(2)
         }
@@ -6600,6 +6912,105 @@ mod tests {
             ],
             vec!["patch", "--json", "--format=yaml", "a.json", "p.json"],
             vec!["patch", "--from", "png", "a.json", "p.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_redact_subcommand_flags_and_rejects_conflicts() {
+        let r1 = parse_args(&svec(&[
+            "redact",
+            "--default-secrets",
+            "--keys=email,phone",
+            "--key-contains",
+            "pass",
+            "--paths",
+            "db.password,/auth/token",
+            "--replacement=***",
+            "--keep-prefix",
+            "4",
+            "--report",
+            "--fail-if-found",
+            "--from=yaml",
+            "-t",
+            "json",
+            "--pretty",
+            "--sort-keys",
+            "--output",
+            "safe.json",
+            "--json",
+            "-",
+        ]))
+        .unwrap();
+        let CliAction::Redact {
+            path,
+            rules,
+            from_format,
+            target_format,
+            out_path,
+            report,
+            fail_if_found,
+            json_output,
+            ..
+        } = r1
+        else {
+            panic!("expected Redact action");
+        };
+        assert_eq!(path, PathBuf::from("-"));
+        assert!(rules.default_secrets);
+        assert_eq!(rules.keys, vec!["email", "phone"]);
+        assert_eq!(rules.key_contains, vec!["pass"]);
+        assert_eq!(rules.paths.len(), 2);
+        assert_eq!(rules.replacement, "***");
+        assert_eq!(rules.keep_prefix, Some(4));
+        assert_eq!(from_format, Some(Format::Yaml));
+        assert_eq!(target_format, Some(Format::Json));
+        assert_eq!(out_path, Some(PathBuf::from("safe.json")));
+        assert!(report);
+        assert!(fail_if_found);
+        assert!(json_output);
+
+        // --presets alias works identically to --default-secrets.
+        let r2 = parse_args(&svec(&["redact", "--presets", ".env"])).unwrap();
+        assert!(matches!(
+            r2,
+            CliAction::Redact {
+                ref rules,
+                ..
+            } if rules.default_secrets
+        ));
+
+        assert!(matches!(
+            parse_args(&svec(&["redact", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Redact)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "redact"])).unwrap(),
+            CliAction::Help(HelpTopic::Redact)
+        ));
+
+        for bad in [
+            vec!["redact"],
+            vec!["redact", "a.json", "b.json"],
+            vec!["redact", "--pretty", "--compact", "a.json"],
+            vec!["redact", "--keep-prefix=-1", "a.json"],
+            vec!["redact", "--keep-prefix=abc", "a.json"],
+            vec!["redact", "--keys=", "a.json"],
+            vec!["redact", "--key-contains=", "a.json"],
+            vec!["redact", "--paths=", "a.json"],
+            vec!["redact", "--paths", "$", "a.json"],
+            vec!["redact", "--report=1", "a.json"],
+            vec!["redact", "--fail-if-found=true", "a.json"],
+            vec!["redact", "--presets=1", "a.json"],
+            vec!["redact", "--default-secrets=1", "a.json"],
+            vec!["redact", "--out-dir", "out", "a.json"],
+            vec!["redact", "-t", "png", "a.json"],
+            vec!["redact", "--to", "yaml", "--format", "toml", "a.json"],
+            vec!["redact", "--json", "--format=yaml", "a.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

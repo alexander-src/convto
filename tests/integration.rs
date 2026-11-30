@@ -5915,3 +5915,378 @@ fn cli_rfc6902_json_patch_end_to_end() {
         );
     }
 }
+
+#[test]
+fn cli_redact_secrets_and_pii_across_formats_and_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = TempWorkDir::new("redact-multi-format");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. .env with --default-secrets --keep-prefix 4 --output safe.env + idempotent --presets --report --fail-if-found.
+    let env_in = dir.path().join("prod.env");
+    let env_safe = dir.path().join("safe.env");
+    fs::write(
+        &env_in,
+        concat!(
+            "APP_NAME=convto\n",
+            "WEDNESDAY_MODE=enabled\n",
+            "DATABASE_DSN=postgres://admin:supersecret@db.internal:5432/app\n",
+            "GITHUB_TOKEN=ghp_1234567890abcdef123456\n",
+            "EMPTY_SECRET=\n",
+        ),
+    )
+    .unwrap();
+
+    let env_out = Command::new(bin)
+        .args([
+            "redact",
+            env_in.to_str().unwrap(),
+            "--default-secrets",
+            "--keep-prefix",
+            "4",
+            "--output",
+            env_safe.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        env_out.status.code(),
+        Some(0),
+        "env redact stderr: {}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    let safe_txt = fs::read_to_string(&env_safe).unwrap();
+    assert!(safe_txt.contains("APP_NAME=convto"), "{safe_txt}");
+    assert!(safe_txt.contains("WEDNESDAY_MODE=enabled"), "{safe_txt}");
+    assert!(
+        safe_txt.contains("DATABASE_DSN=post[REDACTED]"),
+        "{safe_txt}"
+    );
+    assert!(
+        safe_txt.contains("GITHUB_TOKEN=ghp_[REDACTED]"),
+        "{safe_txt}"
+    );
+    assert!(
+        !safe_txt.contains("supersecret"),
+        "leaked secret: {safe_txt}"
+    );
+    assert!(
+        !safe_txt.contains("1234567890abcdef"),
+        "leaked token: {safe_txt}"
+    );
+
+    // Re-scanning the already-redacted .env with --presets --report --fail-if-found exits 0 (idempotent).
+    let rescan = Command::new(bin)
+        .args([
+            "redact",
+            env_safe.to_str().unwrap(),
+            "--presets",
+            "--report",
+            "--fail-if-found",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rescan.status.code(),
+        Some(0),
+        "idempotent rescan failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rescan.stdout),
+        String::from_utf8_lossy(&rescan.stderr)
+    );
+    let rescan_txt = String::from_utf8(rescan.stdout).unwrap();
+    assert!(rescan_txt.contains("Redacted 0 values."), "{rescan_txt}");
+
+    // 2. TOML with --default-secrets --report --json --fail-if-found exits 1 and leaks zero secret values.
+    let toml_in = dir.path().join("secrets.toml");
+    fs::write(
+        &toml_in,
+        concat!(
+            "app = \"demo\"\n",
+            "\n",
+            "[auth]\n",
+            "client_secret = \"ultra-sensitive-client-value\"\n",
+            "aws_note = \"AKIAIOSFODNN7EXAMPLE\"\n",
+            "private_pem = \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqh\\n-----END PRIVATE KEY-----\"\n",
+        ),
+    )
+    .unwrap();
+    let toml_report = Command::new(bin)
+        .args([
+            "redact",
+            toml_in.to_str().unwrap(),
+            "--default-secrets",
+            "--report",
+            "--json",
+            "--fail-if-found",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        toml_report.status.code(),
+        Some(1),
+        "expected exit 1, stderr: {}",
+        String::from_utf8_lossy(&toml_report.stderr)
+    );
+    let report_json = String::from_utf8(toml_report.stdout).unwrap();
+    let report_err = String::from_utf8(toml_report.stderr).unwrap();
+    assert!(
+        parse_json(&report_json).is_ok(),
+        "invalid JSON:\n{report_json}"
+    );
+    assert!(
+        report_json.contains("\"redacted_count\":3"),
+        "{report_json}"
+    );
+    assert!(
+        report_json.contains("\"$.auth.client_secret\""),
+        "{report_json}"
+    );
+    assert!(report_json.contains("\"$.auth.aws_note\""), "{report_json}");
+    assert!(
+        report_json.contains("\"$.auth.private_pem\""),
+        "{report_json}"
+    );
+    for leaked in [
+        "ultra-sensitive-client-value",
+        "AKIAIOSFODNN7EXAMPLE",
+        "MIIEvQIBADANBgkqh",
+    ] {
+        assert!(!report_json.contains(leaked), "leaked {leaked} in stdout");
+        assert!(!report_err.contains(leaked), "leaked {leaked} in stderr");
+    }
+
+    // 3. YAML -> JSON with --keys, --key-contains, --paths (JSON Pointer + wildcard dot path),
+    //    --replacement, and multi-byte UTF-8 --keep-prefix 2.
+    let yaml_in = dir.path().join("app.yaml");
+    fs::write(
+        &yaml_in,
+        concat!(
+            "auth:\n",
+            "  token: \"é😀my-secret\"\n",
+            "  public_id: \"pub-123\"\n",
+            "custom_pin: \"9876\"\n",
+            "user_credit_card: \"4111-1111\"\n",
+            "users:\n",
+            "  - name: alice\n",
+            "    ssn: \"123-45-6789\"\n",
+            "  - name: bob\n",
+            "    ssn: \"987-65-4321\"\n",
+        ),
+    )
+    .unwrap();
+    let yaml_out = Command::new(bin)
+        .args([
+            "redact",
+            yaml_in.to_str().unwrap(),
+            "-t",
+            "json",
+            "--compact",
+            "--keys",
+            "custom_pin",
+            "--key-contains",
+            "credit",
+            "--paths",
+            "/auth/token,users[*].ssn",
+            "--replacement",
+            "[MASKED]",
+            "--keep-prefix",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        yaml_out.status.code(),
+        Some(0),
+        "yaml redact stderr: {}",
+        String::from_utf8_lossy(&yaml_out.stderr)
+    );
+    let yaml_json = String::from_utf8(yaml_out.stdout).unwrap();
+    let parsed = parse_json(&yaml_json).unwrap();
+    assert_eq!(
+        parsed,
+        parse_json(
+            r#"{
+              "auth":{"token":"é😀[MASKED]","public_id":"pub-123"},
+              "custom_pin":"98[MASKED]",
+              "user_credit_card":"41[MASKED]",
+              "users":[
+                {"name":"alice","ssn":"12[MASKED]"},
+                {"name":"bob","ssn":"98[MASKED]"}
+              ]
+            }"#
+        )
+        .unwrap()
+    );
+
+    // 4. CSV + JSONL redaction (including Bearer and sk- value prefix detection) + XML @attr.
+    let csv_in = dir.path().join("rows.csv");
+    fs::write(
+        &csv_in,
+        "user,api_key,note\nalice,sk-live-secret999,hello\nbob,plain-val,Bearer eyJhbGciOi\n",
+    )
+    .unwrap();
+    let csv_out = Command::new(bin)
+        .args(["redact", csv_in.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(csv_out.status.code(), Some(0));
+    let csv_txt = String::from_utf8(csv_out.stdout).unwrap();
+    assert!(csv_txt.contains("alice,[REDACTED],hello"), "{csv_txt}");
+    assert!(csv_txt.contains("bob,[REDACTED],[REDACTED]"), "{csv_txt}");
+
+    let jsonl_in = dir.path().join("events.jsonl");
+    fs::write(
+        &jsonl_in,
+        concat!(
+            "{\"event\":\"login\",\"authorization\":\"Bearer topsecret123\"}\n",
+            "{\"event\":\"call\",\"note\":\"sk-proj-abc12345\"}\n",
+        ),
+    )
+    .unwrap();
+    let jsonl_out = Command::new(bin)
+        .args(["redact", jsonl_in.to_str().unwrap(), "--fail-if-found"])
+        .output()
+        .unwrap();
+    assert_eq!(jsonl_out.status.code(), Some(1));
+    let jsonl_txt = String::from_utf8(jsonl_out.stdout).unwrap();
+    assert!(
+        jsonl_txt.contains("\"authorization\":\"[REDACTED]\""),
+        "{jsonl_txt}"
+    );
+    assert!(jsonl_txt.contains("\"note\":\"[REDACTED]\""), "{jsonl_txt}");
+    assert!(!jsonl_txt.contains("topsecret123"));
+    assert!(!jsonl_txt.contains("sk-proj-abc12345"));
+
+    let xml_in = dir.path().join("cfg.xml");
+    fs::write(
+        &xml_in,
+        "<service api_key=\"secret-attr\"><name>edge</name><password>pw123</password></service>",
+    )
+    .unwrap();
+    let xml_out = Command::new(bin)
+        .args([
+            "redact",
+            xml_in.to_str().unwrap(),
+            "--to",
+            "json",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(xml_out.status.code(), Some(0));
+    let xml_json = String::from_utf8(xml_out.stdout).unwrap();
+    assert!(
+        xml_json.contains("\"@api_key\":\"[REDACTED]\""),
+        "{xml_json}"
+    );
+    assert!(
+        xml_json.contains("\"password\":\"[REDACTED]\""),
+        "{xml_json}"
+    );
+    assert!(xml_json.contains("\"name\":\"edge\""), "{xml_json}");
+
+    // 5. Stdin `-` with `--from yaml --to json --pretty --sort-keys`.
+    let mut stdin_child = Command::new(bin)
+        .args([
+            "redact",
+            "-",
+            "--from",
+            "yaml",
+            "--to",
+            "json",
+            "--pretty",
+            "--sort-keys",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"zeta: ok\nalpha_password: s3cr3t\n")
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(0),
+        "stdin stderr: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_txt = String::from_utf8(stdin_out.stdout).unwrap();
+    assert_eq!(
+        stdin_txt,
+        "{\n  \"alpha_password\": \"[REDACTED]\",\n  \"zeta\": \"ok\"\n}\n"
+    );
+
+    // 6. Exit-2 guards: empty --keys, invalid --paths, conflicting --pretty + --compact, missing file.
+    for bad_args in [
+        vec!["redact", yaml_in.to_str().unwrap(), "--keys", " , "],
+        vec!["redact", yaml_in.to_str().unwrap(), "--paths", "/a~2b"],
+        vec!["redact", yaml_in.to_str().unwrap(), "--pretty", "--compact"],
+        vec!["redact", dir.path().join("missing.json").to_str().unwrap()],
+    ] {
+        let res = Command::new(bin).args(&bad_args).output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?} stderr={}",
+            res.status.code(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 7. All 4 shells expose `redact` and its flags.
+    for (shell, expected) in [
+        (
+            "bash",
+            [
+                "redact",
+                "--default-secrets",
+                "--keep-prefix",
+                "--fail-if-found",
+            ],
+        ),
+        (
+            "zsh",
+            [
+                "redact",
+                "--default-secrets",
+                "--keep-prefix",
+                "--fail-if-found",
+            ],
+        ),
+        (
+            "fish",
+            [
+                "redact",
+                "-l default-secrets",
+                "-l keep-prefix",
+                "-l fail-if-found",
+            ],
+        ),
+        (
+            "powershell",
+            [
+                "redact",
+                "--default-secrets",
+                "--keep-prefix",
+                "--fail-if-found",
+            ],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}

@@ -28,9 +28,9 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge patch flatten unflatten fmt stats schema validate info probe targets formats doctor install uninstall completions man help";
+const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge patch redact flatten unflatten fmt stats schema validate info probe targets formats doctor install uninstall completions man help";
 const HELP_TOPICS: &str =
-    "convert shrink diff query merge patch flatten unflatten fmt stats schema validate info targets formats doctor install completions man";
+    "convert shrink diff query merge patch redact flatten unflatten fmt stats schema validate info targets formats doctor install completions man";
 const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
 const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
@@ -40,7 +40,7 @@ const OUTPUT_FORMATS: &str = "text json yaml toml jsonl csv tsv ini env xml raw"
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --group-by --sum --avg --min --max --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --output --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --keys --key-contains --paths --presets --default-secrets --replacement --keep-prefix --report --fail-if-found --pretty --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --group-by --sum --avg --min --max --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile -t --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -79,11 +79,11 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -d -- "${{cur}}") )
             return 0
             ;;
-        --bin|--manifest|--out|--schema)
+        --bin|--manifest|--out|--output|--schema)
             COMPREPLY=( $(compgen -f -- "${{cur}}") )
             return 0
             ;;
-        --to)
+        -t|--to)
             COMPREPLY=( $(compgen -W "${{formats}}" -- "${{cur}}") )
             return 0
             ;;
@@ -119,7 +119,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "{ARRAY_STRATEGIES}" -- "${{cur}}") )
             return 0
             ;;
-        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes|--where|--group-by|--sum|--avg|--min|--max|--select|--sort-by|--limit|--offset|--title|--delimiter)
+        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes|--where|--group-by|--sum|--avg|--min|--max|--select|--sort-by|--limit|--offset|--title|--delimiter|--keys|--key-contains|--paths|--replacement|--keep-prefix)
             return 0
             ;;
     esac
@@ -130,7 +130,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--schema|--array-strategy|--delimiter|--max-changes|--where|--group-by|--sum|--avg|--min|--max|--select|--sort-by|--limit|--offset|--title|--preset|--desktop|--bin|--ext|--exclude|--manifest)
+            -o|--out|--output|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|-t|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--schema|--array-strategy|--delimiter|--keys|--key-contains|--paths|--replacement|--keep-prefix|--max-changes|--where|--group-by|--sum|--avg|--min|--max|--select|--sort-by|--limit|--offset|--title|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -200,6 +200,7 @@ _convto() {{
         'query:Extract values by path from structured data files'
         'merge:Deep-merge two or more structured data files'
         'patch:Apply an RFC 6902 JSON Patch transactionally to structured data'
+        'redact:Redact secrets and sensitive fields across structured data'
         'flatten:Flatten nested structured data into delimited key-value pairs'
         'unflatten:Reconstruct nested objects and arrays from flat delimited pairs'
         'fmt:Canonically format or check structured data files'
@@ -231,7 +232,7 @@ _convto() {{
         '(-f --overwrite)'{{-f,--overwrite}}'[Overwrite existing destination files]' \
         '--force[Force re-encoding or keep output when not smaller]' \
         '(-o --out-dir)'{{-o,--out-dir}}'[Output directory]:directory:_files -/' \
-        '--out[Write merged structured data to file]:file:_files' \
+        '(--out --output)'{{--out,--output}}'[Write output to file]:file:_files' \
         '(-r --recursive)'{{-r,--recursive}}'[Recursively process directory inputs]' \
         '*--ext[Filter files by extension (comma-separated or repeatable)]:extensions:->formats' \
         '*--exclude[Exclude files or directories matching glob]:glob:' \
@@ -246,7 +247,7 @@ _convto() {{
         '(-p --percent)'{{-p,--percent}}'[Target percentage of original size (1-99)]:percent:(25 50 75)' \
         '--lossless[Lossless metadata strip and recompression only]' \
         '--profile[Named shrink profile]:profile:->profiles' \
-        '--to[Change output format while shrinking]:format:->formats' \
+        '(-t --to)'{{-t,--to}}'[Target output format]:format:->formats' \
         '--hevc[Use H.265/HEVC for MP4/MKV video shrinking]' \
         '(--resize --max-dim)'{{--resize,--max-dim}}'[Cap longest dimension in pixels (>= 32)]:pixels:(640 854 1280 1920 2160)' \
         '--fps[Set target frame rate for video/GIF (0.1-240)]:fps:(12 15 24 30 60)' \
@@ -266,6 +267,16 @@ _convto() {{
         '--delimiter[Path delimiter for flatten and unflatten (default .)]:delimiter:' \
         '--preserve-empty[Keep empty objects and arrays in flatten]' \
         '--no-arrays[Treat numeric segments as object keys in unflatten]' \
+        '*--keys[Case-insensitive exact key names to redact]:keys:' \
+        '*--key-contains[Case-insensitive key substrings to redact]:substrings:' \
+        '*--paths[Explicit dot or JSON-Pointer paths to redact]:paths:' \
+        '--default-secrets[Enable built-in secret key and value-prefix detectors in redact]' \
+        '--presets[Alias for --default-secrets in redact]' \
+        '--replacement[Replacement text for redacted values]:text:' \
+        '--keep-prefix[Keep first N chars of non-empty strings before replacement]:count:(2 4 6 8)' \
+        '--report[Print only redacted paths and count without leaking secrets]' \
+        '--fail-if-found[Exit 1 when one or more secrets are redacted]' \
+        '(--compact)--pretty[Pretty-print structured data output]' \
         '--check[Check canonical formatting without modifying files]' \
         '--diff[Print unified diff without modifying files in fmt]' \
         '--stdout[Print single formatted file to stdout in fmt]' \
@@ -361,6 +372,7 @@ complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "query" -d "Extract values by path from structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "merge" -d "Deep-merge two or more structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "patch" -d "Apply an RFC 6902 JSON Patch transactionally to structured data"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "redact" -d "Redact secrets and sensitive fields across structured data"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "flatten" -d "Flatten nested structured data into delimited key-value pairs"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "unflatten" -d "Reconstruct nested objects and arrays from flat delimited pairs"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "fmt" -d "Canonically format or check structured data files"
@@ -430,6 +442,17 @@ complete -c convto -l array-strategy -r -f -a "{ARRAY_STRATEGIES}" -d "How to me
 complete -c convto -l delimiter -r -d "Path delimiter for flatten and unflatten (default .)"
 complete -c convto -l preserve-empty -d "Keep empty objects and arrays in flatten"
 complete -c convto -l no-arrays -d "Treat numeric segments as object keys in unflatten"
+complete -c convto -l output -r -F -d "Output file path (alias for --out)"
+complete -c convto -l keys -r -d "Case-insensitive exact key names to redact"
+complete -c convto -l key-contains -r -d "Case-insensitive key substrings to redact"
+complete -c convto -l paths -r -d "Explicit dot or JSON-Pointer paths to redact"
+complete -c convto -l default-secrets -d "Enable built-in secret detectors in redact"
+complete -c convto -l presets -d "Alias for --default-secrets in redact"
+complete -c convto -l replacement -r -d "Replacement text for redacted values"
+complete -c convto -l keep-prefix -r -d "Keep first N chars before replacement in redact"
+complete -c convto -l report -d "Print only redacted paths and count in redact"
+complete -c convto -l fail-if-found -d "Exit 1 when secrets are redacted"
+complete -c convto -l pretty -d "Pretty-print structured data output"
 complete -c convto -l check -d "Check canonical formatting without modifying files"
 complete -c convto -l diff -d "Print unified diff without modifying files in fmt"
 complete -c convto -l stdout -d "Print single formatted file to stdout in fmt"
@@ -484,10 +507,11 @@ Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
     $helpTopics = "{HELP_TOPICS}".Split(' ')
     $allFlags = "{GLOBAL_FLAGS}".Split(' ')
     $valueFlags = @(
-        '-o', '--out', '--out-dir', '-q', '--quality', '-j', '--jobs',
+        '-o', '--out', '--output', '--out-dir', '-q', '--quality', '-j', '--jobs',
         '-s', '--target-size', '--size', '-p', '--percent',
-        '--profile', '--to', '--max-dim', '--resize', '--fps',
-        '--audio-bitrate', '--indent', '--format', '--from', '--schema', '--array-strategy', '--delimiter', '--max-changes',
+        '--profile', '-t', '--to', '--max-dim', '--resize', '--fps',
+        '--audio-bitrate', '--indent', '--format', '--from', '--schema', '--array-strategy', '--delimiter',
+        '--keys', '--key-contains', '--paths', '--replacement', '--keep-prefix', '--max-changes',
         '--where', '--group-by', '--sum', '--avg', '--min', '--max', '--select', '--sort-by', '--limit', '--offset', '--title',
         '--preset', '--desktop', '--bin', '--ext', '--exclude', '--manifest'
     )
@@ -591,6 +615,7 @@ mod tests {
             "query",
             "merge",
             "patch",
+            "redact",
             "flatten",
             "unflatten",
             "fmt",
@@ -636,6 +661,17 @@ mod tests {
             "delimiter",
             "preserve-empty",
             "no-arrays",
+            "keys",
+            "key-contains",
+            "paths",
+            "default-secrets",
+            "presets",
+            "replacement",
+            "keep-prefix",
+            "report",
+            "fail-if-found",
+            "pretty",
+            "output",
             "check",
             "diff",
             "stdout",

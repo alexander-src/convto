@@ -20,6 +20,7 @@ use convto::query::{
     apply_query_options, eval_query, parse_query_path, parse_select_fields, parse_where_clause,
     QueryOptions,
 };
+use convto::redact::{parse_redact_paths, redact_value, RedactRules};
 use convto::schema::{
     infer_schema_value, is_valid_date, is_valid_date_time, is_valid_email, is_valid_ipv4,
     is_valid_uri, is_valid_uuid, validate_value_against_schema, SchemaInferOptions,
@@ -211,6 +212,7 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         }
         let _ = parse_select_fields(&input);
         let _ = parse_json_pointer(&input);
+        let _ = parse_redact_paths(&input);
 
         let src_fmt = formats[rng.gen_range(formats.len())];
         let dst_fmt = formats[rng.gen_range(formats.len())];
@@ -845,6 +847,14 @@ fn fuzz_structured_roundtrip_invariants() {
         if let Ok(ops) = parse_patch_ops(&b) {
             let _ = apply_patch(&a, &ops);
         }
+        let _ = redact_value(
+            &a,
+            &RedactRules {
+                default_secrets: true,
+                keep_prefix: Some(3),
+                ..Default::default()
+            },
+        );
         let ja = emit_json(&a);
         let jb = emit_json(&b);
         let _ = unified_line_diff(Path::new("fuzz.json"), &ja, &jb);
