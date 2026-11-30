@@ -23,6 +23,12 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .B convto merge
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
 .br
+.B convto fmt
+[\fB\-i\fR|\fB\-\-in\-place\fR|\fB\-\-write\fR|\fB\-\-check\fR|\fB\-\-diff\fR|\fB\-\-stdout\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-r\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
+.br
+.B convto stats
+[\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIPATH\fR...
+.br
 .B convto validate
 [\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-fail\-fast\fR] [\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
 .br
@@ -92,6 +98,21 @@ formats (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR
 left\-to\-right with overlay keys winning, while arrays follow
 \fB\-\-array\-strategy\fR (\fBreplace\fR, \fBappend\fR, or \fBunique\fR).
 Writes atomically to \fB\-o\fR/\fB\-\-out\fR or prints to standard output.
+.TP
+.B fmt \fIPATH\fR...
+Canonically format structured data files (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR,
+\fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR, \fBcsv\fR, or
+\fBtsv\fR). Writes changed files atomically in place by default (skipping
+unchanged files to preserve mtime), checks formatting as a read\-only CI gate
+with \fB\-\-check\fR, previews unified line diffs with \fB\-\-diff\fR, or
+streams a single formatted file to standard output with \fB\-\-stdout\fR.
+.TP
+.B stats \fIPATH\fR...
+Compute schema and numeric summaries across structured data files: record or
+top\-level key counts, maximum nesting depth, per\-column inferred types
+(\fBnull\fR, \fBbool\fR, \fBint\fR, \fBfloat\fR, \fBstring\fR, \fBarray\fR,
+\fBobject\fR, or \fBmixed\fR), non\-null/null/unique counts, and exact
+\fBmin\fR, \fBmax\fR, \fBmean\fR, and \fBmedian\fR for numeric columns.
 .TP
 .B validate \fIPATH\fR...
 Validate syntax and structure across structured data files (\fBjson\fR,
@@ -256,7 +277,7 @@ Atomically replace the original file instead of writing a \fB\-shrunk\fR sibling
 .TP
 .B \-\-gui
 Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
-.SS Diff, Query, Merge, and Validate Options
+.SS Diff, Query, Merge, Format, Stats, and Validate Options
 .TP
 .B \-\-format \fIFMT\fR
 Select output format: \fBtext\fR (default) or \fBjson\fR for \fBconvto diff\fR,
@@ -281,16 +302,32 @@ Control how \fBconvto merge\fR combines arrays at matching paths: \fBreplace\fR
 order).
 .TP
 .B \-\-from \fIFMT\fR
-Force the structured data parser format in \fBconvto validate\fR or
-\fBconvto merge\fR (\fBjson\fR, \fBjsonl\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR,
-\fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR).
+Force the structured data parser format in \fBconvto validate\fR,
+\fBconvto merge\fR, \fBconvto fmt\fR, or \fBconvto stats\fR (\fBjson\fR,
+\fBjsonl\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR,
+\fBcsv\fR, or \fBtsv\fR).
+.TP
+.B \-\-check
+In \fBconvto fmt\fR, verify files are already canonically formatted without
+modifying disk (exits 1 if any file would change).
+.TP
+.B \-\-diff
+In \fBconvto fmt\fR, print unified line diffs for unformatted files without
+modifying disk (exits 1 if any file would change).
+.TP
+.B \-\-stdout
+In \fBconvto fmt\fR, print a single formatted file to standard output without
+modifying disk.
+.TP
+.BR \-i ", " \-\-in\-place ", " \-\-write
+In \fBconvto fmt\fR, format changed files atomically in place (default mode).
 .TP
 .B \-\-fail\-fast
 Stop \fBconvto validate\fR immediately after the first invalid file.
 .TP
 .BR \-q ", " \-\-quiet
-Suppress normal output in \fBconvto validate\fR and signal status via exit code
-only.
+Suppress normal output in \fBconvto validate\fR or \fBconvto fmt\fR and signal
+status via exit code only.
 .SS Desktop Integration Options
 .TP
 .B \-\-desktop \fIauto|dolphin|nautilus|nemo|thunar|all\fR
@@ -376,6 +413,12 @@ Deep\-merge YAML, TOML, and ENV overlays into a single sorted JSON file:
 convto merge \-\-array\-strategy unique \-\-sort\-keys base.yaml prod.toml local.env \-o merged.json
 .EE
 .TP
+Check canonical formatting in CI or summarize tabular column statistics:
+.EX
+convto fmt \-\-check \-r \-\-sort\-keys ./configs
+convto stats \-\-json metrics.csv events.jsonl
+.EE
+.TP
 Validate structured data files recursively with a JSON report:
 .EX
 convto validate \-r \-\-json ./configs
@@ -441,11 +484,17 @@ mod tests {
             "\\-\\-from",
             "\\-\\-array\\-strategy",
             "\\-\\-out",
+            "\\-\\-check",
+            "\\-\\-diff",
+            "\\-\\-stdout",
+            "\\-\\-write",
             "\\-\\-fail\\-fast",
             "\\-\\-quiet",
             "convto diff",
             "convto query",
             "convto merge",
+            "convto fmt",
+            "convto stats",
             "convto validate",
             "SQLite",
             "ELF64",

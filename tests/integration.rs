@@ -3893,3 +3893,259 @@ fn cli_merge_and_tar_sqlite_binary_info_probes() {
         }
     }
 }
+
+#[test]
+fn cli_fmt_and_stats_end_to_end() {
+    let dir = TempWorkDir::new("fmt-and-stats");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Recursive convto fmt --check, --diff, --stdout, in-place atomic write, and idempotency.
+    let tree = dir.path().join("configs");
+    let skip_dir = tree.join("skip");
+    fs::create_dir_all(&skip_dir).unwrap();
+
+    let messy_json = tree.join("app.json");
+    let messy_yaml = tree.join("service.yaml");
+    let messy_toml = tree.join("settings.toml");
+    let messy_env = tree.join(".env");
+    let messy_xml = tree.join("catalog.xml");
+    let excluded_json = skip_dir.join("ignored.json");
+    let non_data = tree.join("notes.txt");
+
+    fs::write(&messy_json, "{\"z\":1,\"a\":2}").unwrap();
+    fs::write(&messy_yaml, "b: 2\na: 1\n").unwrap();
+    fs::write(&messy_toml, "z=1\na=2\n").unwrap();
+    fs::write(&messy_env, "Z_KEY=1\nA_KEY=2\n").unwrap();
+    fs::write(&messy_xml, "<catalog><b/><a/></catalog>").unwrap();
+    fs::write(&excluded_json, "{\"untouched\":true}").unwrap();
+    fs::write(&non_data, "plain text").unwrap();
+
+    // --check exits 1 and leaves files untouched.
+    let check_fail = Command::new(bin)
+        .args([
+            "fmt",
+            "--check",
+            "-r",
+            "--sort-keys",
+            "--exclude",
+            "skip/**",
+            "--json",
+        ])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(check_fail.status.code(), Some(1));
+    let check_fail_out = String::from_utf8(check_fail.stdout).unwrap();
+    assert!(parse_json(&check_fail_out).is_ok());
+    assert!(check_fail_out.contains("\"ok\":false"));
+    assert!(check_fail_out.contains("\"changed\":5"));
+    assert_eq!(
+        fs::read_to_string(&messy_json).unwrap(),
+        "{\"z\":1,\"a\":2}"
+    );
+
+    // --diff exits 1 and prints unified diff without modifying files.
+    let diff_out = Command::new(bin)
+        .args(["fmt", "--diff", "--sort-keys"])
+        .arg(&messy_json)
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(1));
+    let diff_txt = String::from_utf8(diff_out.stdout).unwrap();
+    assert!(diff_txt.contains("--- "));
+    assert!(diff_txt.contains("+++ "));
+    assert!(diff_txt.contains("@@ "));
+    assert_eq!(
+        fs::read_to_string(&messy_json).unwrap(),
+        "{\"z\":1,\"a\":2}"
+    );
+
+    // --stdout formats a single file to stdout without modifying disk.
+    let stdout_fmt = Command::new(bin)
+        .args(["fmt", "--stdout", "--compact", "--sort-keys"])
+        .arg(&messy_json)
+        .output()
+        .unwrap();
+    assert_eq!(stdout_fmt.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(stdout_fmt.stdout).unwrap(),
+        "{\"a\":2,\"z\":1}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&messy_json).unwrap(),
+        "{\"z\":1,\"a\":2}"
+    );
+
+    // In-place recursive format rewrites all 5 data files while skipping `skip/**` and `notes.txt`.
+    let fmt_write = Command::new(bin)
+        .args(["fmt", "-r", "--sort-keys", "--exclude", "skip/**", "--json"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(fmt_write.status.code(), Some(0));
+    let fmt_write_out = String::from_utf8(fmt_write.stdout).unwrap();
+    assert!(parse_json(&fmt_write_out).is_ok());
+    assert!(fmt_write_out.contains("\"ok\":true"));
+    assert!(fmt_write_out.contains("\"changed\":5"));
+    assert_eq!(
+        fs::read_to_string(&messy_json).unwrap(),
+        "{\n  \"a\": 2,\n  \"z\": 1\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&messy_env).unwrap(),
+        "A_KEY=2\nZ_KEY=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&excluded_json).unwrap(),
+        "{\"untouched\":true}"
+    );
+
+    // Record mtime and verify second fmt run skips rewriting unchanged files (preserving mtime!).
+    let mtime_before = fs::metadata(&messy_json).unwrap().modified().unwrap();
+    let fmt_again = Command::new(bin)
+        .args(["fmt", "--sort-keys", "--json"])
+        .arg(&messy_json)
+        .output()
+        .unwrap();
+    assert_eq!(fmt_again.status.code(), Some(0));
+    let fmt_again_out = String::from_utf8(fmt_again.stdout).unwrap();
+    assert!(fmt_again_out.contains("\"changed\":0"));
+    assert!(fmt_again_out.contains("\"unchanged\":1"));
+    assert_eq!(
+        fs::metadata(&messy_json).unwrap().modified().unwrap(),
+        mtime_before
+    );
+
+    // Now --check -q exits 0 with empty stdout/stderr!
+    let check_pass = Command::new(bin)
+        .args([
+            "fmt",
+            "--check",
+            "-q",
+            "-r",
+            "--sort-keys",
+            "--exclude",
+            "skip/**",
+        ])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(check_pass.status.code(), Some(0));
+    assert!(check_pass.stdout.is_empty());
+    assert!(check_pass.stderr.is_empty());
+
+    // 2. convto stats across CSV, JSONL, JSON, YAML, TOML, INI, ENV, XML (exact numeric stats + --json + --from).
+    let metrics_csv = dir.path().join("metrics.csv");
+    fs::write(
+        &metrics_csv,
+        "user,age,score,flag,mixed\nalice,10,2.5,true,1\nbob,,7.5,false,two\ncarol,20,5.0,true,3\ndave,30,10.0,true,4\n",
+    )
+    .unwrap();
+    let events_jsonl = dir.path().join("events.jsonl");
+    fs::write(
+        &events_jsonl,
+        "{\"id\":1,\"ms\":10}\n{\"id\":2,\"ms\":30}\n{\"id\":3,\"ms\":null}\n",
+    )
+    .unwrap();
+    let empty_json = dir.path().join("empty.json");
+    fs::write(&empty_json, "[]\n").unwrap();
+    let ini_file = dir.path().join("app.ini");
+    fs::write(&ini_file, "port = 8080\n[server]\nhost = localhost\n").unwrap();
+    let custom_tsv = dir.path().join("custom.txt");
+    fs::write(&custom_tsv, "k\tv\na\t10\nb\t30\n").unwrap();
+
+    let stats_json = Command::new(bin)
+        .args(["stats", "--json"])
+        .arg(&metrics_csv)
+        .arg(&events_jsonl)
+        .arg(&empty_json)
+        .arg(&ini_file)
+        .arg(&messy_yaml)
+        .arg(&messy_toml)
+        .arg(&messy_env)
+        .arg(&messy_xml)
+        .output()
+        .unwrap();
+    assert!(
+        stats_json.status.success(),
+        "stats --json failed: {}",
+        String::from_utf8_lossy(&stats_json.stderr)
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&stats_json.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 8);
+    for l in &lines {
+        assert!(parse_json(l).is_ok(), "invalid stats NDJSON: {l}");
+    }
+    // metrics.csv: age min=10 max=30 mean=20 median=20 (null=1); score min=2.5 max=10 mean=6.25 median=6.25
+    assert!(lines[0].contains("\"record_count\":4"));
+    assert!(lines[0].contains("\"name\":\"age\",\"type\":\"int\",\"non_null\":3,\"null_count\":1,\"unique_count\":3,\"unique_capped\":false,\"min\":10,\"max\":30,\"mean\":20,\"median\":20"));
+    assert!(lines[0].contains("\"name\":\"score\",\"type\":\"float\",\"non_null\":4,\"null_count\":0,\"unique_count\":4,\"unique_capped\":false,\"min\":2.5,\"max\":10,\"mean\":6.25,\"median\":6.25"));
+    assert!(lines[0].contains("\"name\":\"mixed\",\"type\":\"mixed\""));
+    // events.jsonl: ms min=10 max=30 mean=20 median=20 (null=1)
+    assert!(lines[1].contains("\"name\":\"ms\",\"type\":\"int\",\"non_null\":2,\"null_count\":1,\"unique_count\":2,\"unique_capped\":false,\"min\":10,\"max\":30,\"mean\":20,\"median\":20"));
+    // empty.json
+    assert!(lines[2].contains("\"record_count\":0"));
+    assert!(lines[2].contains("\"columns\":[]"));
+
+    // --from tsv override on .txt file
+    let stats_from = Command::new(bin)
+        .args(["stats", "--from", "tsv", "--json"])
+        .arg(&custom_tsv)
+        .output()
+        .unwrap();
+    assert!(stats_from.status.success());
+    let from_out = String::from_utf8(stats_from.stdout).unwrap();
+    assert!(from_out.contains("\"format\":\"tsv\""));
+    assert!(from_out.contains("\"mean\":20"));
+
+    // Human output check
+    let stats_human = Command::new(bin)
+        .arg("stats")
+        .arg(&metrics_csv)
+        .output()
+        .unwrap();
+    assert!(stats_human.status.success());
+    let human_txt = String::from_utf8(stats_human.stdout).unwrap();
+    assert!(human_txt.contains("4 records, 5 columns, max depth 2"));
+    assert!(human_txt.contains("min=10 max=30 mean=20 median=20"));
+
+    // 3. All 4 shells expose `fmt`, `stats`, `--check`, `--diff`, `--stdout`, and `--write`.
+    for (shell, expected) in [
+        (
+            "bash",
+            ["fmt", "stats", "--check", "--diff", "--stdout", "--write"],
+        ),
+        (
+            "zsh",
+            ["fmt", "stats", "--check", "--diff", "--stdout", "--write"],
+        ),
+        (
+            "fish",
+            [
+                "fmt",
+                "stats",
+                "-l check",
+                "-l diff",
+                "-l stdout",
+                "-l write",
+            ],
+        ),
+        (
+            "powershell",
+            ["fmt", "stats", "--check", "--diff", "--stdout", "--write"],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}
