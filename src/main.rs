@@ -9,7 +9,10 @@ use std::thread;
 use std::time::Instant;
 
 use convto::completions::{generate_completions, Shell};
-use convto::convert::{convert_file_with_reservations, ConvertOptions, Outcome};
+use convto::convert::{
+    convert_file_with_reservations, parse_audio_bitrate, parse_fps, parse_max_dim, ConvertOptions,
+    Outcome,
+};
 use convto::desktop::{
     dolphin_menu_dir, install_menus, uninstall_menus, DesktopTarget, MENU_GROUPS,
 };
@@ -120,6 +123,11 @@ CONVERT OPTIONS:\n\
   -r, --recursive        Recursively process directory inputs (skips directory symlinks)\n\
       --ext <exts>       Filter files by extension (comma-separated or repeatable, e.g. jpg,png)\n\
   -q, --quality <1-100>  Quality preset for lossy image formats (jpg, webp, avif, jxl)\n\
+      --resize <px>      Cap longest image/video dimension or GIF width (>= 32; alias --max-dim)\n\
+      --fps <rate>       Set target frame rate for video/GIF conversions (0.1..=240)\n\
+      --audio-bitrate <r> Set audio bitrate for media conversions (e.g. 128k, 192k, 320k, 1M)\n\
+      --strip-metadata   Strip EXIF/GPS/media metadata (alias --strip)\n\
+      --keep-metadata    Keep EXIF/GPS/media metadata\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
       --delete-source    Delete source file after a successful conversion\n\
       --dry-run          Show planned operations without modifying files\n\
@@ -162,6 +170,11 @@ OPTIONS:\n\
   -r, --recursive        Recursively process directories (preserves subdirs under --out-dir)\n\
       --ext <exts>       Filter files by extension (comma-separated or repeatable)\n\
   -q, --quality <1-100>  Lossy image quality (jpg, webp, avif, jxl)\n\
+      --resize <px>      Cap longest image/video dimension or GIF width (>= 32; alias --max-dim)\n\
+      --fps <rate>       Set target frame rate for video/GIF conversions (0.1..=240)\n\
+      --audio-bitrate <r> Set audio bitrate for audio/video outputs (e.g. 128k, 192k, 320k, 1M)\n\
+      --strip-metadata   Strip EXIF/GPS/media metadata (alias --strip)\n\
+      --keep-metadata    Keep EXIF/GPS/media metadata\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
   -f, --overwrite        Overwrite existing destination files\n\
       --force            Re-encode even when input is already in the target format\n\
@@ -313,7 +326,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut shrink_opts = ShrinkOptions::default();
     let mut shrink_goal_flag: Option<&'static str> = None;
     let mut shrink_profile: Option<ShrinkProfile> = None;
-    let mut metadata_flag: Option<&'static str> = None;
+    let mut metadata_mode: Option<(bool, &'static str)> = None;
     let mut recursive = false;
     let mut ext_filter: Vec<String> = Vec::new();
     let mut launch_gui = false;
@@ -393,24 +406,31 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--keep-metadata" => {
                 reject_bool_value(flag, inline_val)?;
-                if let Some(prev) = metadata_flag {
-                    if prev != "--keep-metadata" {
+                if let Some((prev_strip, prev_flag)) = metadata_mode {
+                    if prev_strip {
                         return Err(format!(
-                            "conflicting options '{prev}' and '--keep-metadata'"
+                            "conflicting options '{prev_flag}' and '--keep-metadata'"
                         ));
                     }
                 }
-                metadata_flag = Some("--keep-metadata");
+                metadata_mode = Some((false, "--keep-metadata"));
+                opts.strip_metadata = false;
                 shrink_opts.strip_metadata = false;
             }
-            "--strip" => {
+            "--strip" | "--strip-metadata" => {
                 reject_bool_value(flag, inline_val)?;
-                if let Some(prev) = metadata_flag {
-                    if prev != "--strip" {
-                        return Err(format!("conflicting options '{prev}' and '--strip'"));
+                let canon = if flag == "--strip-metadata" {
+                    "--strip-metadata"
+                } else {
+                    "--strip"
+                };
+                if let Some((prev_strip, prev_flag)) = metadata_mode {
+                    if !prev_strip {
+                        return Err(format!("conflicting options '{prev_flag}' and '{canon}'"));
                     }
                 }
-                metadata_flag = Some("--strip");
+                metadata_mode = Some((true, canon));
+                opts.strip_metadata = true;
                 shrink_opts.strip_metadata = true;
             }
             "--in-place" => {
@@ -531,20 +551,37 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     }
                 }
             }
-            "--max-dim" => {
+            "--max-dim" | "--resize" => {
                 let v = take_opt_value(
                     args,
                     &mut i,
                     inline_val,
-                    "--max-dim",
-                    "--max-dim requires a positive pixel value (e.g. 1920)",
+                    flag,
+                    "--resize/--max-dim requires a positive pixel value (e.g. 1920)",
                 )?;
-                match v.parse::<u32>() {
-                    Ok(px) if px >= 32 => shrink_opts.max_dim = Some(px),
-                    _ => {
-                        return Err(format!("invalid --max-dim '{v}' (expected >= 32)"));
-                    }
-                }
+                let px = parse_max_dim(v)?;
+                opts.max_dim = Some(px);
+                shrink_opts.max_dim = Some(px);
+            }
+            "--fps" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--fps",
+                    "--fps requires a frame rate between 0.1 and 240 (e.g. 24, 30)",
+                )?;
+                opts.fps = Some(parse_fps(v)?);
+            }
+            "--audio-bitrate" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--audio-bitrate",
+                    "--audio-bitrate requires a bitrate (e.g. 128k, 192k, 320k, 1M)",
+                )?;
+                opts.audio_bitrate = Some(parse_audio_bitrate(v)?);
             }
             "--profile" => {
                 let v = take_opt_value(
@@ -2415,5 +2452,73 @@ mod tests {
             parse_args(&svec(&["completions", "--help"])).unwrap(),
             CliAction::Help(HelpTopic::Completions)
         ));
+    }
+
+    #[test]
+    fn parses_convert_transform_flags_and_validates_bounds() {
+        let conv = parse_args(&svec(&[
+            "--resize=800",
+            "--fps=24",
+            "--audio-bitrate=192K",
+            "--strip-metadata",
+            "mp4",
+            "clip.mkv",
+        ]))
+        .unwrap();
+        let CliAction::Convert { opts, .. } = conv else {
+            panic!("expected Convert action");
+        };
+        assert_eq!(opts.max_dim, Some(800));
+        assert_eq!(opts.fps, Some(24.0));
+        assert_eq!(opts.audio_bitrate.as_deref(), Some("192k"));
+        assert!(opts.strip_metadata);
+
+        // --max-dim and --strip also propagate to ConvertOptions (not silently dropped).
+        let conv2 = parse_args(&svec(&[
+            "--max-dim",
+            "1280",
+            "--strip",
+            "to",
+            "webp",
+            "photo.png",
+        ]))
+        .unwrap();
+        let CliAction::Convert { opts, .. } = conv2 else {
+            panic!("expected Convert action");
+        };
+        assert_eq!(opts.max_dim, Some(1280));
+        assert!(opts.strip_metadata);
+
+        // --keep-metadata clears strip_metadata and conflicts with --strip-metadata.
+        let keep = parse_args(&svec(&["--keep-metadata", "jpg", "photo.png"])).unwrap();
+        let CliAction::Convert { opts, .. } = keep else {
+            panic!("expected Convert action");
+        };
+        assert!(!opts.strip_metadata);
+
+        assert!(parse_args(&svec(&[
+            "--strip-metadata",
+            "--keep-metadata",
+            "jpg",
+            "a.png"
+        ]))
+        .is_err());
+
+        // Boolean =value rejection and invalid transform values.
+        for bad in [
+            vec!["--strip-metadata=1", "jpg", "a.png"],
+            vec!["--resize=16", "jpg", "a.png"],
+            vec!["--resize=abc", "jpg", "a.png"],
+            vec!["--fps=0", "mp4", "a.mkv"],
+            vec!["--fps=300", "mp4", "a.mkv"],
+            vec!["--fps=NaN", "mp4", "a.mkv"],
+            vec!["--audio-bitrate=0k", "mp3", "a.wav"],
+            vec!["--audio-bitrate=128kbps", "mp3", "a.wav"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected parse error for {bad:?}"
+            );
+        }
     }
 }

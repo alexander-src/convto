@@ -1714,3 +1714,207 @@ fn cli_info_probe_and_shell_completions() {
         .unwrap();
     assert_eq!(bad_shell.status.code(), Some(2));
 }
+
+#[test]
+fn cli_convert_transform_flags_validation_dry_run_and_live() {
+    let dir = TempWorkDir::new("cli_convert_transforms");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Help text documents all new convert transform flags.
+    for help_args in [vec!["--help"], vec!["to", "--help"]] {
+        let help = Command::new(bin).args(&help_args).output().unwrap();
+        assert!(help.status.success());
+        let text = String::from_utf8(help.stdout).unwrap();
+        for needle in [
+            "--resize",
+            "--fps",
+            "--audio-bitrate",
+            "--strip-metadata",
+            "--keep-metadata",
+        ] {
+            assert!(
+                text.contains(needle),
+                "help {help_args:?} missing '{needle}':\n{text}"
+            );
+        }
+    }
+
+    // 2. Shell completions expose the new convert transform flags.
+    for (shell, expected) in [
+        (
+            "bash",
+            ["--resize", "--fps", "--audio-bitrate", "--strip-metadata"],
+        ),
+        (
+            "zsh",
+            ["--resize", "--fps", "--audio-bitrate", "--strip-metadata"],
+        ),
+        (
+            "fish",
+            [
+                "-l resize",
+                "-l fps",
+                "-l audio-bitrate",
+                "-l strip-metadata",
+            ],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for flag in expected {
+            assert!(script.contains(flag), "{shell} missing '{flag}'");
+        }
+    }
+
+    // 3. Cross-platform dry-run accepts all transform flags cleanly without touching disk.
+    let json_src = dir.path().join("sample.json");
+    fs::write(&json_src, "{\"ok\":true}\n").unwrap();
+    let dry_out = dir.path().join("dry_never_created");
+    let dry = Command::new(bin)
+        .args([
+            "--resize=800",
+            "--fps=24",
+            "--audio-bitrate=192K",
+            "--strip-metadata",
+            "--dry-run",
+            "--json",
+            "--out-dir",
+        ])
+        .arg(&dry_out)
+        .arg("yaml")
+        .arg(&json_src)
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(!dry_out.exists(), "--dry-run must not create --out-dir");
+    let dry_stdout = String::from_utf8(dry.stdout).unwrap();
+    assert!(
+        dry_stdout.contains("\"status\":\"dry_run\""),
+        "{dry_stdout}"
+    );
+
+    // 4. Invalid transform values and conflicting metadata flags exit with code 2.
+    let bad_invocations: &[&[&str]] = &[
+        &["--resize=16", "yaml"],
+        &["--max-dim=0", "yaml"],
+        &["--resize=abc", "yaml"],
+        &["--fps=0", "yaml"],
+        &["--fps=241", "yaml"],
+        &["--fps=NaN", "yaml"],
+        &["--audio-bitrate=0k", "yaml"],
+        &["--audio-bitrate=128kbps", "yaml"],
+        &["--audio-bitrate=-128k", "yaml"],
+        &["--strip-metadata=1", "yaml"],
+        &["--strip-metadata", "--keep-metadata", "yaml"],
+        &["--strip", "--keep-metadata", "yaml"],
+    ];
+    for args in bad_invocations {
+        let out = Command::new(bin)
+            .args(*args)
+            .arg(&json_src)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 5. Backend-guarded live image resize + metadata strip test.
+    let backends = Backends::probe();
+    if backends.image_tool().is_some() {
+        let ppm_src = dir.path().join("banner.ppm");
+        let mut ppm = b"P6\n200 100\n255\n".to_vec();
+        ppm.resize(ppm.len() + 200 * 100 * 3, 128);
+        fs::write(&ppm_src, &ppm).unwrap();
+
+        let img_res = Command::new(bin)
+            .args(["--resize=64", "--strip-metadata", "png"])
+            .arg(&ppm_src)
+            .output()
+            .unwrap();
+        assert!(
+            img_res.status.success(),
+            "image resize failed: {}",
+            String::from_utf8_lossy(&img_res.stderr)
+        );
+        let png_out = dir.path().join("banner.png");
+        assert!(png_out.exists(), "expected {}", png_out.display());
+        let info = convto::info::inspect_file(&png_out, &backends).unwrap();
+        assert_eq!((info.width, info.height), (Some(64), Some(32)));
+
+        // SVG -> PNG with --resize + --strip-metadata also succeeds and honors dimensions.
+        let svg_src = dir.path().join("badge.svg");
+        fs::write(
+            &svg_src,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\"><rect width=\"200\" height=\"100\" fill=\"blue\"/></svg>",
+        )
+        .unwrap();
+        let svg_res = Command::new(bin)
+            .args(["--resize=80", "--strip-metadata", "png"])
+            .arg(&svg_src)
+            .output()
+            .unwrap();
+        assert!(
+            svg_res.status.success(),
+            "svg resize failed: {}",
+            String::from_utf8_lossy(&svg_res.stderr)
+        );
+        let svg_png = dir.path().join("badge.png");
+        let svg_info = convto::info::inspect_file(&svg_png, &backends).unwrap();
+        let (w, h) = (
+            svg_info.width.expect("svg output PNG width"),
+            svg_info.height.expect("svg output PNG height"),
+        );
+        assert!(w <= 80 && h <= 80 && w.max(h) == 80, "got {w}x{h}");
+    }
+
+    // 6. Backend-guarded live audio bitrate + metadata strip test.
+    if backends.ffmpeg.is_some() {
+        let wav_src = dir.path().join("tone.wav");
+        let sample_rate: u32 = 16_000;
+        let num_samples: u32 = sample_rate / 4;
+        let data_bytes: u32 = num_samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        fs::write(&wav_src, &wav).unwrap();
+
+        let aud_res = Command::new(bin)
+            .args(["--audio-bitrate=128k", "--strip-metadata", "mp3"])
+            .arg(&wav_src)
+            .output()
+            .unwrap();
+        assert!(
+            aud_res.status.success(),
+            "audio convert failed: {}",
+            String::from_utf8_lossy(&aud_res.stderr)
+        );
+        let mp3_out = dir.path().join("tone.mp3");
+        assert!(mp3_out.exists(), "expected {}", mp3_out.display());
+        assert!(fs::metadata(&mp3_out).unwrap().len() > 100);
+    }
+}

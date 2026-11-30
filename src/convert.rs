@@ -20,6 +20,59 @@ pub struct ConvertOptions {
     pub dry_run: bool,
     pub out_dir: Option<PathBuf>,
     pub quality: Option<u8>,
+    pub strip_metadata: bool,
+    pub max_dim: Option<u32>,
+    pub fps: Option<f64>,
+    pub audio_bitrate: Option<String>,
+}
+
+/// Validate a `--resize` / `--max-dim` pixel limit (`>= 32`).
+pub fn parse_max_dim(raw: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(px) if px >= 32 => Ok(px),
+        _ => Err(format!(
+            "invalid dimension '{raw}' (expected integer >= 32)"
+        )),
+    }
+}
+
+/// Validate an `--fps` frame rate value (finite, `0.1..=240.0`).
+pub fn parse_fps(raw: &str) -> Result<f64, String> {
+    match raw.trim().parse::<f64>() {
+        Ok(fps) if fps.is_finite() && (0.1..=240.0).contains(&fps) => Ok(fps),
+        _ => Err(format!("invalid --fps '{raw}' (expected 0.1..=240)")),
+    }
+}
+
+/// Validate and normalize an `--audio-bitrate` value matching `^[1-9][0-9]*[kKmM]?$`
+/// (for example `128k`, `192k`, `320k`, `1M`). Normalizes `K` -> `k` and `m` -> `M`
+/// so ffmpeg never misinterprets lowercase `m` as milli.
+pub fn parse_audio_bitrate(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("invalid --audio-bitrate '' (examples: 128k, 192k, 320k, 1M)".to_string());
+    }
+    let bytes = t.as_bytes();
+    let (digits, suffix) = match bytes[bytes.len() - 1] {
+        b'k' | b'K' => (&t[..t.len() - 1], Some('k')),
+        b'm' | b'M' => (&t[..t.len() - 1], Some('M')),
+        _ => (t, None),
+    };
+    if digits.is_empty()
+        || !matches!(digits.as_bytes()[0], b'1'..=b'9')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits.parse::<u32>().is_err()
+    {
+        return Err(format!(
+            "invalid --audio-bitrate '{raw}' (examples: 128k, 192k, 320k, 1M)"
+        ));
+    }
+    let mut out = String::with_capacity(digits.len() + 1);
+    out.push_str(digits);
+    if let Some(s) = suffix {
+        out.push(s);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -294,7 +347,7 @@ fn convert_file_inner(
         ));
     }
 
-    let backend_label = planned_backend_name(src_fmt, target, backends)?;
+    let backend_label = planned_backend_name_with_opts(src_fmt, target, backends, opts)?;
     let dest = pick_destination_inner(
         src,
         target,
@@ -330,7 +383,7 @@ fn convert_file_inner(
         (Family::Gif, Family::Video)
         | (Family::Audio, Family::Audio)
         | (Family::Video, Family::Video | Family::Audio | Family::Gif) => {
-            convert_media_file(src, src_fmt, target, out_dir, &dest, backends)?;
+            convert_media_file(src, src_fmt, target, out_dir, &dest, backends, opts)?;
             vec![dest]
         }
         (Family::Pdf, Family::Image | Family::Document) => {
@@ -366,16 +419,32 @@ fn convert_file_inner(
     })
 }
 
+#[cfg(test)]
 fn planned_backend_name(
     src_fmt: Format,
     target: Format,
     backends: &Backends,
 ) -> Result<String, String> {
+    planned_backend_name_with_opts(src_fmt, target, backends, &ConvertOptions::default())
+}
+
+fn planned_backend_name_with_opts(
+    src_fmt: Format,
+    target: Format,
+    backends: &Backends,
+    opts: &ConvertOptions,
+) -> Result<String, String> {
     match (src_fmt.family(), target.family()) {
         (Family::Data, Family::Data) => Ok("builtin".to_string()),
         (Family::Image, Family::Image | Family::Gif | Family::Pdf)
         | (Family::Gif, Family::Image) => {
-            if src_fmt == Format::Svg && target == Format::Png && backends.rsvg_convert.is_some() {
+            let prefer_magick_for_svg =
+                src_fmt == Format::Svg && (opts.max_dim.is_some() || opts.strip_metadata);
+            if src_fmt == Format::Svg
+                && target == Format::Png
+                && backends.rsvg_convert.is_some()
+                && (!prefer_magick_for_svg || backends.image_tool().is_none())
+            {
                 Ok("rsvg-convert".to_string())
             } else if backends.magick.is_some() {
                 Ok("magick".to_string())
@@ -569,36 +638,32 @@ fn convert_data_file(
     tmp.commit(dest)
 }
 
-fn convert_image_file(
+fn build_rsvg_convert_command(
+    rsvg: &Path,
+    src: &Path,
+    tmp_out: &Path,
+    opts: &ConvertOptions,
+) -> Command {
+    let mut cmd = Command::new(rsvg);
+    cmd.arg("-f").arg("png");
+    if let Some(max_dim) = opts.max_dim {
+        let px = max_dim.to_string();
+        cmd.arg("-a").arg("-w").arg(&px).arg("-h").arg(&px);
+    }
+    cmd.arg("-o")
+        .arg(normalize_tool_path(tmp_out))
+        .arg(normalize_tool_path(src));
+    cmd
+}
+
+fn build_image_convert_command(
+    tool: &Path,
     src: &Path,
     src_fmt: Format,
     target: Format,
-    out_dir: &Path,
-    dest: &Path,
-    backends: &Backends,
+    tmp_out: &Path,
     opts: &ConvertOptions,
-) -> Result<(), String> {
-    let tmp = TempFileGuard::new(out_dir, target.ext());
-
-    // Prefer native librsvg for crisp SVG -> PNG rendering when installed.
-    let safe_src = normalize_tool_path(src);
-    let safe_tmp = normalize_tool_path(tmp.path());
-    if src_fmt == Format::Svg && target == Format::Png {
-        if let Some(rsvg) = &backends.rsvg_convert {
-            let mut cmd = Command::new(rsvg);
-            cmd.arg("-f")
-                .arg("png")
-                .arg("-o")
-                .arg(&safe_tmp)
-                .arg(&safe_src);
-            run_checked(&mut cmd, "rsvg-convert")?;
-            return tmp.commit(dest);
-        }
-    }
-
-    let tool = backends.image_tool().ok_or_else(|| {
-        "Image conversion requires ImageMagick ('magick' or 'convert')".to_string()
-    })?;
+) -> Command {
     let mut cmd = Command::new(tool);
 
     if src_fmt == Format::Svg {
@@ -608,7 +673,7 @@ fn convert_image_file(
             .arg("192");
     }
 
-    cmd.arg(&safe_src);
+    cmd.arg(normalize_tool_path(src));
 
     // Flatten animated GIF to frame 0 when targeting a static format, without using `[0]`
     // in the filename (which would break on literal brackets in filenames).
@@ -628,10 +693,17 @@ fn convert_image_file(
     }
 
     if target == Format::Ico {
+        let cap = opts.max_dim.map_or(256, |m| m.min(256));
         cmd.arg("-resize")
-            .arg("256x256>")
+            .arg(format!("{cap}x{cap}>"))
             .arg("-define")
             .arg("icon:auto-resize=256,128,64,48,32,16");
+    } else if let Some(max_dim) = opts.max_dim {
+        cmd.arg("-resize").arg(format!("{max_dim}x{max_dim}>"));
+    }
+
+    if opts.strip_metadata {
+        cmd.arg("-strip");
     }
 
     let default_quality = match target {
@@ -644,24 +716,85 @@ fn convert_image_file(
         cmd.arg("-quality").arg(clamped.to_string());
     }
 
-    cmd.arg(&safe_tmp);
-    run_checked(&mut cmd, "magick")?;
-    tmp.commit(dest)
+    cmd.arg(normalize_tool_path(tmp_out));
+    cmd
 }
 
-fn convert_media_file(
+fn convert_image_file(
     src: &Path,
     src_fmt: Format,
     target: Format,
     out_dir: &Path,
     dest: &Path,
     backends: &Backends,
+    opts: &ConvertOptions,
 ) -> Result<(), String> {
-    let ffmpeg = backends
-        .ffmpeg
-        .as_deref()
-        .ok_or_else(|| "Audio/video conversion requires 'ffmpeg'".to_string())?;
     let tmp = TempFileGuard::new(out_dir, target.ext());
+
+    // Prefer native librsvg for crisp SVG -> PNG rendering when installed; when resize or
+    // metadata stripping is requested, use ImageMagick if available, else fall back to rsvg-convert.
+    let prefer_magick_for_svg =
+        src_fmt == Format::Svg && (opts.max_dim.is_some() || opts.strip_metadata);
+    if src_fmt == Format::Svg
+        && target == Format::Png
+        && (!prefer_magick_for_svg || backends.image_tool().is_none())
+    {
+        if let Some(rsvg) = &backends.rsvg_convert {
+            let mut cmd = build_rsvg_convert_command(rsvg, src, tmp.path(), opts);
+            run_checked(&mut cmd, "rsvg-convert")?;
+            return tmp.commit(dest);
+        }
+    }
+
+    let tool = backends.image_tool().ok_or_else(|| {
+        "Image conversion requires ImageMagick ('magick' or 'convert')".to_string()
+    })?;
+    let mut cmd = build_image_convert_command(tool, src, src_fmt, target, tmp.path(), opts);
+    run_checked(&mut cmd, "magick")?;
+    tmp.commit(dest)
+}
+
+fn format_fps_filter_value(fps: f64) -> String {
+    if fps.fract().abs() < 1e-9 {
+        format!("{}", fps.round() as u32)
+    } else {
+        let s = format!("{fps:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn build_video_vf(max_dim: Option<u32>, fps: Option<f64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(f) = fps {
+        parts.push(format!("fps={}", format_fps_filter_value(f)));
+    }
+    match max_dim {
+        Some(limit) => parts.push(format!(
+            "scale='if(gt(iw,ih),min({limit},iw),-2)':'if(gt(iw,ih),-2,min({limit},ih))',scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        )),
+        None => parts.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()),
+    }
+    parts.join(",")
+}
+
+fn build_gif_vf(max_dim: Option<u32>, fps: Option<f64>) -> String {
+    let fps_str = fps
+        .map(format_fps_filter_value)
+        .unwrap_or_else(|| "15".to_string());
+    let width_cap = max_dim.unwrap_or(640);
+    format!(
+        "fps={fps_str},scale='min({width_cap},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+    )
+}
+
+fn build_media_convert_command(
+    ffmpeg: &Path,
+    src: &Path,
+    src_fmt: Format,
+    target: Format,
+    tmp_out: &Path,
+    opts: &ConvertOptions,
+) -> Result<Command, String> {
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-loglevel")
@@ -670,9 +803,15 @@ fn convert_media_file(
         .arg("-i")
         .arg(normalize_tool_path(src));
 
+    let custom_ab = opts.audio_bitrate.as_deref();
     match target {
         Format::Mp3 => {
-            cmd.args(["-vn", "-c:a", "libmp3lame", "-q:a", "2"]);
+            cmd.args(["-vn", "-c:a", "libmp3lame"]);
+            if let Some(br) = custom_ab {
+                cmd.args(["-b:a", br]);
+            } else {
+                cmd.args(["-q:a", "2"]);
+            }
         }
         Format::Wav => {
             cmd.args(["-vn", "-c:a", "pcm_s16le"]);
@@ -681,15 +820,23 @@ fn convert_media_file(
             cmd.args(["-vn", "-c:a", "flac"]);
         }
         Format::Ogg => {
-            cmd.args(["-vn", "-c:a", "libvorbis", "-q:a", "5"]);
+            cmd.args(["-vn", "-c:a", "libvorbis"]);
+            if let Some(br) = custom_ab {
+                cmd.args(["-b:a", br]);
+            } else {
+                cmd.args(["-q:a", "5"]);
+            }
         }
         Format::Opus => {
-            cmd.args(["-vn", "-c:a", "libopus", "-b:a", "128k"]);
+            let br = custom_ab.unwrap_or("128k");
+            cmd.args(["-vn", "-c:a", "libopus", "-b:a", br]);
         }
         Format::M4a => {
-            cmd.args(["-vn", "-c:a", "aac", "-b:a", "192k"]);
+            let br = custom_ab.unwrap_or("192k");
+            cmd.args(["-vn", "-c:a", "aac", "-b:a", br]);
         }
         Format::Mp4 => {
+            let vf = build_video_vf(opts.max_dim, opts.fps);
             if src_fmt == Format::Gif {
                 cmd.args([
                     "-movflags",
@@ -697,16 +844,17 @@ fn convert_media_file(
                     "-pix_fmt",
                     "yuv420p",
                     "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    &vf,
                     "-c:v",
                     "libx264",
                     "-crf",
                     "20",
                 ]);
             } else {
+                let br = custom_ab.unwrap_or("192k");
                 cmd.args([
                     "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    &vf,
                     "-c:v",
                     "libx264",
                     "-pix_fmt",
@@ -718,34 +866,26 @@ fn convert_media_file(
                     "-c:a",
                     "aac",
                     "-b:a",
-                    "192k",
+                    br,
                     "-movflags",
                     "+faststart",
                 ]);
             }
         }
         Format::Mkv => {
+            let vf = build_video_vf(opts.max_dim, opts.fps);
+            let br = custom_ab.unwrap_or("192k");
             cmd.args([
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "22",
-                "-preset",
-                "medium",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
+                "-vf", &vf, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "22", "-preset",
+                "medium", "-c:a", "aac", "-b:a", br,
             ]);
         }
         Format::Mov => {
+            let vf = build_video_vf(opts.max_dim, opts.fps);
+            let br = custom_ab.unwrap_or("192k");
             cmd.args([
                 "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                &vf,
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -757,16 +897,17 @@ fn convert_media_file(
                 "-c:a",
                 "aac",
                 "-b:a",
-                "192k",
+                br,
                 "-movflags",
                 "+faststart",
             ]);
         }
         Format::Webm => {
+            let vf = build_video_vf(opts.max_dim, opts.fps);
             if src_fmt == Format::Gif {
                 cmd.args([
                     "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    &vf,
                     "-c:v",
                     "libvpx-vp9",
                     "-crf",
@@ -777,9 +918,10 @@ fn convert_media_file(
                     "yuv420p",
                 ]);
             } else {
+                let br = custom_ab.unwrap_or("128k");
                 cmd.args([
                     "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    &vf,
                     "-c:v",
                     "libvpx-vp9",
                     "-crf",
@@ -791,20 +933,40 @@ fn convert_media_file(
                     "-c:a",
                     "libopus",
                     "-b:a",
-                    "128k",
+                    br,
                 ]);
             }
         }
         Format::Gif => {
-            cmd.args([
-                "-vf",
-                "fps=15,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
-            ]);
+            let vf = build_gif_vf(opts.max_dim, opts.fps);
+            cmd.args(["-vf", &vf]);
         }
         _ => return Err(format!("Unsupported ffmpeg target format: {target}")),
     }
 
-    cmd.arg(normalize_tool_path(tmp.path()));
+    if opts.strip_metadata {
+        cmd.args(["-map_metadata", "-1"]);
+    }
+
+    cmd.arg(normalize_tool_path(tmp_out));
+    Ok(cmd)
+}
+
+fn convert_media_file(
+    src: &Path,
+    src_fmt: Format,
+    target: Format,
+    out_dir: &Path,
+    dest: &Path,
+    backends: &Backends,
+    opts: &ConvertOptions,
+) -> Result<(), String> {
+    let ffmpeg = backends
+        .ffmpeg
+        .as_deref()
+        .ok_or_else(|| "Audio/video conversion requires 'ffmpeg'".to_string())?;
+    let tmp = TempFileGuard::new(out_dir, target.ext());
+    let mut cmd = build_media_convert_command(ffmpeg, src, src_fmt, target, tmp.path(), opts)?;
     run_checked(&mut cmd, "ffmpeg")?;
     tmp.commit(dest)
 }
@@ -1813,5 +1975,224 @@ mod tests {
         };
         let dry_err = convert_file(&src_tgz, Format::SevenZ, &only_tar, &dry_opts).unwrap_err();
         assert!(dry_err.contains("7z"), "unexpected dry-run err: {dry_err}");
+    }
+
+    #[test]
+    fn validates_convert_transform_values() {
+        assert_eq!(parse_max_dim("32").unwrap(), 32);
+        assert_eq!(parse_max_dim(" 1920 ").unwrap(), 1920);
+        for bad_dim in ["", "0", "31", "-100", "abc", "1920.5"] {
+            assert!(
+                parse_max_dim(bad_dim).is_err(),
+                "expected max_dim err for {bad_dim:?}"
+            );
+        }
+
+        assert!((parse_fps("0.1").unwrap() - 0.1).abs() < 1e-9);
+        assert!((parse_fps("24").unwrap() - 24.0).abs() < 1e-9);
+        assert!((parse_fps("29.97").unwrap() - 29.97).abs() < 1e-9);
+        assert!((parse_fps("240").unwrap() - 240.0).abs() < 1e-9);
+        for bad_fps in ["", "0", "0.09", "240.1", "-24", "NaN", "inf", "abc"] {
+            assert!(
+                parse_fps(bad_fps).is_err(),
+                "expected fps err for {bad_fps:?}"
+            );
+        }
+
+        assert_eq!(parse_audio_bitrate("128k").unwrap(), "128k");
+        assert_eq!(parse_audio_bitrate(" 192K ").unwrap(), "192k");
+        assert_eq!(parse_audio_bitrate("320k").unwrap(), "320k");
+        assert_eq!(parse_audio_bitrate("1M").unwrap(), "1M");
+        assert_eq!(parse_audio_bitrate("1m").unwrap(), "1M");
+        assert_eq!(parse_audio_bitrate("128000").unwrap(), "128000");
+        for bad_br in [
+            "", "0", "0k", "0128k", "-128k", "k", "M", "128kbps", "12.8k",
+        ] {
+            assert!(
+                parse_audio_bitrate(bad_br).is_err(),
+                "expected bitrate err for {bad_br:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_image_convert_commands_with_transforms_and_svg_fallback() {
+        let tool = Path::new("/usr/bin/magick");
+        let dash_src = Path::new("-shot.png");
+        let tmp_out = Path::new("/tmp/out.jpg");
+        let opts = ConvertOptions {
+            strip_metadata: true,
+            max_dim: Some(800),
+            quality: Some(85),
+            ..Default::default()
+        };
+        let cmd =
+            build_image_convert_command(tool, dash_src, Format::Png, Format::Jpg, tmp_out, &opts);
+        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let expected_src = Path::new(".").join("-shot.png");
+        assert_eq!(args[0], expected_src.to_str().unwrap());
+        assert!(args.windows(2).any(|w| w == ["-resize", "800x800>"]));
+        assert!(args.contains(&"-strip"));
+        assert!(args.windows(2).any(|w| w == ["-quality", "85"]));
+        assert_eq!(*args.last().unwrap(), "/tmp/out.jpg");
+
+        // ICO respects max_dim up to 256px.
+        let ico_opts = ConvertOptions {
+            max_dim: Some(64),
+            ..Default::default()
+        };
+        let ico_cmd = build_image_convert_command(
+            tool,
+            Path::new("logo.png"),
+            Format::Png,
+            Format::Ico,
+            Path::new("/tmp/logo.ico"),
+            &ico_opts,
+        );
+        let ico_args: Vec<&str> = ico_cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(ico_args.windows(2).any(|w| w == ["-resize", "64x64>"]));
+
+        // SVG -> PNG backend selection: rsvg-convert by default, magick when resize/strip set,
+        // and rsvg-convert -a -w/-h fallback when magick is absent.
+        let mut both = empty_backends();
+        both.rsvg_convert = Some(PathBuf::from("/usr/bin/rsvg-convert"));
+        both.magick = Some(PathBuf::from("/usr/bin/magick"));
+        assert_eq!(
+            planned_backend_name_with_opts(
+                Format::Svg,
+                Format::Png,
+                &both,
+                &ConvertOptions::default()
+            )
+            .unwrap(),
+            "rsvg-convert"
+        );
+        assert_eq!(
+            planned_backend_name_with_opts(Format::Svg, Format::Png, &both, &opts).unwrap(),
+            "magick"
+        );
+
+        let mut only_rsvg = empty_backends();
+        only_rsvg.rsvg_convert = Some(PathBuf::from("/usr/bin/rsvg-convert"));
+        assert_eq!(
+            planned_backend_name_with_opts(Format::Svg, Format::Png, &only_rsvg, &opts).unwrap(),
+            "rsvg-convert"
+        );
+        let rsvg_cmd = build_rsvg_convert_command(
+            Path::new("/usr/bin/rsvg-convert"),
+            dash_src,
+            Path::new("/tmp/out.png"),
+            &opts,
+        );
+        let rsvg_args: Vec<&str> = rsvg_cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(rsvg_args.contains(&"-a"));
+        assert!(rsvg_args.windows(2).any(|w| w == ["-w", "800"]));
+        assert!(rsvg_args.windows(2).any(|w| w == ["-h", "800"]));
+    }
+
+    #[test]
+    fn builds_media_convert_commands_with_strip_resize_fps_and_audio_bitrate() {
+        let ffmpeg = Path::new("/usr/bin/ffmpeg");
+        let dash_src = Path::new("-clip.mkv");
+        let tmp_mp4 = Path::new("/tmp/out.mp4");
+
+        // MP4 with all transform flags enabled.
+        let opts = ConvertOptions {
+            strip_metadata: true,
+            max_dim: Some(1280),
+            fps: Some(24.0),
+            audio_bitrate: Some("256k".to_string()),
+            ..Default::default()
+        };
+        let cmd =
+            build_media_convert_command(ffmpeg, dash_src, Format::Mkv, Format::Mp4, tmp_mp4, &opts)
+                .unwrap();
+        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let expected_src = Path::new(".").join("-clip.mkv");
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-i", expected_src.to_str().unwrap()]));
+        let vf_idx = args.iter().position(|&a| a == "-vf").unwrap();
+        let vf = args[vf_idx + 1];
+        assert!(vf.starts_with("fps=24,"), "vf={vf}");
+        assert!(vf.contains("min(1280,iw)"), "vf={vf}");
+        assert!(vf.ends_with("scale=trunc(iw/2)*2:trunc(ih/2)*2"), "vf={vf}");
+        assert!(args.windows(2).any(|w| w == ["-b:a", "256k"]));
+        assert!(args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
+
+        // Video -> GIF respects custom fps and max_dim width cap + strip_metadata.
+        let gif_opts = ConvertOptions {
+            strip_metadata: true,
+            max_dim: Some(480),
+            fps: Some(12.5),
+            ..Default::default()
+        };
+        let gif_cmd = build_media_convert_command(
+            ffmpeg,
+            Path::new("clip.mp4"),
+            Format::Mp4,
+            Format::Gif,
+            Path::new("/tmp/out.gif"),
+            &gif_opts,
+        )
+        .unwrap();
+        let gif_args: Vec<&str> = gif_cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let gif_vf = gif_args[gif_args.iter().position(|&a| a == "-vf").unwrap() + 1];
+        assert!(gif_vf.starts_with("fps=12.5,scale='min(480,iw)':-1:flags=lanczos"));
+        assert!(gif_args.windows(2).any(|w| w == ["-map_metadata", "-1"]));
+
+        // MP3/OGG override -q:a with -b:a when audio_bitrate is specified; default keeps -q:a.
+        let mp3_default = build_media_convert_command(
+            ffmpeg,
+            Path::new("a.wav"),
+            Format::Wav,
+            Format::Mp3,
+            Path::new("/tmp/a.mp3"),
+            &ConvertOptions::default(),
+        )
+        .unwrap();
+        let mp3_def_args: Vec<&str> = mp3_default
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert!(mp3_def_args.windows(2).any(|w| w == ["-q:a", "2"]));
+        assert!(!mp3_def_args.contains(&"-b:a"));
+        assert!(!mp3_def_args.contains(&"-map_metadata"));
+
+        let mp3_custom = build_media_convert_command(
+            ffmpeg,
+            Path::new("a.wav"),
+            Format::Wav,
+            Format::Mp3,
+            Path::new("/tmp/a.mp3"),
+            &opts,
+        )
+        .unwrap();
+        let mp3_cust_args: Vec<&str> = mp3_custom.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(mp3_cust_args.windows(2).any(|w| w == ["-b:a", "256k"]));
+        assert!(!mp3_cust_args.contains(&"-q:a"));
+        assert!(mp3_cust_args
+            .windows(2)
+            .any(|w| w == ["-map_metadata", "-1"]));
+
+        // WebM fractional fps + custom opus audio bitrate.
+        let webm_opts = ConvertOptions {
+            fps: Some(29.97),
+            audio_bitrate: Some("96k".to_string()),
+            ..Default::default()
+        };
+        let webm_cmd = build_media_convert_command(
+            ffmpeg,
+            Path::new("clip.mp4"),
+            Format::Mp4,
+            Format::Webm,
+            Path::new("/tmp/clip.webm"),
+            &webm_opts,
+        )
+        .unwrap();
+        let webm_args: Vec<&str> = webm_cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let webm_vf = webm_args[webm_args.iter().position(|&a| a == "-vf").unwrap() + 1];
+        assert!(webm_vf.starts_with("fps=29.97,scale=trunc(iw/2)*2:trunc(ih/2)*2"));
+        assert!(webm_args.windows(2).any(|w| w == ["-b:a", "96k"]));
     }
 }
