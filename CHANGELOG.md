@@ -2,6 +2,15 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.10.0] - 2026-11-30
+
+### Added
+- Pure-Rust secret and PII redaction subcommand (`convto redact <path|->`) across all 9 structured data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) and stdin (`-`, with `--from <fmt>`) (#39):
+  - Supports repeatable case-insensitive exact key matching (`--keys <k1,k2,...>`, also matching XML `@attr` attributes), key substring matching (`--key-contains <s1,s2,...>`), and explicit target paths (`--paths <p1,p2,...>`) accepting both dot/bracket/wildcard selectors (`db.password`, `users[*].ssn`) and RFC 6901 JSON Pointers (`/auth/token`).
+  - Built-in `--default-secrets` (alias `--presets`, enabled automatically when no explicit `--keys`, `--key-contains`, or `--paths` are provided) detects common credential key names (`password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `access_key`, `private_key`, `client_secret`, `authorization`, `cookie`, `session_id`, `connection_string`, `bearer`, plus segment-boundary `dsn`) and secret value prefixes (`ghp_`, `github_pat_`, `gho_`/`ghu_`/`ghs_`/`ghr_`, `sk-`, `AKIA`, `-----BEGIN `, `Bearer `, `xoxb-`/`xoxp-`/`xoxa-`, `glpat-`), skipping empty, null, and already-redacted values for idempotent re-scans.
+  - Supports customizable `--replacement <str>` (default `[REDACTED]`), UTF-8 char-boundary-safe `--keep-prefix <N>`, zero-leak `--report` (text or `--json` listing only redacted paths and matched rules), `--fail-if-found` (exiting `1` when one or more values are redacted and `0` when clean for CI leak checks), atomic `-o`/`--output`/`--out <file>` writes, `-t`/`--to`/`--format <fmt>`, `--pretty`/`--compact`/`--sort-keys`/`--indent`, and a 128-level nesting depth guard (`MAX_REDACT_DEPTH = 128`).
+- Updated bash, zsh, fish, and PowerShell completions, `convto man` manual page, and unit, CLI integration, and fuzz tests covering `redact` (#39).
+
 ## [0.9.0] - 2026-11-30
 
 ### Added
