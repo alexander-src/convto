@@ -35,7 +35,7 @@ use convto::manpage::generate_manpage;
 use convto::merge::{merge_files, ArrayMergeStrategy, MergeOptions};
 use convto::query::{
     format_query_value, parse_query_path, parse_select_fields, parse_where_clause,
-    query_file_with_options, QueryError, QueryOptions, QueryOutputFormat,
+    query_file_with_options_and_from, QueryError, QueryOptions, QueryOutputFormat,
 };
 use convto::schema::{load_schema_file, schema_file, SchemaOptions, SchemaOutputFormat};
 use convto::shrink::{
@@ -98,6 +98,7 @@ enum CliAction {
     Query {
         expr: String,
         path: PathBuf,
+        from_format: Option<Format>,
         format: QueryOutputFormat,
         data_format: DataFormatOptions,
         query_opts: QueryOptions,
@@ -213,7 +214,7 @@ USAGE:\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
-  convto query [--where <expr>] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--format <fmt>] <expr> <file>\n\
+  convto query [--where <expr>] [--group-by <field> [--sum|--avg|--min|--max <field>]] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
   convto stats [-r] [--from <fmt>] [--json] <path>...\n\
@@ -367,23 +368,30 @@ EXAMPLES:\n\
         ),
         HelpTopic::Query => println!(
             "USAGE:\n\
-  convto query [OPTIONS] [--] <expr> <file>\n\
+  convto query [OPTIONS] [--] <expr> <file|->\n\
+  convto query --group-by <field> [OPTIONS] [--] <file|->\n\
 \n\
-Extract, filter, sort, slice, project, or count values from any structured data\n\
-file (json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv) using dotted\n\
-keys, quoted bracket keys, array indices (including negative indices from the\n\
-end), and wildcard projections.\n\
+Extract, filter, group/aggregate, sort, slice, project, or count values from\n\
+any structured data file (json, jsonl/ndjson, yaml, toml, ini, env, xml, csv,\n\
+tsv) or stdin (-) using dotted keys, quoted bracket keys, array indices\n\
+(including negative indices from the end), and wildcard projections.\n\
 \n\
 OPTIONS:\n\
       --where <expr>       Filter array rows (repeatable, AND-combined; ops: ==, !=, <, <=, >, >=, ~=)\n\
+      --group-by <field>   Group array rows by dotted field path (emits [{{key, count, ...}}]; defaults <expr> to $)\n\
+      --sum <field>        Kahan-compensated numeric sum per group (requires --group-by)\n\
+      --avg <field>        Kahan-compensated numeric mean per group (requires --group-by)\n\
+      --min <field>        Exact numeric minimum per group (requires --group-by)\n\
+      --max <field>        Exact numeric maximum per group (requires --group-by)\n\
       --select <f1,f2,...> Project selected top-level or dotted fields preserving field order (repeatable)\n\
-      --sort-by <field>    Stable-sort array elements by dotted field path (nulls last)\n\
+      --sort-by <field>    Stable-sort array or grouped rows by dotted field path (nulls last)\n\
       --desc               Sort descending (requires --sort-by; nulls stay last)\n\
-      --offset <N>         Skip the first N array elements after filtering and sorting\n\
-      --limit <N>          Keep at most N array elements after filtering, sorting, and offset\n\
-      --count              Emit integer count of matched elements\n\
+      --offset <N>         Skip the first N elements after filtering/grouping and sorting\n\
+      --limit <N>          Keep at most N elements after filtering/grouping, sorting, and offset\n\
+      --count              Emit integer count of matched elements (conflicts with --group-by)\n\
+      --from <fmt>         Force input format (json, jsonl, yaml, toml, ini, env, xml, csv, tsv; stdin defaults to json)\n\
   -r, --raw                Print unquoted scalar strings/numbers/booleans (one per line for scalar arrays)\n\
-      --format <fmt>       Output format: json (default), yaml, toml, jsonl, env, xml, or raw\n\
+      --format <fmt>       Output format: json (default), yaml, toml, jsonl, csv, tsv, env, xml, or raw\n\
       --compact            Emit minified single-line JSON (or compact YAML/TOML/XML)\n\
       --sort-keys          Recursively sort object keys in extracted output\n\
       --indent <1-8>       Indentation spaces for JSON/YAML/XML output (default: 2)\n\
@@ -391,16 +399,17 @@ OPTIONS:\n\
 EXIT STATUS:\n\
   0  Path resolved cleanly\n\
   1  Path not found\n\
-  2  Invalid query/filter syntax, unsupported format, parse, or I/O error\n\
+  2  Invalid query/filter/group syntax, conflicting flags, unsupported format, parse, or I/O error\n\
 \n\
 EXAMPLES:\n\
   convto query -r package.version Cargo.toml\n\
   convto query 'items[*].name' data.json\n\
   convto query '$' logs.jsonl --where status==200 --where latency_ms>=50 --sort-by latency_ms --desc --limit 10\n\
+  convto query metrics.jsonl --where ok==true --group-by arch --avg wall_ms --min wall_ms --max wall_ms --sort-by avg\n\
+  convto query metrics.csv --group-by region --sum revenue --format csv --sort-by sum --desc\n\
+  cat events.jsonl | convto query - --from jsonl --group-by status --sort-by count --desc\n\
   convto query '$' users.csv --where user.role!=guest --select id,user.name,status\n\
-  convto query '$' events.jsonl --where path~=/api --count\n\
-  convto query -r 'catalog.book[0].@id' books.xml\n\
-  convto query -r DATABASE_URL .env"
+  convto query -r 'catalog.book[0].@id' books.xml"
         ),
         HelpTopic::Merge => println!(
             "USAGE:\n\
@@ -714,6 +723,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut query_limit: Option<usize> = None;
     let mut query_offset: Option<usize> = None;
     let mut query_count = false;
+    let mut query_group_by_raw: Option<String> = None;
+    let mut query_sum_raw: Option<String> = None;
+    let mut query_avg_raw: Option<String> = None;
+    let mut query_min_raw: Option<String> = None;
+    let mut query_max_raw: Option<String> = None;
     let mut schema_title: Option<String> = None;
     let mut schema_strict = false;
     let mut schema_no_formats = false;
@@ -1199,6 +1213,56 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 reject_bool_value(flag, inline_val)?;
                 query_count = true;
             }
+            "--group-by" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--group-by",
+                    "--group-by requires a field path (e.g. arch, user.role)",
+                )?;
+                query_group_by_raw = Some(v.to_string());
+            }
+            "--sum" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--sum",
+                    "--sum requires a numeric field path (e.g. bytes, wall_ms)",
+                )?;
+                query_sum_raw = Some(v.to_string());
+            }
+            "--avg" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--avg",
+                    "--avg requires a numeric field path (e.g. wall_ms, latency_ms)",
+                )?;
+                query_avg_raw = Some(v.to_string());
+            }
+            "--min" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--min",
+                    "--min requires a numeric field path (e.g. wall_ms, score)",
+                )?;
+                query_min_raw = Some(v.to_string());
+            }
+            "--max" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--max",
+                    "--max requires a numeric field path (e.g. wall_ms, score)",
+                )?;
+                query_max_raw = Some(v.to_string());
+            }
             "--title" => {
                 let v = take_opt_value(
                     args,
@@ -1411,23 +1475,38 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             })
         }
         "query" => {
-            if positional.len() < 3 {
-                return Err(
-                    "'convto query' requires an expression and a file path: convto query <expr> <file>"
-                        .to_string(),
-                );
-            }
-            if positional.len() > 3 {
-                return Err(
-                    "'convto query' accepts one expression and one file path: convto query <expr> <file>"
-                        .to_string(),
-                );
-            }
+            let group_by = match query_group_by_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --group-by field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
+            let (expr, path) = match positional.len() {
+                2 if group_by.is_some() => ("$".to_string(), PathBuf::from(&positional[1])),
+                3 => (positional[1].clone(), PathBuf::from(&positional[2])),
+                n if n < 3 => {
+                    return Err(
+                        "'convto query' requires an expression and a file path: convto query <expr> <file|-> (or convto query <file|-> --group-by <field>)"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "'convto query' accepts at most one expression and one file path: convto query <expr> <file|->"
+                            .to_string(),
+                    );
+                }
+            };
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
             let raw_flag = raw_output || short_r;
             let parsed_format = match format_arg.as_deref() {
                 Some(raw) => Some(QueryOutputFormat::parse(raw).ok_or_else(|| {
                     format!(
-                        "invalid --format '{raw}' (expected json, yaml, toml, jsonl, env, xml, or raw)"
+                        "invalid --format '{raw}' (expected json, yaml, toml, jsonl, csv, tsv, env, xml, or raw)"
                     )
                 })?),
                 None => None,
@@ -1455,9 +1534,6 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     }
                 }
             }
-            if query_desc && query_sort_by_raw.is_none() {
-                return Err("'--desc' requires '--sort-by <field>'".to_string());
-            }
             let mut where_clauses = Vec::with_capacity(query_where_raw.len());
             for raw in &query_where_raw {
                 where_clauses.push(parse_where_clause(raw)?);
@@ -1479,25 +1555,61 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 ),
                 None => None,
             };
+            let sum = match query_sum_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --sum field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
+            let avg = match query_avg_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --avg field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
+            let min = match query_min_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --min field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
+            let max = match query_max_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --max field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
+            let query_opts = QueryOptions {
+                where_clauses,
+                select,
+                sort_by,
+                desc: query_desc,
+                limit: query_limit,
+                offset: query_offset,
+                count: query_count,
+                group_by,
+                sum,
+                avg,
+                min,
+                max,
+            };
+            query_opts.validate()?;
             let format = parsed_format.unwrap_or(if raw_flag {
                 QueryOutputFormat::Raw
             } else {
                 QueryOutputFormat::Json
             });
             Ok(CliAction::Query {
-                expr: positional[1].clone(),
-                path: PathBuf::from(&positional[2]),
+                expr,
+                path,
+                from_format,
                 format,
                 data_format: opts.data_format,
-                query_opts: QueryOptions {
-                    where_clauses,
-                    select,
-                    sort_by,
-                    desc: query_desc,
-                    limit: query_limit,
-                    offset: query_offset,
-                    count: query_count,
-                },
+                query_opts,
             })
         }
         "merge" => {
@@ -1859,10 +1971,11 @@ fn main() -> ExitCode {
         CliAction::Query {
             expr,
             path,
+            from_format,
             format,
             data_format,
             query_opts,
-        } => cmd_query(&expr, &path, format, &data_format, &query_opts),
+        } => cmd_query(&expr, &path, from_format, format, &data_format, &query_opts),
         CliAction::Merge {
             files,
             from_format,
@@ -2211,11 +2324,12 @@ fn cmd_diff(
 fn cmd_query(
     expr: &str,
     path: &Path,
+    from_format: Option<Format>,
     format: QueryOutputFormat,
     data_format: &DataFormatOptions,
     query_opts: &QueryOptions,
 ) -> ExitCode {
-    match query_file_with_options(expr, path, query_opts) {
+    match query_file_with_options_and_from(expr, path, from_format, query_opts) {
         Ok(val) => match format_query_value(&val, format, data_format) {
             Ok(rendered) => {
                 print!("{rendered}");
@@ -5169,6 +5283,7 @@ mod tests {
         let CliAction::Query {
             expr,
             path,
+            from_format,
             format,
             data_format,
             query_opts,
@@ -5178,6 +5293,7 @@ mod tests {
         };
         assert_eq!(expr, "package.version");
         assert_eq!(path, PathBuf::from("Cargo.toml"));
+        assert_eq!(from_format, None);
         assert_eq!(format, QueryOutputFormat::Json);
         assert_eq!(data_format, DataFormatOptions::default());
         assert!(query_opts.is_empty());
@@ -5235,6 +5351,14 @@ mod tests {
                 ..
             }
         ));
+        let q_csv = parse_args(&svec(&["query", "--format=csv", "$", "b.json"])).unwrap();
+        assert!(matches!(
+            q_csv,
+            CliAction::Query {
+                format: QueryOutputFormat::Csv,
+                ..
+            }
+        ));
 
         let q6 = parse_args(&svec(&[
             "query",
@@ -5266,12 +5390,73 @@ mod tests {
         assert_eq!(query_opts.limit, Some(5));
         assert!(query_opts.count);
 
+        // --group-by with single positional path defaults <expr> to "$", and supports stdin + --from.
+        let q_grp = parse_args(&svec(&[
+            "query",
+            "metrics.jsonl",
+            "--where",
+            "ok==true",
+            "--group-by",
+            "arch",
+            "--sum",
+            "bytes",
+            "--avg=wall_ms",
+            "--min",
+            "wall_ms",
+            "--max=wall_ms",
+            "--sort-by",
+            "avg",
+            "--desc",
+            "--limit",
+            "3",
+            "--format",
+            "tsv",
+        ]))
+        .unwrap();
+        let CliAction::Query {
+            expr,
+            path,
+            format,
+            query_opts,
+            ..
+        } = q_grp
+        else {
+            panic!("expected Query action");
+        };
+        assert_eq!(expr, "$");
+        assert_eq!(path, PathBuf::from("metrics.jsonl"));
+        assert_eq!(format, QueryOutputFormat::Tsv);
+        assert!(query_opts.group_by.is_some());
+        assert!(query_opts.sum.is_some());
+        assert!(query_opts.avg.is_some());
+        assert!(query_opts.min.is_some());
+        assert!(query_opts.max.is_some());
+
+        let q_stdin = parse_args(&svec(&[
+            "query",
+            "-",
+            "--from=jsonl",
+            "--group-by",
+            "status",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            q_stdin,
+            CliAction::Query {
+                ref expr,
+                ref path,
+                from_format: Some(Format::Jsonl),
+                ..
+            } if expr == "$" && path == &PathBuf::from("-")
+        ));
+
         for bad in [
             vec!["query"],
             vec!["query", "only_expr"],
             vec!["query", "a", "b.json", "extra.json"],
-            vec!["query", "--format=csv", "a", "b.json"],
+            vec!["query", "--format=png", "a", "b.json"],
             vec!["query", "--format=text", "a", "b.json"],
+            vec!["query", "--from=png", "$", "b.json"],
             vec!["query", "-r", "--format=json", "a", "b.json"],
             vec!["query", "--raw", "--format=yaml", "a", "b.json"],
             vec!["query", "--json", "--raw", "a", "b.json"],
@@ -5286,6 +5471,15 @@ mod tests {
             vec!["query", "--offset=-2", "$", "a.json"],
             vec!["query", "--where=status=200", "$", "a.json"],
             vec!["query", "--select=", "$", "a.json"],
+            vec!["query", "--sum", "ms", "$", "a.json"],
+            vec!["query", "--avg", "ms", "$", "a.json"],
+            vec!["query", "--min", "ms", "$", "a.json"],
+            vec!["query", "--max", "ms", "$", "a.json"],
+            vec!["query", "--group-by", "arch", "--count", "a.json"],
+            vec!["query", "--group-by", "arch", "--select", "arch", "a.json"],
+            vec!["query", "--group-by", "", "a.json"],
+            vec!["query", "--group-by", "a..b", "a.json"],
+            vec!["query", "--group-by", "arch"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

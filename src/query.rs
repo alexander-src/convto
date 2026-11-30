@@ -1,12 +1,14 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use crate::data::{
-    emit_env_with_options, emit_json_with_options, emit_jsonl_with_options, emit_toml_with_options,
-    emit_xml_with_options, emit_yaml_with_options, parse_data, parse_json, DataFormatOptions,
-    Value,
+    emit_delimited_with_options, emit_env_with_options, emit_json_with_options,
+    emit_jsonl_with_options, emit_toml_with_options, emit_xml_with_options, emit_yaml_with_options,
+    parse_data, parse_json, DataFormatOptions, Value,
 };
 use crate::format::{detect_format, Family, Format};
 
@@ -33,6 +35,8 @@ pub enum QueryOutputFormat {
     Yaml,
     Toml,
     Jsonl,
+    Csv,
+    Tsv,
     Env,
     Xml,
     Raw,
@@ -45,6 +49,8 @@ impl QueryOutputFormat {
             "yaml" | "yml" => Some(Self::Yaml),
             "toml" => Some(Self::Toml),
             "jsonl" | "ndjson" => Some(Self::Jsonl),
+            "csv" => Some(Self::Csv),
+            "tsv" => Some(Self::Tsv),
             "env" | "dotenv" => Some(Self::Env),
             "xml" => Some(Self::Xml),
             "raw" => Some(Self::Raw),
@@ -58,6 +64,8 @@ impl QueryOutputFormat {
             Self::Yaml => "yaml",
             Self::Toml => "toml",
             Self::Jsonl => "jsonl",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
             Self::Env => "env",
             Self::Xml => "xml",
             Self::Raw => "raw",
@@ -485,6 +493,11 @@ pub struct QueryOptions {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub count: bool,
+    pub group_by: Option<QueryPath>,
+    pub sum: Option<QueryPath>,
+    pub avg: Option<QueryPath>,
+    pub min: Option<QueryPath>,
+    pub max: Option<QueryPath>,
 }
 
 impl QueryOptions {
@@ -496,6 +509,42 @@ impl QueryOptions {
             && self.limit.is_none()
             && self.offset.is_none()
             && !self.count
+            && self.group_by.is_none()
+            && self.sum.is_none()
+            && self.avg.is_none()
+            && self.min.is_none()
+            && self.max.is_none()
+    }
+
+    /// Validate flag combinations (`--desc` requires `--sort-by`, numeric aggregations
+    /// require `--group-by`, and `--group-by` cannot be combined with `--count` or `--select`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.desc && self.sort_by.is_none() {
+            return Err("'--desc' requires '--sort-by <field>'".to_string());
+        }
+        if self.group_by.is_none() {
+            for (flag, opt) in [
+                ("--sum", &self.sum),
+                ("--avg", &self.avg),
+                ("--min", &self.min),
+                ("--max", &self.max),
+            ] {
+                if opt.is_some() {
+                    return Err(format!("'{flag}' requires '--group-by <field>'"));
+                }
+            }
+        } else {
+            if self.count {
+                return Err(
+                    "conflicting options '--group-by' and '--count' (grouped rows already include 'count')"
+                        .to_string(),
+                );
+            }
+            if !self.select.is_empty() {
+                return Err("conflicting options '--group-by' and '--select'".to_string());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1080,8 +1129,271 @@ fn project_object(obj: &Value, fields: &[SelectField]) -> Value {
     Value::Object(out)
 }
 
-/// Apply composable `QueryOptions` (`--where`, `--sort-by`/`--desc`, `--offset`/`--limit`,
-/// `--select`, `--count`) to an extracted `Value` with strict JSON-style scalar typing.
+fn clean_zero(f: f64) -> f64 {
+    if f == 0.0 {
+        0.0
+    } else {
+        f
+    }
+}
+
+fn num_to_value(n: NumVal) -> Value {
+    match n {
+        NumVal::Int(i) => Value::Int(i),
+        NumVal::Float(f) => Value::Float(clean_zero(f)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum GroupKey {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Str(String),
+    Complex(String),
+}
+
+impl GroupKey {
+    fn from_value(val: Value, coerce_strings: bool) -> (Self, Value) {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        match val {
+            Value::Null => (Self::Null, Value::Null),
+            Value::Bool(b) => (Self::Bool(b), Value::Bool(b)),
+            Value::Int(i) => (Self::Int(i), Value::Int(i)),
+            Value::Float(f) => {
+                if !f.is_finite() {
+                    return (Self::Null, Value::Null);
+                }
+                if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < TWO_POW_63 {
+                    let fi = f as i64;
+                    if (fi as f64) == f {
+                        return (Self::Int(fi), Value::Int(fi));
+                    }
+                }
+                let cleaned = clean_zero(f);
+                (Self::Float(cleaned.to_bits()), Value::Float(cleaned))
+            }
+            Value::Str(s) => {
+                if coerce_strings && s.is_empty() {
+                    (Self::Null, Value::Null)
+                } else {
+                    (Self::Str(s.clone()), Value::Str(s))
+                }
+            }
+            other @ (Value::Array(_) | Value::Object(_)) => {
+                let canon = emit_json_with_options(
+                    &other,
+                    &DataFormatOptions {
+                        compact: true,
+                        sort_keys: true,
+                        indent: None,
+                    },
+                );
+                (Self::Complex(canon), other)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KahanAcc {
+    count: u64,
+    sum: f64,
+    comp: f64,
+    all_ints: bool,
+    int_sum: Option<i64>,
+}
+
+impl KahanAcc {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            sum: 0.0,
+            comp: 0.0,
+            all_ints: true,
+            int_sum: Some(0),
+        }
+    }
+
+    fn add(&mut self, num: NumVal) {
+        self.count += 1;
+        let x = match num {
+            NumVal::Int(i) => {
+                if self.all_ints {
+                    self.int_sum = self.int_sum.and_then(|acc| acc.checked_add(i));
+                }
+                i as f64
+            }
+            NumVal::Float(f) => {
+                self.all_ints = false;
+                self.int_sum = None;
+                f
+            }
+        };
+        // Neumaier improved Kahan-Babuska compensated summation.
+        let t = self.sum + x;
+        if self.sum.abs() >= x.abs() {
+            self.comp += (self.sum - t) + x;
+        } else {
+            self.comp += (x - t) + self.sum;
+        }
+        self.sum = t;
+    }
+
+    fn sum_value(&self) -> Value {
+        if self.count == 0 {
+            return Value::Null;
+        }
+        if self.all_ints {
+            if let Some(i) = self.int_sum {
+                return Value::Int(i);
+            }
+        }
+        Value::Float(clean_zero(self.sum + self.comp))
+    }
+
+    fn avg_value(&self) -> Value {
+        if self.count == 0 {
+            return Value::Null;
+        }
+        if self.all_ints {
+            if let Some(i) = self.int_sum {
+                return Value::Float(clean_zero((i as f64) / (self.count as f64)));
+            }
+        }
+        Value::Float(clean_zero((self.sum + self.comp) / (self.count as f64)))
+    }
+}
+
+struct GroupAcc {
+    key: Value,
+    count: u64,
+    sum: Option<KahanAcc>,
+    avg: Option<KahanAcc>,
+    min: Option<Option<NumVal>>,
+    max: Option<Option<NumVal>>,
+}
+
+fn extract_field_value(item: &Value, path: &QueryPath) -> Value {
+    if has_wildcard(path) {
+        eval_query(item, path).unwrap_or(Value::Null)
+    } else {
+        resolve_non_wildcard_ref(item, path)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn extract_field_num(item: &Value, path: &QueryPath, coerce_strings: bool) -> Option<NumVal> {
+    if has_wildcard(path) {
+        eval_query(item, path).and_then(|v| value_as_num(&v, coerce_strings))
+    } else {
+        resolve_non_wildcard_ref(item, path).and_then(|v| value_as_num(v, coerce_strings))
+    }
+}
+
+fn aggregate_groups(
+    items: Vec<Value>,
+    group_path: &QueryPath,
+    opts: &QueryOptions,
+    coerce_strings: bool,
+) -> Value {
+    let mut groups: Vec<GroupAcc> = Vec::new();
+    let mut index_map: HashMap<GroupKey, usize> = HashMap::new();
+
+    for item in &items {
+        let raw_key = extract_field_value(item, group_path);
+        let (bucket_key, display_key) = GroupKey::from_value(raw_key, coerce_strings);
+        let idx = if let Some(&existing) = index_map.get(&bucket_key) {
+            existing
+        } else {
+            let new_idx = groups.len();
+            index_map.insert(bucket_key, new_idx);
+            groups.push(GroupAcc {
+                key: display_key,
+                count: 0,
+                sum: opts.sum.as_ref().map(|_| KahanAcc::new()),
+                avg: opts.avg.as_ref().map(|_| KahanAcc::new()),
+                min: opts.min.as_ref().map(|_| None),
+                max: opts.max.as_ref().map(|_| None),
+            });
+            new_idx
+        };
+
+        let acc = &mut groups[idx];
+        acc.count += 1;
+
+        if let (Some(ref path), Some(ref mut sum_acc)) = (&opts.sum, &mut acc.sum) {
+            if let Some(n) = extract_field_num(item, path, coerce_strings) {
+                sum_acc.add(n);
+            }
+        }
+        if let (Some(ref path), Some(ref mut avg_acc)) = (&opts.avg, &mut acc.avg) {
+            if let Some(n) = extract_field_num(item, path, coerce_strings) {
+                avg_acc.add(n);
+            }
+        }
+        if let (Some(ref path), Some(ref mut min_slot)) = (&opts.min, &mut acc.min) {
+            if let Some(n) = extract_field_num(item, path, coerce_strings) {
+                match min_slot {
+                    Some(cur) => {
+                        if cmp_numbers(n, *cur) == Ordering::Less {
+                            *cur = n;
+                        }
+                    }
+                    None => *min_slot = Some(n),
+                }
+            }
+        }
+        if let (Some(ref path), Some(ref mut max_slot)) = (&opts.max, &mut acc.max) {
+            if let Some(n) = extract_field_num(item, path, coerce_strings) {
+                match max_slot {
+                    Some(cur) => {
+                        if cmp_numbers(n, *cur) == Ordering::Greater {
+                            *cur = n;
+                        }
+                    }
+                    None => *max_slot = Some(n),
+                }
+            }
+        }
+    }
+
+    let out = groups
+        .into_iter()
+        .map(|g| {
+            let mut entries = Vec::with_capacity(6);
+            entries.push(("key".to_string(), g.key));
+            entries.push(("count".to_string(), Value::Int(g.count as i64)));
+            if let Some(sum_acc) = g.sum {
+                entries.push(("sum".to_string(), sum_acc.sum_value()));
+            }
+            if let Some(avg_acc) = g.avg {
+                entries.push(("avg".to_string(), avg_acc.avg_value()));
+            }
+            if let Some(min_slot) = g.min {
+                entries.push((
+                    "min".to_string(),
+                    min_slot.map(num_to_value).unwrap_or(Value::Null),
+                ));
+            }
+            if let Some(max_slot) = g.max {
+                entries.push((
+                    "max".to_string(),
+                    max_slot.map(num_to_value).unwrap_or(Value::Null),
+                ));
+            }
+            Value::Object(entries)
+        })
+        .collect();
+
+    Value::Array(out)
+}
+
+/// Apply composable `QueryOptions` (`--where`, `--group-by`/`--sum`/`--avg`/`--min`/`--max`,
+/// `--sort-by`/`--desc`, `--offset`/`--limit`, `--select`, `--count`) to an extracted `Value`
+/// with strict JSON-style scalar typing.
 pub fn apply_query_options(val: Value, opts: &QueryOptions) -> Result<Value, String> {
     apply_query_options_with_coercion(val, opts, false)
 }
@@ -1093,9 +1405,7 @@ pub fn apply_query_options_with_coercion(
     opts: &QueryOptions,
     coerce_strings: bool,
 ) -> Result<Value, String> {
-    if opts.desc && opts.sort_by.is_none() {
-        return Err("'--desc' requires '--sort-by <field>'".to_string());
-    }
+    opts.validate()?;
     if opts.is_empty() {
         return Ok(val);
     }
@@ -1116,6 +1426,16 @@ pub fn apply_query_options_with_coercion(
             })
             .collect();
         val = Value::Array(filtered);
+    }
+
+    if let Some(ref group_path) = opts.group_by {
+        let Value::Array(items) = val else {
+            return Err(format!(
+                "'--group-by' requires an array result (got {})",
+                value_kind_name(&val)
+            ));
+        };
+        val = aggregate_groups(items, group_path, opts, coerce_strings);
     }
 
     if let Some(ref sort_path) = opts.sort_by {
@@ -1206,17 +1526,57 @@ pub fn query_file(expr: &str, path: &Path) -> Result<Value, QueryError> {
 }
 
 /// Parse `path` as a `Family::Data` file, evaluate query `expr`, and apply composable
-/// `--where`, `--sort-by`/`--desc`, `--offset`/`--limit`, `--select`, and `--count` stages.
+/// `--where`, `--group-by`/`--sum`/`--avg`/`--min`/`--max`, `--sort-by`/`--desc`,
+/// `--offset`/`--limit`, `--select`, and `--count` stages.
 pub fn query_file_with_options(
     expr: &str,
     path: &Path,
     opts: &QueryOptions,
 ) -> Result<Value, QueryError> {
-    if opts.desc && opts.sort_by.is_none() {
-        return Err(QueryError::Invalid(
-            "'--desc' requires '--sort-by <field>'".to_string(),
-        ));
+    query_file_with_options_and_from(expr, path, None, opts)
+}
+
+/// Parse structured data from `reader` (e.g. stdin `-`, defaulting to JSON when `from_format`
+/// is `None`), evaluate `expr`, and apply `opts`.
+pub fn query_reader_with_options<R: Read>(
+    expr: &str,
+    mut reader: R,
+    from_format: Option<Format>,
+    opts: &QueryOptions,
+) -> Result<Value, QueryError> {
+    opts.validate().map_err(QueryError::Invalid)?;
+    let parsed_path = parse_query_path(expr).map_err(QueryError::Invalid)?;
+    let fmt = from_format.unwrap_or(Format::Json);
+    if fmt.family() != Family::Data {
+        return Err(QueryError::Invalid(format!(
+            "invalid --from format '{fmt}' ({}): query supports structured data formats only (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)",
+            fmt.family()
+        )));
     }
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|e| QueryError::Invalid(format!("Failed to read stdin: {e}")))?;
+    let root = parse_data(&text, fmt)
+        .map_err(|e| QueryError::Invalid(format!("Failed to parse stdin as {fmt}: {e}")))?;
+    let extracted = eval_query(&root, &parsed_path)
+        .ok_or_else(|| QueryError::NotFound(format!("path not found: {expr}")))?;
+    let coerce_strings = matches!(fmt, Format::Csv | Format::Tsv | Format::Xml | Format::Env);
+    apply_query_options_with_coercion(extracted, opts, coerce_strings).map_err(QueryError::Invalid)
+}
+
+/// Parse `path` (or stdin when `path == "-"`) using `from_format` or extension auto-detection,
+/// evaluate `expr`, and apply `opts`.
+pub fn query_file_with_options_and_from(
+    expr: &str,
+    path: &Path,
+    from_format: Option<Format>,
+    opts: &QueryOptions,
+) -> Result<Value, QueryError> {
+    if path == Path::new("-") {
+        return query_reader_with_options(expr, std::io::stdin().lock(), from_format, opts);
+    }
+    opts.validate().map_err(QueryError::Invalid)?;
     let parsed_path = parse_query_path(expr).map_err(QueryError::Invalid)?;
 
     let meta = match fs::metadata(path) {
@@ -1240,12 +1600,15 @@ pub fn query_file_with_options(
             path.display()
         )));
     }
-    let fmt = detect_format(path).ok_or_else(|| {
-        QueryError::Invalid(format!(
-            "Unrecognized file format for {} (expected json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, or tsv)",
-            path.display()
-        ))
-    })?;
+    let fmt = match from_format {
+        Some(f) => f,
+        None => detect_format(path).ok_or_else(|| {
+            QueryError::Invalid(format!(
+                "Unrecognized file format for {} (expected json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, or tsv; or pass --from <fmt>)",
+                path.display()
+            ))
+        })?,
+    };
     if fmt.family() != Family::Data {
         return Err(QueryError::Invalid(format!(
             "{} is {} ({}), not a structured data file (expected json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, or tsv)",
@@ -1307,6 +1670,8 @@ pub fn format_query_value(
         QueryOutputFormat::Yaml => Ok(emit_yaml_with_options(val, opts)),
         QueryOutputFormat::Toml => emit_toml_with_options(val, opts),
         QueryOutputFormat::Jsonl => Ok(emit_jsonl_with_options(val, opts)),
+        QueryOutputFormat::Csv => emit_delimited_with_options(val, ',', opts),
+        QueryOutputFormat::Tsv => emit_delimited_with_options(val, '\t', opts),
         QueryOutputFormat::Env => emit_env_with_options(val, opts),
         QueryOutputFormat::Xml => emit_xml_with_options(val, opts),
         QueryOutputFormat::Raw => {
@@ -1617,9 +1982,7 @@ mod tests {
             select: parse_select_fields("user.name,id,latency_ms").unwrap(),
             sort_by: Some(parse_query_path("latency_ms").unwrap()),
             desc: true,
-            limit: None,
-            offset: None,
-            count: false,
+            ..Default::default()
         };
         let res = apply_query_options(rows.clone(), &opts).unwrap();
         let expected = parse_json(
@@ -1803,5 +2166,273 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn groups_and_aggregates_with_kahan_precision_null_buckets_csv_coercion_and_errors() {
+        let rows = parse_json(
+            r#"[
+              {"env": {"arch": "x86_64"},  "ok": true,  "wall_ms": 10.5, "bytes": 100},
+              {"env": {"arch": "aarch64"}, "ok": true,  "wall_ms": 20.0, "bytes": 250},
+              {"env": {"arch": "x86_64"},  "ok": true,  "wall_ms": 15.5, "bytes": 300},
+              {"env": {"arch": "x86_64"},  "ok": false, "wall_ms": 999,  "bytes": 999},
+              {"env": {"arch": null},      "ok": true,  "wall_ms": null, "bytes": 50},
+              {"env": {},                  "ok": true,  "wall_ms": null, "bytes": 75}
+            ]"#,
+        )
+        .unwrap();
+
+        // 1. --where + --group-by dotted path + --sum/--avg/--min/--max + deterministic first-seen order.
+        let grouped = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("ok==true").unwrap()],
+                group_by: Some(parse_query_path("env.arch").unwrap()),
+                sum: Some(parse_query_path("bytes").unwrap()),
+                avg: Some(parse_query_path("wall_ms").unwrap()),
+                min: Some(parse_query_path("wall_ms").unwrap()),
+                max: Some(parse_query_path("wall_ms").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = parse_json(
+            r#"[
+              {"key": "x86_64",  "count": 2, "sum": 400, "avg": 13.0, "min": 10.5, "max": 15.5},
+              {"key": "aarch64", "count": 1, "sum": 250, "avg": 20.0, "min": 20.0, "max": 20.0},
+              {"key": null,      "count": 2, "sum": 125, "avg": null, "min": null, "max": null}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(grouped, expected);
+
+        // 2. --sort-by avg --desc + --limit keeps null-avg groups last.
+        let top_avg = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("ok==true").unwrap()],
+                group_by: Some(parse_query_path("env.arch").unwrap()),
+                avg: Some(parse_query_path("wall_ms").unwrap()),
+                sort_by: Some(parse_query_path("avg").unwrap()),
+                desc: true,
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            top_avg,
+            parse_json(
+                r#"[
+                  {"key": "aarch64", "count": 1, "avg": 20.0},
+                  {"key": "x86_64",  "count": 2, "avg": 13.0}
+                ]"#
+            )
+            .unwrap()
+        );
+
+        // 3. Kahan/Neumaier compensated summation accuracy:
+        //    (a) 100,000 copies of 0.1 -> exact 10000.0 (vs naive 10000.000000018848)
+        let mut tenth_rows = Vec::with_capacity(100_000);
+        for _ in 0..100_000 {
+            tenth_rows.push(Value::Object(vec![
+                ("g".into(), Value::Str("a".into())),
+                ("v".into(), Value::Float(0.1)),
+            ]));
+        }
+        let kahan_tenth = apply_query_options(
+            Value::Array(tenth_rows),
+            &QueryOptions {
+                group_by: Some(parse_query_path("g").unwrap()),
+                sum: Some(parse_query_path("v").unwrap()),
+                avg: Some(parse_query_path("v").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let Value::Array(ref k_items) = kahan_tenth else {
+            panic!("expected grouped array");
+        };
+        assert_eq!(
+            eval_query(&k_items[0], &parse_query_path("sum").unwrap()),
+            Some(Value::Float(10_000.0))
+        );
+        assert_eq!(
+            eval_query(&k_items[0], &parse_query_path("avg").unwrap()),
+            Some(Value::Float(0.1))
+        );
+
+        //    (b) Neumaier cancellation: [1.0, 1e16, 1.0, -1e16] -> exact sum 2.0, avg 0.5
+        let cancel_rows = Value::Array(
+            [1.0, 1e16, 1.0, -1e16]
+                .into_iter()
+                .map(|v| {
+                    Value::Object(vec![
+                        ("g".into(), Value::Str("c".into())),
+                        ("v".into(), Value::Float(v)),
+                    ])
+                })
+                .collect(),
+        );
+        let kahan_cancel = apply_query_options(
+            cancel_rows,
+            &QueryOptions {
+                group_by: Some(parse_query_path("g").unwrap()),
+                sum: Some(parse_query_path("v").unwrap()),
+                avg: Some(parse_query_path("v").unwrap()),
+                min: Some(parse_query_path("v").unwrap()),
+                max: Some(parse_query_path("v").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            kahan_cancel,
+            parse_json(r#"[{"key":"c","count":4,"sum":2.0,"avg":0.5,"min":-1e16,"max":1e16}]"#)
+                .unwrap()
+        );
+
+        //    (c) Exact i64 min/max precision above 2^53 + numeric int/float key equivalence (1 == 1.0).
+        let big_lo = (1i64 << 53) + 1;
+        let big_hi = (1i64 << 53) + 3;
+        let big_rows = Value::Array(vec![
+            Value::Object(vec![
+                ("k".into(), Value::Int(1)),
+                ("v".into(), Value::Int(big_hi)),
+            ]),
+            Value::Object(vec![
+                ("k".into(), Value::Float(1.0)),
+                ("v".into(), Value::Int(big_lo)),
+            ]),
+        ]);
+        let big_grouped = apply_query_options(
+            big_rows,
+            &QueryOptions {
+                group_by: Some(parse_query_path("k").unwrap()),
+                min: Some(parse_query_path("v").unwrap()),
+                max: Some(parse_query_path("v").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            big_grouped,
+            Value::Array(vec![Value::Object(vec![
+                ("key".into(), Value::Int(1)),
+                ("count".into(), Value::Int(2)),
+                ("min".into(), Value::Int(big_lo)),
+                ("max".into(), Value::Int(big_hi)),
+            ])])
+        );
+
+        // 4. CSV string-to-number coercion + empty cell -> null bucket + CSV/YAML/TOML/JSONL output.
+        let csv_rows = parse_json(
+            r#"[
+              {"region": "us", "rev": "10.5"},
+              {"region": "eu", "rev": "40"},
+              {"region": "us", "rev": "19.5"},
+              {"region": "us", "rev": "N/A"},
+              {"region": "",   "rev": "5"}
+            ]"#,
+        )
+        .unwrap();
+        let csv_grouped = apply_query_options_with_coercion(
+            csv_rows,
+            &QueryOptions {
+                group_by: Some(parse_query_path("region").unwrap()),
+                sum: Some(parse_query_path("rev").unwrap()),
+                avg: Some(parse_query_path("rev").unwrap()),
+                min: Some(parse_query_path("rev").unwrap()),
+                max: Some(parse_query_path("rev").unwrap()),
+                sort_by: Some(parse_query_path("sum").unwrap()),
+                desc: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            csv_grouped,
+            parse_json(
+                r#"[
+                  {"key": "eu", "count": 1, "sum": 40,   "avg": 40.0, "min": 40,   "max": 40},
+                  {"key": "us", "count": 3, "sum": 30.0, "avg": 15.0, "min": 10.5, "max": 19.5},
+                  {"key": null, "count": 1, "sum": 5,    "avg": 5.0,  "min": 5,    "max": 5}
+                ]"#
+            )
+            .unwrap()
+        );
+        let csv_rendered = format_query_value(
+            &csv_grouped,
+            QueryOutputFormat::Csv,
+            &DataFormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            csv_rendered,
+            "key,count,sum,avg,min,max\neu,1,40,40,40,40\nus,3,30,15,10.5,19.5\n,1,5,5,5,5\n"
+        );
+
+        // 5. Validation guards & incompatible flags.
+        let sample = Value::Array(vec![Value::Object(vec![("a".into(), Value::Int(1))])]);
+        for bad_opts in [
+            QueryOptions {
+                sum: Some(parse_query_path("a").unwrap()),
+                ..Default::default()
+            },
+            QueryOptions {
+                avg: Some(parse_query_path("a").unwrap()),
+                ..Default::default()
+            },
+            QueryOptions {
+                min: Some(parse_query_path("a").unwrap()),
+                ..Default::default()
+            },
+            QueryOptions {
+                max: Some(parse_query_path("a").unwrap()),
+                ..Default::default()
+            },
+            QueryOptions {
+                group_by: Some(parse_query_path("a").unwrap()),
+                count: true,
+                ..Default::default()
+            },
+            QueryOptions {
+                group_by: Some(parse_query_path("a").unwrap()),
+                select: parse_select_fields("a").unwrap(),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                apply_query_options(sample.clone(), &bad_opts).is_err(),
+                "expected error for {bad_opts:?}"
+            );
+        }
+        // --group-by on non-array value fails cleanly.
+        assert!(apply_query_options(
+            Value::Object(vec![("a".into(), Value::Int(1))]),
+            &QueryOptions {
+                group_by: Some(parse_query_path("a").unwrap()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // 6. Reader / stdin helper supports --from and --group-by.
+        let from_reader = query_reader_with_options(
+            "$",
+            "{\"k\":\"a\",\"v\":2}\n{\"k\":\"a\",\"v\":4}\n".as_bytes(),
+            Some(Format::Jsonl),
+            &QueryOptions {
+                group_by: Some(parse_query_path("k").unwrap()),
+                avg: Some(parse_query_path("v").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            from_reader,
+            parse_json(r#"[{"key":"a","count":2,"avg":3.0}]"#).unwrap()
+        );
     }
 }
