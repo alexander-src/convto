@@ -28,9 +28,9 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge flatten unflatten fmt stats schema validate info probe targets formats doctor install uninstall completions man help";
+const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge patch flatten unflatten fmt stats schema validate info probe targets formats doctor install uninstall completions man help";
 const HELP_TOPICS: &str =
-    "convert shrink diff query merge flatten unflatten fmt stats schema validate info targets formats doctor install completions man";
+    "convert shrink diff query merge patch flatten unflatten fmt stats schema validate info targets formats doctor install completions man";
 const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
 const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
@@ -199,6 +199,7 @@ _convto() {{
         'diff:Semantically diff two structured data files'
         'query:Extract values by path from structured data files'
         'merge:Deep-merge two or more structured data files'
+        'patch:Apply an RFC 6902 JSON Patch transactionally to structured data'
         'flatten:Flatten nested structured data into delimited key-value pairs'
         'unflatten:Reconstruct nested objects and arrays from flat delimited pairs'
         'fmt:Canonically format or check structured data files'
@@ -359,6 +360,7 @@ complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "diff" -d "Semantically diff two structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "query" -d "Extract values by path from structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "merge" -d "Deep-merge two or more structured data files"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "patch" -d "Apply an RFC 6902 JSON Patch transactionally to structured data"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "flatten" -d "Flatten nested structured data into delimited key-value pairs"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "unflatten" -d "Reconstruct nested objects and arrays from flat delimited pairs"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "fmt" -d "Canonically format or check structured data files"
@@ -588,6 +590,7 @@ mod tests {
             "diff",
             "query",
             "merge",
+            "patch",
             "flatten",
             "unflatten",
             "fmt",

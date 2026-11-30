@@ -37,6 +37,7 @@ use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
 use convto::merge::{merge_files, ArrayMergeStrategy, MergeOptions};
+use convto::patch::{patch_file, PatchError, PatchMode, PatchOptions};
 use convto::query::{
     format_query_value, parse_query_path, parse_select_fields, parse_where_clause,
     query_file_with_options_and_from, QueryError, QueryOptions, QueryOutputFormat,
@@ -66,6 +67,7 @@ enum HelpTopic {
     Diff,
     Query,
     Merge,
+    Patch,
     Flatten,
     Unflatten,
     Fmt,
@@ -116,6 +118,16 @@ enum CliAction {
         out_path: Option<PathBuf>,
         array_strategy: ArrayMergeStrategy,
         data_format: DataFormatOptions,
+        json_output: bool,
+    },
+    Patch {
+        doc_path: PathBuf,
+        patch_path: PathBuf,
+        from_format: Option<Format>,
+        target_format: Option<Format>,
+        data_format: DataFormatOptions,
+        out_path: Option<PathBuf>,
+        mode: PatchMode,
         json_output: bool,
     },
     Flatten {
@@ -242,6 +254,7 @@ USAGE:\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
   convto query [--where <expr>] [--group-by <field> [--sum|--avg|--min|--max <field>]] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
+  convto patch [--check|-i|-o <file>] [--from <fmt>] [--to|--format <fmt>] [--compact|--indent <1-8>] [--sort-keys] <doc|-> <patch>\n\
   convto flatten [--delimiter <str>] [--preserve-empty] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
   convto unflatten [--delimiter <str>] [--no-arrays] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
@@ -256,7 +269,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|query|merge|flatten|unflatten|fmt|stats|schema|validate|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|merge|patch|flatten|unflatten|fmt|stats|schema|validate|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -466,6 +479,39 @@ EXIT STATUS:\n\
 EXAMPLES:\n\
   convto merge base.yaml prod.toml local.env -o merged.json\n\
   convto merge --array-strategy unique --sort-keys --to yaml base.json extra.json"
+        ),
+        HelpTopic::Patch => println!(
+            "USAGE:\n\
+  convto patch [OPTIONS] [--] <doc|-> <patch>\n\
+\n\
+Apply an RFC 6902 JSON Patch (add, remove, replace, move, copy, test) with\n\
+RFC 6901 JSON Pointers (~1 -> /, ~0 -> ~, '-' array append) atomically to any\n\
+structured data file (json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv)\n\
+or stdin (-). Patch files may be JSON, YAML, or TOML ([[ops]]/[[patch]]/[[items]]).\n\
+If any operation (including test) fails, no output file is modified.\n\
+\n\
+OPTIONS:\n\
+  -o, --out <file>         Atomically write patched output to <file> (default: stdout)\n\
+  -i, --in-place           Atomically replace <doc> in place (conflicts with -o and --check)\n\
+      --check              Dry-run: verify patch applies cleanly without writing output\n\
+      --from <fmt>         Force document format (json, jsonl, yaml, toml, ini, env, xml, csv, tsv; stdin defaults to json)\n\
+      --to <fmt>           Output format (default: -o extension or input document format)\n\
+      --format <fmt>       Alias for --to\n\
+      --compact            Emit minified single-line JSON (or compact YAML/TOML/INI/XML)\n\
+      --sort-keys          Recursively sort object keys in patched output\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML/XML output (default: 2)\n\
+      --json               Emit JSON status when using -o/--in-place/--check (or JSON output to stdout)\n\
+\n\
+EXIT STATUS:\n\
+  0  Patch applied cleanly (or passed --check)\n\
+  1  A 'test' operation failed (no output modified)\n\
+  2  Invalid CLI options, malformed patch/pointer, missing target, self-move cycle, or I/O error\n\
+\n\
+EXAMPLES:\n\
+  convto patch config.yaml changes.json -o config.patched.yaml\n\
+  convto patch --in-place Cargo.toml bump.yaml\n\
+  convto patch --check settings.json guard.patch.json\n\
+  cat config.yaml | convto patch --from yaml --to json - changes.json"
         ),
         HelpTopic::Flatten => println!(
             "USAGE:\n\
@@ -714,6 +760,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "diff" => Some(HelpTopic::Diff),
         "query" => Some(HelpTopic::Query),
         "merge" => Some(HelpTopic::Merge),
+        "patch" => Some(HelpTopic::Patch),
         "flatten" => Some(HelpTopic::Flatten),
         "unflatten" => Some(HelpTopic::Unflatten),
         "fmt" | "format" => Some(HelpTopic::Fmt),
@@ -1549,7 +1596,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, flatten, unflatten, fmt, stats, schema, validate, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, patch, flatten, unflatten, fmt, stats, schema, validate, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -1760,6 +1807,95 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 out_path: merge_out,
                 array_strategy,
                 data_format: opts.data_format,
+                json_output,
+            })
+        }
+        "patch" => {
+            if positional.len() < 3 {
+                return Err(
+                    "'convto patch' requires a document and a patch file: convto patch <doc|-> <patch>"
+                        .to_string(),
+                );
+            }
+            if positional.len() > 3 {
+                return Err(
+                    "'convto patch' accepts a document path and a patch file: convto patch <doc|-> <patch>"
+                        .to_string(),
+                );
+            }
+            if positional[1] == "-" && positional[2] == "-" {
+                return Err(
+                    "cannot read both document and patch from stdin '-' simultaneously".to_string(),
+                );
+            }
+            if used_out_dir {
+                return Err(
+                    "'convto patch' writes a single file: use -o/--out <file> or --in-place instead of --out-dir"
+                        .to_string(),
+                );
+            }
+            if shrink_opts.in_place && fmt_check {
+                return Err("conflicting options '--in-place' and '--check'".to_string());
+            }
+            if shrink_opts.in_place && merge_out.is_some() {
+                return Err("conflicting options '--in-place' and '-o/--out'".to_string());
+            }
+            if fmt_check && merge_out.is_some() {
+                return Err("conflicting options '--check' and '-o/--out'".to_string());
+            }
+            if shrink_opts.in_place && positional[1] == "-" {
+                return Err("cannot use '--in-place' when reading document from stdin '-'".to_string());
+            }
+            let mode = if fmt_check {
+                PatchMode::Check
+            } else if shrink_opts.in_place {
+                PatchMode::InPlace
+            } else {
+                PatchMode::Emit
+            };
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            let to_fmt = match shrink_opts.target_format {
+                Some(fmt) if fmt.family() == Family::Data => Some(fmt),
+                Some(fmt) => {
+                    return Err(format!(
+                        "invalid --to format '{fmt}' ({}): 'convto patch' supports structured data formats only (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)",
+                        fmt.family()
+                    ));
+                }
+                None => None,
+            };
+            let fmt_flag = match format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            if let (Some(a), Some(b)) = (to_fmt, fmt_flag) {
+                if a != b {
+                    return Err(format!(
+                        "conflicting options '--to {a}' and '--format {b}'"
+                    ));
+                }
+            }
+            let mut target_format = to_fmt.or(fmt_flag);
+            if json_output && mode == PatchMode::Emit && merge_out.is_none() {
+                if let Some(f) = target_format {
+                    if f != Format::Json {
+                        return Err(format!("conflicting options '--json' and format '{f}'"));
+                    }
+                } else {
+                    target_format = Some(Format::Json);
+                }
+            }
+            Ok(CliAction::Patch {
+                doc_path: PathBuf::from(&positional[1]),
+                patch_path: PathBuf::from(&positional[2]),
+                from_format,
+                target_format,
+                data_format: opts.data_format,
+                out_path: merge_out,
+                mode,
                 json_output,
             })
         }
@@ -2233,6 +2369,25 @@ fn main() -> ExitCode {
                 data_format,
             };
             cmd_merge(&files, &merge_opts, json_output)
+        }
+        CliAction::Patch {
+            doc_path,
+            patch_path,
+            from_format,
+            target_format,
+            data_format,
+            out_path,
+            mode,
+            json_output,
+        } => {
+            let patch_opts = PatchOptions {
+                from_format,
+                target_format,
+                data_format,
+                out_path: out_path.as_deref(),
+                mode,
+            };
+            cmd_patch(&doc_path, &patch_path, &patch_opts, json_output)
         }
         CliAction::Flatten {
             path,
@@ -2844,6 +2999,86 @@ fn cmd_stats(files: &[String], cfg: &StatsCliConfig<'_>) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn cmd_patch(
+    doc_path: &Path,
+    patch_path: &Path,
+    opts: &PatchOptions<'_>,
+    json_output: bool,
+) -> ExitCode {
+    match patch_file(doc_path, patch_path, opts) {
+        Ok(res) => {
+            if opts.mode == PatchMode::Check {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"ok\",\"check\":true,\"ops_applied\":{},\"input_format\":{},\"patch_format\":{}}}",
+                        res.ops_applied,
+                        json_quote(res.input_format.ext()),
+                        json_quote(res.patch_format.ext())
+                    );
+                } else {
+                    println!(
+                        "OK: {} patch ops apply cleanly to {}",
+                        res.ops_applied,
+                        doc_path.display()
+                    );
+                }
+            } else if let Some(ref dest) = res.output_path {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"ok\",\"output\":{},\"ops_applied\":{},\"input_format\":{},\"patch_format\":{},\"format\":{},\"output_bytes\":{}}}",
+                        json_quote(&dest.display().to_string()),
+                        res.ops_applied,
+                        json_quote(res.input_format.ext()),
+                        json_quote(res.patch_format.ext()),
+                        json_quote(res.output_format.ext()),
+                        res.output_bytes
+                    );
+                } else {
+                    println!(
+                        "Patched {} -> {} ({} ops, {}, {})",
+                        doc_path.display(),
+                        dest.display(),
+                        res.ops_applied,
+                        res.output_format,
+                        format_bytes(res.output_bytes as u64)
+                    );
+                }
+            } else {
+                print!("{}", res.rendered);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(PatchError::TestFailed {
+            op_index,
+            path,
+            expected,
+            actual,
+        }) => {
+            if json_output {
+                println!(
+                    "{{\"status\":\"test_failed\",\"op_index\":{op_index},\"path\":{},\"expected\":{},\"actual\":{}}}",
+                    json_quote(&path),
+                    json_quote(&expected),
+                    json_quote(&actual)
+                );
+            } else {
+                eprintln!(
+                    "error: patch test failed at op #{op_index} (path '{path}'): expected {expected}, got {actual}"
+                );
+            }
+            ExitCode::from(1)
+        }
+        Err(PatchError::Invalid(msg)) => {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&msg));
+            } else {
+                eprintln!("error: {msg}");
+            }
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -6285,6 +6520,86 @@ mod tests {
             vec!["unflatten", "--to", "png", "a.json"],
             vec!["unflatten", "--to", "yaml", "--format", "json", "a.json"],
             vec!["unflatten", "--json", "--format=yaml", "a.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_patch_subcommand_flags_and_rejects_conflicts() {
+        let p1 = parse_args(&svec(&[
+            "patch",
+            "--from=yaml",
+            "--to",
+            "json",
+            "--compact",
+            "--sort-keys",
+            "-o",
+            "out.json",
+            "-",
+            "changes.json",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            p1,
+            CliAction::Patch {
+                ref doc_path,
+                ref patch_path,
+                from_format: Some(Format::Yaml),
+                target_format: Some(Format::Json),
+                out_path: Some(_),
+                mode: PatchMode::Emit,
+                ..
+            } if doc_path == Path::new("-") && patch_path == Path::new("changes.json")
+        ));
+
+        let p2 = parse_args(&svec(&["patch", "--in-place", "Cargo.toml", "bump.yaml"])).unwrap();
+        assert!(matches!(
+            p2,
+            CliAction::Patch {
+                mode: PatchMode::InPlace,
+                ..
+            }
+        ));
+
+        let p3 = parse_args(&svec(&["patch", "--check", "--json", "doc.json", "p.json"])).unwrap();
+        assert!(matches!(
+            p3,
+            CliAction::Patch {
+                mode: PatchMode::Check,
+                json_output: true,
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            parse_args(&svec(&["patch", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Patch)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "patch"])).unwrap(),
+            CliAction::Help(HelpTopic::Patch)
+        ));
+
+        for bad in [
+            vec!["patch"],
+            vec!["patch", "only_doc.json"],
+            vec!["patch", "a.json", "b.json", "extra.json"],
+            vec!["patch", "-", "-"],
+            vec!["patch", "--in-place", "-", "p.json"],
+            vec!["patch", "--in-place", "--check", "a.json", "p.json"],
+            vec!["patch", "--in-place", "-o", "out.json", "a.json", "p.json"],
+            vec!["patch", "--check", "-o", "out.json", "a.json", "p.json"],
+            vec!["patch", "--out-dir", "out", "a.json", "p.json"],
+            vec!["patch", "--to", "png", "a.json", "p.json"],
+            vec![
+                "patch", "--to", "yaml", "--format", "toml", "a.json", "p.json",
+            ],
+            vec!["patch", "--json", "--format=yaml", "a.json", "p.json"],
+            vec!["patch", "--from", "png", "a.json", "p.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),
