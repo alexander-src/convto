@@ -1152,3 +1152,146 @@ fn cli_equals_flags_and_batch_json_source_on_errors() {
     let help_out = String::from_utf8(help.stdout).unwrap();
     assert!(help_out.contains("convto shrink"), "{help_out}");
 }
+
+#[test]
+fn cli_shrink_profiles_conflicts_and_doctor_backends() {
+    let dir = TempWorkDir::new("cli_profiles_doctor");
+    let src = dir.path().join("photo.png");
+    fs::write(&src, b"\x89PNG\r\n\x1a\n1234567890").unwrap();
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. --profile web dry-run applies 1 MB ceiling and default 1920px max-dim.
+    let web_dry = Command::new(bin)
+        .args(["shrink", "--dry-run", "--json", "--profile", "web"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        web_dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&web_dry.stderr)
+    );
+    let web_out = String::from_utf8(web_dry.stdout).unwrap();
+    assert!(web_out.contains("\"status\":\"dry_run\""), "{web_out}");
+    assert!(web_out.contains("1.00 MB"), "{web_out}");
+    assert!(web_out.contains("max 1920px"), "{web_out}");
+
+    // 2. --preset thumbnail with explicit --max-dim override applies 250 KB and 320px.
+    let thumb_dry = Command::new(bin)
+        .args([
+            "shrink",
+            "--dry-run",
+            "--json",
+            "--preset=thumbnail",
+            "--max-dim=320",
+        ])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        thumb_dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&thumb_dry.stderr)
+    );
+    let thumb_out = String::from_utf8(thumb_dry.stdout).unwrap();
+    assert!(thumb_out.contains("250.0 KB"), "{thumb_out}");
+    assert!(thumb_out.contains("max 320px"), "{thumb_out}");
+
+    // 2b. --preset discord with --force previews the 10 MB ceiling without max-dim.
+    let discord_dry = Command::new(bin)
+        .args([
+            "shrink",
+            "--dry-run",
+            "--force",
+            "--json",
+            "--preset=discord",
+        ])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        discord_dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&discord_dry.stderr)
+    );
+    let discord_out = String::from_utf8(discord_dry.stdout).unwrap();
+    assert!(discord_out.contains("10.00 MB"), "{discord_out}");
+    assert!(!discord_out.contains("max "), "{discord_out}");
+
+    // 3. Conflicting profile and explicit goal exits with code 2.
+    for conflict_args in [
+        vec!["shrink", "--profile", "web", "--target-size", "5MB"],
+        vec!["shrink", "--preset=discord", "--percent=50"],
+        vec!["shrink", "--profile=email", "--lossless"],
+    ] {
+        let res = Command::new(bin)
+            .args(&conflict_args)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(2), "args={conflict_args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("conflicting"),
+            "args={conflict_args:?}, stderr={stderr}"
+        );
+    }
+
+    // 4. shrink --help lists --profile and the named profiles.
+    let help = Command::new(bin)
+        .args(["shrink", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8(help.stdout).unwrap();
+    for needle in [
+        "--profile",
+        "discord",
+        "discord-nitro",
+        "email",
+        "web",
+        "thumbnail",
+    ] {
+        assert!(
+            help_out.contains(needle),
+            "missing {needle} in:\n{help_out}"
+        );
+    }
+
+    // 5. doctor --json includes jpegoptim, zip, unzip, and unrar backend checks.
+    let doctor = Command::new(bin)
+        .args(["--json", "doctor"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success());
+    let doctor_out = String::from_utf8(doctor.stdout).unwrap();
+    let parsed = convto::data::parse_json(&doctor_out)
+        .unwrap_or_else(|e| panic!("invalid doctor json: {e}\n{doctor_out}"));
+    let convto::data::Value::Object(root) = parsed else {
+        panic!("expected JSON object from doctor");
+    };
+    let Some(convto::data::Value::Array(backends)) =
+        root.iter().find(|(k, _)| k == "backends").map(|(_, v)| v)
+    else {
+        panic!("missing backends array in doctor JSON");
+    };
+    let names: Vec<&str> = backends
+        .iter()
+        .filter_map(|item| match item {
+            convto::data::Value::Object(fields) => fields
+                .iter()
+                .find(|(k, _)| k == "name")
+                .and_then(|(_, v)| match v {
+                    convto::data::Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                }),
+            _ => None,
+        })
+        .collect();
+    for expected in ["jpegoptim", "zip", "unzip", "unrar"] {
+        assert!(
+            names.contains(&expected),
+            "doctor --json missing backend '{expected}': {names:?}"
+        );
+    }
+}
