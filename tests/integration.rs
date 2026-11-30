@@ -1918,3 +1918,283 @@ fn cli_convert_transform_flags_validation_dry_run_and_live() {
         assert!(fs::metadata(&mp3_out).unwrap().len() > 100);
     }
 }
+
+#[test]
+fn cli_info_extended_images_exif_audio_and_pdf() {
+    let dir = TempWorkDir::new("cli_info_extended");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. TIFF (big-endian LONG dims 1600x900).
+    let mut tiff = b"MM\0*".to_vec();
+    tiff.extend_from_slice(&8u32.to_be_bytes());
+    tiff.extend_from_slice(&2u16.to_be_bytes());
+    tiff.extend_from_slice(&0x0100u16.to_be_bytes());
+    tiff.extend_from_slice(&4u16.to_be_bytes());
+    tiff.extend_from_slice(&1u32.to_be_bytes());
+    tiff.extend_from_slice(&1600u32.to_be_bytes());
+    tiff.extend_from_slice(&0x0101u16.to_be_bytes());
+    tiff.extend_from_slice(&4u16.to_be_bytes());
+    tiff.extend_from_slice(&1u32.to_be_bytes());
+    tiff.extend_from_slice(&900u32.to_be_bytes());
+    tiff.extend_from_slice(&0u32.to_be_bytes());
+    let tiff_path = dir.path().join("scan.tif");
+    fs::write(&tiff_path, &tiff).unwrap();
+
+    // 2. ICO with 16x16 and 0x0 (=> 256x256).
+    let mut ico = vec![0x00, 0x00, 0x01, 0x00, 0x02, 0x00];
+    let mut e1 = [0u8; 16];
+    e1[0] = 16;
+    e1[1] = 16;
+    ico.extend_from_slice(&e1);
+    ico.extend_from_slice(&[0u8; 16]);
+    let ico_path = dir.path().join("app.ico");
+    fs::write(&ico_path, &ico).unwrap();
+
+    // 3. QOI (512x256).
+    let mut qoi = b"qoif".to_vec();
+    qoi.extend_from_slice(&512u32.to_be_bytes());
+    qoi.extend_from_slice(&256u32.to_be_bytes());
+    qoi.extend_from_slice(&[4, 0]);
+    let qoi_path = dir.path().join("sprite.qoi");
+    fs::write(&qoi_path, &qoi).unwrap();
+
+    // 4. SVG using viewBox fallback (800x600).
+    let svg_path = dir.path().join("logo.svg");
+    fs::write(
+        &svg_path,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100%\" viewBox=\"0 0 800 600\"/>",
+    )
+    .unwrap();
+
+    // 5. JPEG with EXIF APP1 orientation 6 (1200x800).
+    let mut exif_tiff = b"II*\0".to_vec();
+    exif_tiff.extend_from_slice(&8u32.to_le_bytes());
+    exif_tiff.extend_from_slice(&1u16.to_le_bytes());
+    exif_tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    exif_tiff.extend_from_slice(&3u16.to_le_bytes());
+    exif_tiff.extend_from_slice(&1u32.to_le_bytes());
+    exif_tiff.extend_from_slice(&6u16.to_le_bytes());
+    exif_tiff.extend_from_slice(&0u16.to_le_bytes());
+    exif_tiff.extend_from_slice(&0u32.to_le_bytes());
+    let mut jpg = vec![0xff, 0xd8, 0xff, 0xe1];
+    let exif_seg_len = (2 + 6 + exif_tiff.len()) as u16;
+    jpg.extend_from_slice(&exif_seg_len.to_be_bytes());
+    jpg.extend_from_slice(b"Exif\0\0");
+    jpg.extend_from_slice(&exif_tiff);
+    jpg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+    jpg.extend_from_slice(&800u16.to_be_bytes());
+    jpg.extend_from_slice(&1200u16.to_be_bytes());
+    jpg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+    let jpg_path = dir.path().join("photo.jpg");
+    fs::write(&jpg_path, &jpg).unwrap();
+
+    // 6. Valid 0.5s 16 kHz mono 16-bit WAV (both pure-Rust and ffprobe agree).
+    let sr: u32 = 16_000;
+    let data_bytes: u32 = sr; // 8000 samples * 2 bytes = 16000 bytes = 0.5s
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    wav.resize(44 + data_bytes as usize, 0);
+    let wav_path = dir.path().join("voice.wav");
+    fs::write(&wav_path, &wav).unwrap();
+
+    // 7. FLAC STREAMINFO header (44.1 kHz stereo 24-bit, 2.0s).
+    let mut flac = b"fLaC".to_vec();
+    flac.push(0x80);
+    flac.extend_from_slice(&[0x00, 0x00, 34]);
+    let mut streaminfo = [0u8; 34];
+    let packed = ((44_100u64 & 0x000f_ffff) << 44)
+        | ((1u64 & 0x07) << 41)
+        | ((23u64 & 0x1f) << 36)
+        | (88_200u64 & 0x000f_ffff_ffff);
+    streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+    flac.extend_from_slice(&streaminfo);
+    let flac_path = dir.path().join("track.flac");
+    fs::write(&flac_path, &flac).unwrap();
+
+    // 8. Ogg Opus header (48 kHz, stereo).
+    let mut opus_payload = vec![0u8; 19];
+    opus_payload[0..8].copy_from_slice(b"OpusHead");
+    opus_payload[8] = 1;
+    opus_payload[9] = 2;
+    let mut opus = vec![0u8; 28 + opus_payload.len()];
+    opus[0..4].copy_from_slice(b"OggS");
+    opus[5] = 0x02;
+    opus[26] = 1;
+    opus[27] = opus_payload.len() as u8;
+    opus[28..].copy_from_slice(&opus_payload);
+    let opus_path = dir.path().join("note.opus");
+    fs::write(&opus_path, &opus).unwrap();
+
+    // 9. MP3 with ID3v2 tag + 2 valid 192 kbps 44.1 kHz stereo frames.
+    let mut mp3 = Vec::new();
+    mp3.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x08");
+    mp3.extend_from_slice(&[0u8; 8]);
+    let frame_len = (144 * 192_000) / 44_100;
+    for _ in 0..2 {
+        mp3.extend_from_slice(&[0xff, 0xfb, 0xb0, 0x00]);
+        mp3.resize(mp3.len() + frame_len - 4, 0);
+    }
+    let mp3_path = dir.path().join("clip.mp3");
+    fs::write(&mp3_path, &mp3).unwrap();
+
+    // 10. Pure-Rust PDF 1.7 with 2 pages (and /Type /Pages decoy).
+    let pdf_path = dir.path().join("deck.pdf");
+    fs::write(
+        &pdf_path,
+        b"%PDF-1.7\n\
+          1 0 obj << /Type /Pages /Count 2 >> endobj\n\
+          2 0 obj << /Type /Page /Parent 1 0 R >> endobj\n\
+          3 0 obj << /Type /Page /Parent 1 0 R >> endobj\n\
+          %%EOF\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin)
+        .args(["info", "--json"])
+        .args([
+            &tiff_path, &ico_path, &qoi_path, &svg_path, &jpg_path, &wav_path, &flac_path,
+            &opus_path, &mp3_path, &pdf_path,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 10, "stdout:\n{stdout}");
+
+    let parse_obj = |line: &str| -> Vec<(String, convto::data::Value)> {
+        match convto::data::parse_json(line).unwrap() {
+            convto::data::Value::Object(entries) => entries,
+            other => panic!("expected object, got {other:?}"),
+        }
+    };
+    let field = |entries: &[(String, convto::data::Value)], key: &str| -> convto::data::Value {
+        entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("missing key '{key}' in {entries:?}"))
+    };
+
+    let r_tiff = parse_obj(lines[0]);
+    assert_eq!(field(&r_tiff, "width"), convto::data::Value::Int(1600));
+    assert_eq!(field(&r_tiff, "height"), convto::data::Value::Int(900));
+
+    let r_ico = parse_obj(lines[1]);
+    assert_eq!(field(&r_ico, "width"), convto::data::Value::Int(256));
+    assert_eq!(field(&r_ico, "height"), convto::data::Value::Int(256));
+
+    let r_qoi = parse_obj(lines[2]);
+    assert_eq!(field(&r_qoi, "width"), convto::data::Value::Int(512));
+    assert_eq!(field(&r_qoi, "height"), convto::data::Value::Int(256));
+
+    let r_svg = parse_obj(lines[3]);
+    assert_eq!(field(&r_svg, "width"), convto::data::Value::Int(800));
+    assert_eq!(field(&r_svg, "height"), convto::data::Value::Int(600));
+
+    let r_jpg = parse_obj(lines[4]);
+    assert_eq!(field(&r_jpg, "width"), convto::data::Value::Int(1200));
+    assert_eq!(field(&r_jpg, "height"), convto::data::Value::Int(800));
+    assert_eq!(field(&r_jpg, "has_exif"), convto::data::Value::Bool(true));
+    assert_eq!(
+        field(&r_jpg, "exif_orientation"),
+        convto::data::Value::Int(6)
+    );
+
+    let r_wav = parse_obj(lines[5]);
+    assert_eq!(
+        field(&r_wav, "sample_rate"),
+        convto::data::Value::Int(16_000)
+    );
+    assert_eq!(field(&r_wav, "channels"), convto::data::Value::Int(1));
+    assert_eq!(
+        field(&r_wav, "bits_per_sample"),
+        convto::data::Value::Int(16)
+    );
+    assert_eq!(field(&r_wav, "has_audio"), convto::data::Value::Bool(true));
+    // Pure-Rust PCM stream bitrate is 256000; ffprobe container bitrate adds the 44-byte header.
+    assert!(
+        matches!(
+            field(&r_wav, "bit_rate"),
+            convto::data::Value::Int(br) if (256_000..=257_500).contains(&br)
+        ),
+        "unexpected wav bit_rate: {:?}",
+        field(&r_wav, "bit_rate")
+    );
+
+    let r_flac = parse_obj(lines[6]);
+    assert_eq!(
+        field(&r_flac, "sample_rate"),
+        convto::data::Value::Int(44_100)
+    );
+    assert_eq!(field(&r_flac, "channels"), convto::data::Value::Int(2));
+    assert_eq!(
+        field(&r_flac, "bits_per_sample"),
+        convto::data::Value::Int(24)
+    );
+
+    let r_opus = parse_obj(lines[7]);
+    assert_eq!(
+        field(&r_opus, "sample_rate"),
+        convto::data::Value::Int(48_000)
+    );
+    assert_eq!(field(&r_opus, "channels"), convto::data::Value::Int(2));
+
+    let r_mp3 = parse_obj(lines[8]);
+    assert_eq!(
+        field(&r_mp3, "sample_rate"),
+        convto::data::Value::Int(44_100)
+    );
+    assert_eq!(field(&r_mp3, "channels"), convto::data::Value::Int(2));
+    assert!(
+        matches!(
+            field(&r_mp3, "bit_rate"),
+            convto::data::Value::Int(br) if (190_000..=196_000).contains(&br)
+        ),
+        "unexpected mp3 bit_rate: {:?}",
+        field(&r_mp3, "bit_rate")
+    );
+
+    let r_pdf = parse_obj(lines[9]);
+    assert_eq!(
+        field(&r_pdf, "pdf_version"),
+        convto::data::Value::Str("1.7".into())
+    );
+    assert_eq!(field(&r_pdf, "pdf_pages"), convto::data::Value::Int(2));
+
+    // Human output also prints EXIF, audio spec, and PDF lines cleanly.
+    let human = Command::new(bin)
+        .arg("info")
+        .args([&jpg_path, &wav_path, &pdf_path])
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let human_text = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        human_text.contains("orientation 6"),
+        "human output missing EXIF:\n{human_text}"
+    );
+    assert!(
+        human_text.contains("16000 Hz, mono, 16-bit"),
+        "human output missing audio spec:\n{human_text}"
+    );
+    assert!(
+        human_text.contains("v1.7 (2 pages)"),
+        "human output missing PDF info:\n{human_text}"
+    );
+}

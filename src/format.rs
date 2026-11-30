@@ -518,10 +518,38 @@ pub fn sniff_magic(bytes: &[u8]) -> Option<Format> {
     None
 }
 
+/// Detect the file's real format using an already-read leading byte prefix
+/// (magic bytes first for unambiguous binary formats), falling back to the
+/// filename extension.
+pub fn detect_format_from_prefix(path: &Path, prefix: &[u8]) -> Option<Format> {
+    let ext_fmt = format_from_path(path);
+    if !prefix.is_empty() {
+        if let Some(sniffed) = sniff_magic(prefix) {
+            // Keep ZIP-based document extensions (docx/odt/epub), container-specific
+            // audio extensions (opus in Ogg, m4a in MP4), and specific archive extensions intact.
+            if let Some(ext) = ext_fmt {
+                if ext.family() == Family::Document && sniffed == Format::Zip {
+                    return Some(ext);
+                }
+                if ext == Format::Opus && sniffed == Format::Ogg {
+                    return Some(ext);
+                }
+                if ext == Format::M4a && sniffed == Format::Mp4 {
+                    return Some(ext);
+                }
+                if ext.family() == Family::Archive && sniffed.family() == Family::Archive {
+                    return Some(ext);
+                }
+            }
+            return Some(sniffed);
+        }
+    }
+    ext_fmt
+}
+
 /// Detect the file's real format using magic bytes first (for unambiguous binary formats),
 /// falling back to the filename extension.
 pub fn detect_format(path: &Path) -> Option<Format> {
-    let ext_fmt = format_from_path(path);
     if let Ok(mut f) = File::open(path) {
         let mut buf = [0u8; 64];
         let mut n = 0;
@@ -533,29 +561,9 @@ pub fn detect_format(path: &Path) -> Option<Format> {
                 Err(_) => break,
             }
         }
-        if n > 0 {
-            if let Some(sniffed) = sniff_magic(&buf[..n]) {
-                // Keep ZIP-based document extensions (docx/odt/epub), container-specific
-                // audio extensions (opus in Ogg, m4a in MP4), and specific archive extensions intact.
-                if let Some(ext) = ext_fmt {
-                    if ext.family() == Family::Document && sniffed == Format::Zip {
-                        return Some(ext);
-                    }
-                    if ext == Format::Opus && sniffed == Format::Ogg {
-                        return Some(ext);
-                    }
-                    if ext == Format::M4a && sniffed == Format::Mp4 {
-                        return Some(ext);
-                    }
-                    if ext.family() == Family::Archive && sniffed.family() == Family::Archive {
-                        return Some(ext);
-                    }
-                }
-                return Some(sniffed);
-            }
-        }
+        return detect_format_from_prefix(path, &buf[..n]);
     }
-    ext_fmt
+    format_from_path(path)
 }
 
 #[cfg(test)]
@@ -1133,5 +1141,19 @@ mod tests {
         );
         assert_eq!(detect_format(&dir.join("missing.webp")), Some(Format::Webp));
         assert_eq!(detect_format(&dir.join("missing.unknown")), None);
+
+        // detect_format_from_prefix works purely in memory without opening the file.
+        assert_eq!(
+            detect_format_from_prefix(Path::new("virtual.jpg"), b"RIFF\x20\x00\x00\x00WEBPVP8 "),
+            Some(Format::Webp)
+        );
+        assert_eq!(
+            detect_format_from_prefix(Path::new("virtual.docx"), b"PK\x03\x04\x14\x00\x00\x00"),
+            Some(Format::Docx)
+        );
+        assert_eq!(
+            detect_format_from_prefix(Path::new("virtual.yaml"), b""),
+            Some(Format::Yaml)
+        );
     }
 }

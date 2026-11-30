@@ -3,7 +3,7 @@ use convto::data::{
     parse_toml, parse_yaml, Value,
 };
 use convto::format::{sniff_magic, Format};
-use convto::info::probe_image_dimensions;
+use convto::info::{probe_audio_header, probe_image_dimensions, probe_jpeg_exif, probe_pdf_info};
 
 struct Xorshift64(u64);
 
@@ -228,7 +228,15 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         b"PK\x03\x04\x14\x00\x00\x00".to_vec(),
         b"7z\xbc\xaf\x27\x1c\x00\x04".to_vec(),
         b"Rar!\x1a\x07\x01\x00".to_vec(),
-        b"%PDF-1.7\n".to_vec(),
+        b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\n".to_vec(),
+        b"II*\0\x08\x00\x00\x00\x02\x00\x00\x01\x03\x00\x01\x00\x00\x00\x40\x00\x00\x00\x01\x01\x03\x00\x01\x00\x00\x00\x20\x00\x00\x00".to_vec(),
+        b"qoif\x00\x00\x01\x00\x00\x00\x00\x80\x04\x00".to_vec(),
+        b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x40\x00\x00\x00\x80\x00\x08\x00\x03".to_vec(),
+        b"P6\n# fuzz\n64 32\n255\n\x00".to_vec(),
+        b"<svg width=\"100\" viewBox=\"0 0 200 100\"/>".to_vec(),
+        b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x04\x00\x10\x00data\x00\x00\x00\x00".to_vec(),
+        b"fLaC\x80\x00\x00\x22\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0a\xc4\x42\xf0\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+        b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\xb0\x00".to_vec(),
     ];
 
     // 1. 2,000 pure random byte buffers of lengths 0..=128.
@@ -236,6 +244,9 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let buf = rng.gen_bytes(128);
         let _ = sniff_magic(&buf);
         let _ = probe_image_dimensions(&buf);
+        let _ = probe_jpeg_exif(&buf);
+        let _ = probe_audio_header(&buf, buf.len() as u64, None);
+        let _ = probe_pdf_info(&buf);
     }
 
     // 2. 2,000 mutated / truncated / extended variants of real binary headers.
@@ -267,6 +278,9 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         }
         let _ = sniff_magic(&buf);
         let _ = probe_image_dimensions(&buf);
+        let _ = probe_jpeg_exif(&buf);
+        let _ = probe_audio_header(&buf, buf.len() as u64, Some(Format::Mp3));
+        let _ = probe_pdf_info(&buf);
     }
 }
 
