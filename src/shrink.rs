@@ -2227,9 +2227,16 @@ duration=4.5\n";
 
         let lossless = build_jpegoptim_command(bin, dash_src, JpegoptimMode::Lossless, true);
         let lossless_args: Vec<&str> = lossless.get_args().map(|a| a.to_str().unwrap()).collect();
+        let expected_dash_src = Path::new(".").join("-photo.jpg");
         assert_eq!(
             lossless_args,
-            vec!["--quiet", "--stdout", "--strip-all", "--", "./-photo.jpg"]
+            vec![
+                "--quiet",
+                "--stdout",
+                "--strip-all",
+                "--",
+                expected_dash_src.to_str().unwrap()
+            ]
         );
 
         let max_q = build_jpegoptim_command(
