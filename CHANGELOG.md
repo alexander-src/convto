@@ -2,6 +2,32 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.7.0] - 2026-11-30
+
+### Added
+- Composable pipeline flags for `convto query` across all 9 structured data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) (#30):
+  - `--where <expr>` (repeatable, AND-combined) supporting `==`, `!=`, `<`, `<=`, `>`, `>=`, and `~=` (substring and array-contains match) on dotted and bracket-quoted field paths against string, quoted string, integer, float, boolean, and `null` literals, with exact `i64`/`f64` boundary comparison, numeric string coercion for string-only formats (CSV, TSV, XML, ENV), and clear exit-2 errors for malformed operators.
+  - `--select <f1,f2,...>` (repeatable) projecting top-level or dotted fields from array elements or single objects while preserving user-specified field order (emitting `null` for missing keys).
+  - `--sort-by <field>` and `--desc` performing deterministic stable sorts with `null` and missing fields always last, numeric ordering for numbers, and lexicographic ordering for strings.
+  - `--offset <N>`, `--limit <N>`, and `--count` (emitting integer counts in `--format json`, `-r`/`--raw`, `yaml`, or `jsonl`).
+- Pure-Rust streaming binary probes in `convto info` without external tools (#30):
+  - WebAssembly (`.wasm`): validates `\0asm` magic and version `1`, seeks across LEB128 section headers with strict 5-byte overflow, truncation, and custom-section bounds guards, and reports `wasm_version`, `wasm_sections` (per-section counts for `Type`, `Import`, `Function`, `Table`, `Memory`, `Global`, `Export`, `Start`, `Element`, `Code`, `Data`, `DataCount`, and `Custom`), and `wasm_custom_sections`.
+  - Zstandard (`.zst`): parses RFC 8878 `28 B5 2F FD` `Frame_Header_Descriptor` headers to report `zstd_content_size`, `zstd_window_size`, `zstd_single_segment`, `zstd_checksum`, and `zstd_dict_id`.
+  - XZ (`.xz`): validates `FD 37 7A 58 5A 00` header IEEE CRC32 to report `xz_check` (`None`, `CRC32`, `CRC64`, `SHA-256`) plus tail-seek `xz_footer_valid` and `xz_padding_bytes` sanity checks.
+  - Bzip2 (`.bz2`): validates `BZh[1-9]` plus the 48-bit block (`1AY&SY`) or empty-stream (`17 72 45 38 50 90`) signature and reports `bzip2_level` and `bzip2_block_size_kb` (`100..=900 KB`).
+  - Apache Parquet (`.parquet`): validates leading and tail-seek trailing `PAR1` magic plus strict `u32` little-endian footer metadata length bounds (`parquet_footer_bytes`).
+- Pure-Rust JSON Schema (Draft 2020-12) inference subcommand (`convto schema <path|->`) across all 9 structured data formats plus stdin (`-`), merging heterogeneous object records across arrays, JSONL, and CSV/TSV rows into unified `properties`, exact `required` lists (keys present in 100% of observed objects), union `type` arrays (such as `["string", "null"]`, widening `integer` + `number` to `number`), and pure-Rust string `format` hints (`date-time`, `date`, `uuid`, `uri`, `email`, `ipv4` when all non-empty string samples match), with `--title`, `--strict` (`"additionalProperties": false`), `--no-formats`, `--format json|yaml|toml`, `--from <fmt>`, `--compact`, and atomic `-o`/`--out <file>` writes (#31).
+- Updated bash, zsh, fish, and PowerShell completions, `convto man` manual page, and deterministic fuzz coverage for `--where`/`--select`, `convto schema` format validators and tree inference, and Wasm/Zstd/XZ/Bzip2/Parquet probes (#30, #31).
+
+### Performance
+- Eliminated `O(N^2)` per-element `line_at()` scans in `XmlParser` (deferring line calculation strictly to error paths), added ASCII byte fast paths for XML names, borrowed `&str` tag/attribute/child keys with lazy `HashMap`/`HashSet` promotion, single-pass text/entity/indentation scanning, pure element-only XML emission, and reduced key cloning in ENV emission (#31).
+- Replaced per-cell `format!()` heap allocations in `convto stats` with typed zero-allocation unique buckets, single-pass aligned-column fast paths, and streaming JSONL (`for_each_jsonl_value`) and CSV/TSV (`for_each_delimited_row`) execution (#31).
+- Verified bit-for-bit identical output SHA-256 and Pareto speedups via `oa compare --pairs 9 --warmup 2 --check-output --metric pareto` (#31):
+  - XML `fmt --stdout` (1.5 MB, 42,000 elements): 642.26x faster (14,815.50 ms to 23.05 ms, 95% CI `[624.18x, 689.09x]`, `p=0.0004`).
+  - CSV `stats --json` (4.9 MB, 80,000 rows): 2.12x faster (115.07 ms to 52.14 ms, `p=0.0004`) and 2.73x lower peak RSS (76,136 KiB to 27,872 KiB, `-63.4%`, `p=0.0004`).
+  - JSONL `stats --json` (8.8 MB, 60,000 records): 1.90x faster (95.96 ms to 50.02 ms, `p=0.0004`) and 3.06x lower peak RSS (61,852 KiB to 20,180 KiB, `-67.4%`, `p=0.0004`).
+  - ENV `fmt --stdout` (1.8 MB, 30,000 keys): 1.06x faster (26.38 ms to 25.02 ms, `p=0.0036`).
+
 ## [0.6.0] - 2026-11-30
 
 ### Added
