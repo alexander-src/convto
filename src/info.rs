@@ -3,10 +3,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::detect::Backends;
-use crate::format::{detect_format, format_from_path, sniff_magic, Family, Format};
+use crate::format::{detect_format_from_prefix, format_from_path, sniff_magic, Family, Format};
 use crate::shrink::{probe_media, validate_shrink_pair};
 
 const MAX_HEADER_PROBE_BYTES: usize = 256 * 1024;
+const MAX_PDF_STREAM_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Structured metadata returned by `inspect_file` (`convto info` / `convto probe`).
 #[derive(Debug, Clone, PartialEq)]
@@ -20,15 +21,46 @@ pub struct FileInfo {
     pub misnamed: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub has_exif: bool,
+    pub exif_orientation: Option<u16>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub bits_per_sample: Option<u16>,
     pub duration_secs: Option<f64>,
     pub bit_rate: Option<u64>,
     pub has_audio: Option<bool>,
+    pub pdf_version: Option<String>,
+    pub pdf_pages: Option<u32>,
     pub valid_targets: Vec<Format>,
     pub shrinkable: bool,
 }
 
-/// Pure-Rust binary header dimension parser for PNG, JPEG (SOF0/SOF1/SOF2+),
-/// GIF, WebP (VP8, VP8L, VP8X), and BMP (12-byte core and >=40-byte DIB headers).
+/// EXIF metadata extracted from a JPEG `APP1` (`Exif\0\0`) segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExifInfo {
+    pub orientation: Option<u16>,
+}
+
+/// Audio stream metadata extracted directly from container/frame headers without `ffprobe`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioHeaderInfo {
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub bits_per_sample: Option<u16>,
+    pub duration_secs: Option<f64>,
+    pub bit_rate: Option<u64>,
+}
+
+/// PDF header metadata extracted without external tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfHeaderInfo {
+    pub version: String,
+    pub pages: Option<u32>,
+}
+
+/// Pure-Rust binary and text header dimension parser for PNG, JPEG (SOF0/SOF1/SOF2+),
+/// GIF, WebP (VP8, VP8L, VP8X), BMP (core and >=40-byte DIB), TIFF (LE/BE), ICO,
+/// QOI, PSD, AVIF/HEIC (`ispe`), Netpbm (P1..P6), and SVG (`width`/`height`/`viewBox`).
 ///
 /// Returns `None` cleanly on unsupported, invalid, or truncated inputs without panicking.
 pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -44,7 +76,28 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if let Some(dim) = probe_webp_dimensions(bytes) {
         return Some(dim);
     }
-    probe_bmp_dimensions(bytes)
+    if let Some(dim) = probe_bmp_dimensions(bytes) {
+        return Some(dim);
+    }
+    if let Some(dim) = probe_tiff_dimensions(bytes) {
+        return Some(dim);
+    }
+    if let Some(dim) = probe_ico_dimensions(bytes) {
+        return Some(dim);
+    }
+    if let Some(dim) = probe_qoi_dimensions(bytes) {
+        return Some(dim);
+    }
+    if let Some(dim) = probe_psd_dimensions(bytes) {
+        return Some(dim);
+    }
+    if let Some(dim) = probe_isobmff_image_dimensions(bytes) {
+        return Some(dim);
+    }
+    if let Some(dim) = probe_netpbm_dimensions(bytes) {
+        return Some(dim);
+    }
+    probe_svg_dimensions(bytes)
 }
 
 fn probe_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -217,6 +270,1295 @@ fn probe_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TiffIfd0 {
+    width: Option<u32>,
+    height: Option<u32>,
+    orientation: Option<u16>,
+}
+
+fn tiff_read_u16(bytes: &[u8], off: usize, little: bool) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    let slice = bytes.get(off..end)?;
+    Some(if little {
+        u16::from_le_bytes([slice[0], slice[1]])
+    } else {
+        u16::from_be_bytes([slice[0], slice[1]])
+    })
+}
+
+fn tiff_read_u32(bytes: &[u8], off: usize, little: bool) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let slice = bytes.get(off..end)?;
+    Some(if little {
+        u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+    } else {
+        u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
+    })
+}
+
+fn tiff_entry_scalar_u32(bytes: &[u8], entry_off: usize, little: bool) -> Option<u32> {
+    let field_type = tiff_read_u16(bytes, entry_off.checked_add(2)?, little)?;
+    let count = tiff_read_u32(bytes, entry_off.checked_add(4)?, little)?;
+    if count != 1 {
+        return None;
+    }
+    let val_off = entry_off.checked_add(8)?;
+    match field_type {
+        1 => bytes.get(val_off).map(|&b| b as u32), // BYTE
+        3 => tiff_read_u16(bytes, val_off, little).map(|v| v as u32), // SHORT (left-justified)
+        4 => tiff_read_u32(bytes, val_off, little), // LONG
+        _ => None,
+    }
+}
+
+fn parse_tiff_ifd0(bytes: &[u8]) -> Option<TiffIfd0> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let little = match &bytes[0..4] {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let ifd_off = tiff_read_u32(bytes, 4, little)? as usize;
+    if ifd_off < 8 || ifd_off.checked_add(2)? > bytes.len() {
+        return None;
+    }
+    let count = (tiff_read_u16(bytes, ifd_off, little)? as usize).min(4096);
+    let mut out = TiffIfd0::default();
+    let entries_start = ifd_off.checked_add(2)?;
+    for idx in 0..count {
+        let entry_off = entries_start.checked_add(idx.checked_mul(12)?)?;
+        if entry_off.checked_add(12)? > bytes.len() {
+            break;
+        }
+        let tag = tiff_read_u16(bytes, entry_off, little)?;
+        match tag {
+            0x0100 => {
+                if let Some(w) = tiff_entry_scalar_u32(bytes, entry_off, little) {
+                    if w > 0 {
+                        out.width = Some(w);
+                    }
+                }
+            }
+            0x0101 => {
+                if let Some(h) = tiff_entry_scalar_u32(bytes, entry_off, little) {
+                    if h > 0 {
+                        out.height = Some(h);
+                    }
+                }
+            }
+            0x0112 => {
+                if let Some(v) = tiff_entry_scalar_u32(bytes, entry_off, little) {
+                    if (1..=8).contains(&v) {
+                        out.orientation = Some(v as u16);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn probe_tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let ifd = parse_tiff_ifd0(bytes)?;
+    match (ifd.width, ifd.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+        _ => None,
+    }
+}
+
+fn probe_ico_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 22 || &bytes[0..4] != b"\x00\x00\x01\x00" {
+        return None;
+    }
+    let declared = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    if declared == 0 {
+        return None;
+    }
+    let available = (bytes.len() - 6) / 16;
+    let count = declared.min(available).min(1024);
+    if count == 0 {
+        return None;
+    }
+    let mut best: Option<(u32, u32)> = None;
+    let mut best_area: u64 = 0;
+    for idx in 0..count {
+        let off = 6 + idx * 16;
+        let w = match bytes[off] {
+            0 => 256u32,
+            n => n as u32,
+        };
+        let h = match bytes[off + 1] {
+            0 => 256u32,
+            n => n as u32,
+        };
+        let area = (w as u64) * (h as u64);
+        if area > best_area
+            || (area == best_area && best.map_or(true, |(bw, bh)| w.max(h) > bw.max(bh)))
+        {
+            best_area = area;
+            best = Some((w, h));
+        }
+    }
+    best
+}
+
+fn probe_qoi_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 14 || &bytes[0..4] != b"qoif" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let height = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let channels = bytes[12];
+    let colorspace = bytes[13];
+    if width == 0 || height == 0 || !matches!(channels, 3 | 4) || !matches!(colorspace, 0 | 1) {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn probe_psd_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 26 || &bytes[0..4] != b"8BPS" {
+        return None;
+    }
+    let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+    if !matches!(version, 1 | 2) || bytes[6..12] != [0; 6] {
+        return None;
+    }
+    let channels = u16::from_be_bytes([bytes[12], bytes[13]]);
+    let height = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let width = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let depth = u16::from_be_bytes([bytes[22], bytes[23]]);
+    if channels == 0 || width == 0 || height == 0 || !matches!(depth, 1 | 8 | 16 | 32) {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn next_isobmff_box(slice: &[u8]) -> Option<([u8; 4], &[u8], usize)> {
+    if slice.len() < 8 {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    let kind = [slice[4], slice[5], slice[6], slice[7]];
+    let (header_len, box_end) = match size32 {
+        0 => (8usize, slice.len()),
+        1 => {
+            if slice.len() < 16 {
+                return None;
+            }
+            let size64 = u64::from_be_bytes([
+                slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14],
+                slice[15],
+            ]);
+            if size64 < 16 {
+                return None;
+            }
+            let end = usize::try_from(size64)
+                .unwrap_or(slice.len())
+                .min(slice.len());
+            (16usize, end)
+        }
+        2..=7 => return None,
+        n => (8usize, (n as usize).min(slice.len())),
+    };
+    if box_end < header_len {
+        return None;
+    }
+    Some((kind, &slice[header_len..box_end], box_end))
+}
+
+fn find_ispe_in_ipco(ipco_payload: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 0usize;
+    let mut best: Option<(u32, u32)> = None;
+    let mut best_area: u64 = 0;
+    for _ in 0..256 {
+        let Some((kind, payload, consumed)) = next_isobmff_box(&ipco_payload[pos..]) else {
+            break;
+        };
+        if &kind == b"ispe" && payload.len() >= 12 {
+            // ispe is a FullBox: 4 bytes version/flags, then BE u32 width and height.
+            let w = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let h = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
+            if w > 0 && h > 0 {
+                let area = (w as u64) * (h as u64);
+                if area > best_area {
+                    best_area = area;
+                    best = Some((w, h));
+                }
+            }
+        }
+        pos = pos.checked_add(consumed)?;
+        if pos >= ipco_payload.len() {
+            break;
+        }
+    }
+    best
+}
+
+fn find_ispe_in_meta_children(children: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 0usize;
+    for _ in 0..64 {
+        let Some((kind, payload, consumed)) = next_isobmff_box(&children[pos..]) else {
+            break;
+        };
+        if &kind == b"iprp" {
+            let mut iprp_pos = 0usize;
+            for _ in 0..64 {
+                let Some((sub_kind, sub_payload, sub_consumed)) =
+                    next_isobmff_box(&payload[iprp_pos..])
+                else {
+                    break;
+                };
+                if &sub_kind == b"ipco" {
+                    if let Some(dim) = find_ispe_in_ipco(sub_payload) {
+                        return Some(dim);
+                    }
+                }
+                iprp_pos = iprp_pos.checked_add(sub_consumed)?;
+                if iprp_pos >= payload.len() {
+                    break;
+                }
+            }
+        }
+        pos = pos.checked_add(consumed)?;
+        if pos >= children.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn probe_isobmff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    if !matches!(sniff_magic(bytes), Some(Format::Avif | Format::Heic)) {
+        return None;
+    }
+    let mut pos = 0usize;
+    for _ in 0..64 {
+        let Some((kind, payload, consumed)) = next_isobmff_box(&bytes[pos..]) else {
+            break;
+        };
+        if &kind == b"meta" {
+            // ISO BMFF / HEIF / AVIF `meta` is a FullBox (4-byte version + flags prefix).
+            if let Some(children) = payload.get(4..) {
+                if let Some(dim) = find_ispe_in_meta_children(children) {
+                    return Some(dim);
+                }
+            }
+            // Fallback for legacy unversioned `meta` container boxes.
+            if let Some(dim) = find_ispe_in_meta_children(payload) {
+                return Some(dim);
+            }
+        }
+        pos = pos.checked_add(consumed)?;
+        if pos >= bytes.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn is_netpbm_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+fn read_netpbm_u32(bytes: &[u8], pos: &mut usize, require_trailing_delim: bool) -> Option<u32> {
+    loop {
+        while *pos < bytes.len() && is_netpbm_ws(bytes[*pos]) {
+            *pos += 1;
+        }
+        if *pos < bytes.len() && bytes[*pos] == b'#' {
+            while *pos < bytes.len() && bytes[*pos] != b'\n' && bytes[*pos] != b'\r' {
+                *pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let start = *pos;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
+    if *pos == start {
+        return None;
+    }
+    if *pos < bytes.len() {
+        if !is_netpbm_ws(bytes[*pos]) && bytes[*pos] != b'#' {
+            return None;
+        }
+    } else if require_trailing_delim {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[start..*pos]).ok()?;
+    s.parse::<u32>().ok()
+}
+
+fn probe_netpbm_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 7 || bytes[0] != b'P' || !matches!(bytes[1], b'1'..=b'6') {
+        return None;
+    }
+    if !is_netpbm_ws(bytes[2]) && bytes[2] != b'#' {
+        return None;
+    }
+    let kind = bytes[1];
+    let has_maxval = matches!(kind, b'2' | b'3' | b'5' | b'6');
+    let mut pos = 2usize;
+    let width = read_netpbm_u32(bytes, &mut pos, true)?;
+    let height = read_netpbm_u32(bytes, &mut pos, true)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if has_maxval {
+        let maxval = read_netpbm_u32(bytes, &mut pos, true)?;
+        if maxval == 0 || maxval > 65535 {
+            return None;
+        }
+    }
+    Some((width, height))
+}
+
+fn parse_svg_length(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.ends_with('%') {
+        return None;
+    }
+    let mut num_end = 0usize;
+    let b = s.as_bytes();
+    while num_end < b.len() {
+        let c = b[num_end];
+        if c.is_ascii_digit() || matches!(c, b'.' | b'+' | b'-' | b'e' | b'E') {
+            num_end += 1;
+        } else {
+            break;
+        }
+    }
+    if num_end == 0 {
+        return None;
+    }
+    let val = s[..num_end].parse::<f64>().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let unit = s[num_end..].trim().to_ascii_lowercase();
+    let scale = match unit.as_str() {
+        "" | "px" => 1.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        _ => return None,
+    };
+    let px = val * scale;
+    if !px.is_finite() || px <= 0.0 || px > u32::MAX as f64 {
+        return None;
+    }
+    Some(px)
+}
+
+fn parse_svg_viewbox(raw: &str) -> Option<(f64, f64)> {
+    let mut nums = [0.0f64; 4];
+    let mut count = 0usize;
+    for tok in raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+    {
+        if count >= 4 {
+            return None;
+        }
+        let v = tok.parse::<f64>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        nums[count] = v;
+        count += 1;
+    }
+    if count != 4 || nums[2] <= 0.0 || nums[3] <= 0.0 {
+        return None;
+    }
+    Some((nums[2], nums[3]))
+}
+
+fn round_svg_dim(v: f64) -> Option<u32> {
+    if !v.is_finite() || v <= 0.0 || v > u32::MAX as f64 {
+        return None;
+    }
+    let rounded = v.round().max(1.0);
+    if rounded > u32::MAX as f64 {
+        return None;
+    }
+    Some(rounded as u32)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn probe_svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let scan_limit = bytes.len().min(16 * 1024);
+    let mut slice = &bytes[..scan_limit];
+    if slice.starts_with(b"\xef\xbb\xbf") {
+        slice = &slice[3..];
+    }
+
+    // Skip leading whitespace, XML processing instructions, comments, and DOCTYPE prologs.
+    let mut pos = 0usize;
+    for _ in 0..64 {
+        while pos < slice.len() && slice[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let rest = &slice[pos..];
+        if rest.starts_with(b"<?") {
+            let end = find_subslice(rest, b"?>")?;
+            pos += end + 2;
+            continue;
+        }
+        if rest.starts_with(b"<!--") {
+            let end = find_subslice(rest, b"-->")?;
+            pos += end + 3;
+            continue;
+        }
+        if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<!doctype") {
+            // Advance to closing '>' while honoring internal [...] subset if present.
+            let mut in_bracket = false;
+            let mut found = None;
+            for (idx, &b) in rest.iter().enumerate().skip(9) {
+                if b == b'[' {
+                    in_bracket = true;
+                } else if b == b']' {
+                    in_bracket = false;
+                } else if b == b'>' && !in_bracket {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            pos += found? + 1;
+            continue;
+        }
+        break;
+    }
+
+    let rest = &slice[pos..];
+    if rest.len() < 5 || !rest[..4].eq_ignore_ascii_case(b"<svg") {
+        return None;
+    }
+    if !rest[4].is_ascii_whitespace() && rest[4] != b'>' && rest[4] != b'/' {
+        return None;
+    }
+
+    // Find closing '>' of the opening <svg ...> tag while honoring quoted attributes.
+    let mut quote: Option<u8> = None;
+    let mut tag_end = None;
+    for (idx, &b) in rest.iter().enumerate().skip(4) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            tag_end = Some(idx);
+            break;
+        }
+    }
+    let attrs_bytes = &rest[4..tag_end?];
+    let attrs = std::str::from_utf8(attrs_bytes).ok()?;
+
+    let mut width_attr: Option<f64> = None;
+    let mut height_attr: Option<f64> = None;
+    let mut viewbox_attr: Option<(f64, f64)> = None;
+
+    let ab = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < ab.len() {
+        while i < ab.len() && (ab[i].is_ascii_whitespace() || ab[i] == b'/') {
+            i += 1;
+        }
+        if i >= ab.len() {
+            break;
+        }
+        let name_start = i;
+        while i < ab.len() && !ab[i].is_ascii_whitespace() && ab[i] != b'=' && ab[i] != b'/' {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < ab.len() && ab[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= ab.len() || ab[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < ab.len() && ab[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= ab.len() {
+            break;
+        }
+        let val = if ab[i] == b'"' || ab[i] == b'\'' {
+            let q = ab[i];
+            i += 1;
+            let val_start = i;
+            while i < ab.len() && ab[i] != q {
+                i += 1;
+            }
+            if i >= ab.len() {
+                break;
+            }
+            let v = &attrs[val_start..i];
+            i += 1; // skip closing quote
+            v
+        } else {
+            let val_start = i;
+            while i < ab.len() && !ab[i].is_ascii_whitespace() && ab[i] != b'/' {
+                i += 1;
+            }
+            &attrs[val_start..i]
+        };
+
+        if name.eq_ignore_ascii_case("width") {
+            width_attr = parse_svg_length(val);
+        } else if name.eq_ignore_ascii_case("height") {
+            height_attr = parse_svg_length(val);
+        } else if name.eq_ignore_ascii_case("viewbox") {
+            viewbox_attr = parse_svg_viewbox(val);
+        }
+    }
+
+    let (w, h) = match (width_attr, height_attr, viewbox_attr) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((vw, vh))) => (w, w * vh / vw),
+        (None, Some(h), Some((vw, vh))) => (h * vw / vh, h),
+        (None, None, Some((vw, vh))) => (vw, vh),
+        _ => return None,
+    };
+    Some((round_svg_dim(w)?, round_svg_dim(h)?))
+}
+
+/// Pure-Rust JPEG `APP1` (`Exif\0\0`) probe returning whether EXIF is present
+/// and its TIFF IFD0 orientation tag (`0x0112`, values `1..=8`) if present.
+///
+/// Returns `None` when no `Exif\0\0` segment is found or on non-JPEG/truncated data.
+pub fn probe_jpeg_exif(bytes: &[u8]) -> Option<ExifInfo> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xff {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        match marker {
+            0x00 | 0x01 | 0xd0..=0xd8 => continue,
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 {
+            return None;
+        }
+
+        if marker == 0xe1 {
+            let payload_start = pos + 2;
+            let payload_end = pos.saturating_add(seg_len).min(bytes.len());
+            if let Some(payload) = bytes.get(payload_start..payload_end) {
+                if let Some(tiff_bytes) = payload.strip_prefix(b"Exif\0\0") {
+                    let orientation = parse_tiff_ifd0(tiff_bytes).and_then(|ifd| ifd.orientation);
+                    return Some(ExifInfo { orientation });
+                }
+            }
+        }
+
+        pos = pos.checked_add(seg_len)?;
+    }
+    None
+}
+
+/// Pure-Rust audio header probe supporting WAV, FLAC, Ogg Opus/Vorbis, and MP3
+/// without invoking `ffprobe`.
+pub fn probe_audio_header(
+    bytes: &[u8],
+    file_size: u64,
+    format_hint: Option<Format>,
+) -> Option<AudioHeaderInfo> {
+    if let Some(info) = probe_wav_header(bytes, file_size) {
+        return Some(info);
+    }
+    if let Some(info) = probe_flac_header(bytes, file_size) {
+        return Some(info);
+    }
+    if let Some(info) = probe_ogg_header(bytes) {
+        return Some(info);
+    }
+    let allow_mp3_scan = matches!(format_hint, Some(Format::Mp3))
+        || bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0);
+    if allow_mp3_scan {
+        return probe_mp3_header(bytes, file_size);
+    }
+    None
+}
+
+fn probe_wav_header(bytes: &[u8], file_size: u64) -> Option<AudioHeaderInfo> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut byte_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_bytes: Option<u64> = None;
+    let mut data_offset: u64 = 0;
+
+    for _ in 0..256 {
+        if pos.checked_add(8)? > bytes.len() {
+            break;
+        }
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+
+        if chunk_id == b"fmt " && chunk_size >= 16 && payload_start.checked_add(16)? <= bytes.len()
+        {
+            let ch = u16::from_le_bytes([bytes[payload_start + 2], bytes[payload_start + 3]]);
+            let sr = u32::from_le_bytes([
+                bytes[payload_start + 4],
+                bytes[payload_start + 5],
+                bytes[payload_start + 6],
+                bytes[payload_start + 7],
+            ]);
+            let br = u32::from_le_bytes([
+                bytes[payload_start + 8],
+                bytes[payload_start + 9],
+                bytes[payload_start + 10],
+                bytes[payload_start + 11],
+            ]);
+            let bps = u16::from_le_bytes([bytes[payload_start + 14], bytes[payload_start + 15]]);
+            if ch > 0 {
+                channels = Some(ch);
+            }
+            if sr > 0 {
+                sample_rate = Some(sr);
+            }
+            if br > 0 {
+                byte_rate = Some(br);
+            }
+            if bps > 0 {
+                bits_per_sample = Some(bps);
+            }
+        } else if chunk_id == b"data" {
+            data_bytes = Some(chunk_size as u64);
+            data_offset = payload_start as u64;
+            if sample_rate.is_some() {
+                break;
+            }
+        }
+
+        let padded = match chunk_size.checked_add(chunk_size & 1) {
+            Some(p) => p,
+            None => break,
+        };
+        let next_pos = match payload_start.checked_add(padded) {
+            Some(np) if np <= bytes.len() => np,
+            _ => break,
+        };
+        pos = next_pos;
+    }
+
+    let sr = sample_rate?;
+    let ch = channels?;
+    let eff_byte_rate: Option<u64> = byte_rate.map(|b| b as u64).or_else(|| {
+        let bps = bits_per_sample? as u64;
+        if bps >= 8 && bps % 8 == 0 {
+            Some(
+                (sr as u64)
+                    .saturating_mul(ch as u64)
+                    .saturating_mul(bps / 8),
+            )
+        } else {
+            None
+        }
+    });
+    let bit_rate = eff_byte_rate.map(|br| br.saturating_mul(8));
+    let duration_secs = match (data_bytes, eff_byte_rate) {
+        (Some(mut db), Some(br)) if br > 0 => {
+            if db == u32::MAX as u64 && file_size > data_offset {
+                db = file_size - data_offset;
+            }
+            let dur = db as f64 / br as f64;
+            if dur.is_finite() && dur > 0.0 {
+                Some(dur)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    Some(AudioHeaderInfo {
+        sample_rate: Some(sr),
+        channels: Some(ch),
+        bits_per_sample,
+        duration_secs,
+        bit_rate,
+    })
+}
+
+fn probe_flac_header(bytes: &[u8], file_size: u64) -> Option<AudioHeaderInfo> {
+    if bytes.len() < 42 || &bytes[0..4] != b"fLaC" {
+        return None;
+    }
+    let block_type = bytes[4] & 0x7f;
+    let block_len = ((bytes[5] as usize) << 16) | ((bytes[6] as usize) << 8) | (bytes[7] as usize);
+    if block_type != 0 || block_len < 34 {
+        return None;
+    }
+    let s = &bytes[8..42];
+    let packed = u64::from_be_bytes([s[10], s[11], s[12], s[13], s[14], s[15], s[16], s[17]]);
+    let sample_rate = ((packed >> 44) & 0x000f_ffff) as u32;
+    let channels = (((packed >> 41) & 0x07) + 1) as u16;
+    let bits_per_sample = (((packed >> 36) & 0x1f) + 1) as u16;
+    let total_samples = packed & 0x000f_ffff_ffff;
+    if sample_rate == 0 {
+        return None;
+    }
+    let duration_secs = if total_samples > 0 {
+        Some(total_samples as f64 / sample_rate as f64)
+    } else {
+        None
+    };
+    let bit_rate = match duration_secs {
+        Some(dur) if dur > 0.0 && file_size > 42 => {
+            let br = ((file_size as f64) * 8.0 / dur).round();
+            if br.is_finite() && br > 0.0 {
+                Some(br as u64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    Some(AudioHeaderInfo {
+        sample_rate: Some(sample_rate),
+        channels: Some(channels),
+        bits_per_sample: Some(bits_per_sample),
+        duration_secs,
+        bit_rate,
+    })
+}
+
+fn find_ogg_eos_granule(bytes: &[u8]) -> Option<u64> {
+    // Search backward for the final OggS page with EOS flag (0x04) within the buffer.
+    let mut pos = bytes.len().checked_sub(27)?;
+    loop {
+        if &bytes[pos..pos + 4] == b"OggS" && bytes[pos + 4] == 0 {
+            let header_type = bytes[pos + 5];
+            if (header_type & 0x04) != 0 {
+                let granule = u64::from_le_bytes([
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                    bytes[pos + 8],
+                    bytes[pos + 9],
+                    bytes[pos + 10],
+                    bytes[pos + 11],
+                    bytes[pos + 12],
+                    bytes[pos + 13],
+                ]);
+                if granule != u64::MAX {
+                    return Some(granule);
+                }
+            }
+        }
+        if pos == 0 {
+            break;
+        }
+        pos -= 1;
+    }
+    None
+}
+
+fn probe_ogg_header(bytes: &[u8]) -> Option<AudioHeaderInfo> {
+    if bytes.len() < 28 || &bytes[0..4] != b"OggS" || bytes[4] != 0 {
+        return None;
+    }
+    let page_segments = bytes[26] as usize;
+    let payload_start = 27usize.checked_add(page_segments)?;
+    let payload = bytes.get(payload_start..)?;
+
+    if payload.len() >= 19 && &payload[0..8] == b"OpusHead" {
+        let version = payload[8];
+        let channels = payload[9] as u16;
+        if (version & 0xf0) != 0 || channels == 0 {
+            return None;
+        }
+        let pre_skip = u16::from_le_bytes([payload[10], payload[11]]) as u64;
+        let duration_secs = find_ogg_eos_granule(bytes).and_then(|g| {
+            if g > pre_skip {
+                Some((g - pre_skip) as f64 / 48_000.0)
+            } else {
+                None
+            }
+        });
+        return Some(AudioHeaderInfo {
+            sample_rate: Some(48_000),
+            channels: Some(channels),
+            bits_per_sample: None,
+            duration_secs,
+            bit_rate: None,
+        });
+    }
+
+    if payload.len() >= 30 && &payload[0..7] == b"\x01vorbis" {
+        let version = u32::from_le_bytes([payload[7], payload[8], payload[9], payload[10]]);
+        let channels = payload[11] as u16;
+        let sample_rate = u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
+        if version != 0 || channels == 0 || sample_rate == 0 {
+            return None;
+        }
+        let nominal_br = i32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
+        let bit_rate = if nominal_br > 0 {
+            Some(nominal_br as u64)
+        } else {
+            None
+        };
+        let duration_secs = find_ogg_eos_granule(bytes).and_then(|g| {
+            if g > 0 {
+                Some(g as f64 / sample_rate as f64)
+            } else {
+                None
+            }
+        });
+        return Some(AudioHeaderInfo {
+            sample_rate: Some(sample_rate),
+            channels: Some(channels),
+            bits_per_sample: None,
+            duration_secs,
+            bit_rate,
+        });
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mp3FrameHeader {
+    version: u8,
+    sample_rate: u32,
+    bitrate_bps: u64,
+    channels: u16,
+    frame_len: usize,
+    samples_per_frame: u64,
+}
+
+fn parse_mp3_frame_header(bytes: &[u8], pos: usize) -> Option<Mp3FrameHeader> {
+    let hdr = bytes.get(pos..pos.checked_add(4)?)?;
+    if hdr[0] != 0xff || (hdr[1] & 0xe0) != 0xe0 {
+        return None;
+    }
+    let version = (hdr[1] >> 3) & 0x03;
+    let layer = (hdr[1] >> 1) & 0x03;
+    if version == 1 || layer != 1 {
+        // Reject reserved version and non-Layer-III frames.
+        return None;
+    }
+    let bitrate_idx = ((hdr[2] >> 4) & 0x0f) as usize;
+    let sr_idx = ((hdr[2] >> 2) & 0x03) as usize;
+    let padding = ((hdr[2] >> 1) & 0x01) as usize;
+    let channel_mode = (hdr[3] >> 6) & 0x03;
+
+    if bitrate_idx == 0 || bitrate_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+
+    const MPEG1_L3_KBPS: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_L3_KBPS: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+
+    let kbps = if version == 3 {
+        MPEG1_L3_KBPS[bitrate_idx]
+    } else {
+        MPEG2_L3_KBPS[bitrate_idx]
+    };
+    let sample_rate = match version {
+        3 => [44_100u32, 48_000, 32_000][sr_idx],
+        2 => [22_050u32, 24_000, 16_000][sr_idx],
+        0 => [11_025u32, 12_000, 8_000][sr_idx],
+        _ => return None,
+    };
+    let bitrate_bps = (kbps as u64) * 1000;
+    let (coef, samples_per_frame) = if version == 3 {
+        (144u64, 1152u64)
+    } else {
+        (72u64, 576u64)
+    };
+    let frame_len = ((coef * bitrate_bps) / (sample_rate as u64)) as usize + padding;
+    if frame_len < 4 {
+        return None;
+    }
+    let channels = if channel_mode == 3 { 1 } else { 2 };
+
+    Some(Mp3FrameHeader {
+        version,
+        sample_rate,
+        bitrate_bps,
+        channels,
+        frame_len,
+        samples_per_frame,
+    })
+}
+
+fn probe_mp3_header(bytes: &[u8], file_size: u64) -> Option<AudioHeaderInfo> {
+    let mut start = 0usize;
+    // Skip up to 4 leading ID3v2 tags using synchsafe 28-bit size integers.
+    for _ in 0..4 {
+        let Some(tag) = bytes.get(start..start.checked_add(10)?) else {
+            break;
+        };
+        if &tag[0..3] != b"ID3" {
+            break;
+        }
+        if (tag[6] | tag[7] | tag[8] | tag[9]) & 0x80 != 0 {
+            return None;
+        }
+        let tag_size = ((tag[6] as usize) << 21)
+            | ((tag[7] as usize) << 14)
+            | ((tag[8] as usize) << 7)
+            | (tag[9] as usize);
+        let footer = if (tag[5] & 0x10) != 0 { 10 } else { 0 };
+        start = start
+            .checked_add(10)?
+            .checked_add(tag_size)?
+            .checked_add(footer)?;
+        if start >= bytes.len() {
+            return None;
+        }
+    }
+
+    let search_end = bytes.len().min(start.saturating_add(16 * 1024));
+    let mut first_candidate: Option<(usize, Mp3FrameHeader)> = None;
+    let mut confirmed: Option<(usize, Mp3FrameHeader)> = None;
+
+    for pos in start..search_end {
+        let Some(hdr) = parse_mp3_frame_header(bytes, pos) else {
+            continue;
+        };
+        if first_candidate.is_none() {
+            first_candidate = Some((pos, hdr));
+        }
+        if let Some(next_pos) = pos.checked_add(hdr.frame_len) {
+            if next_pos.checked_add(4).is_some_and(|e| e <= bytes.len()) {
+                if let Some(next_hdr) = parse_mp3_frame_header(bytes, next_pos) {
+                    if next_hdr.version == hdr.version && next_hdr.sample_rate == hdr.sample_rate {
+                        confirmed = Some((pos, hdr));
+                        break;
+                    }
+                }
+            } else {
+                // Single-frame or header-only prefix: accept valid frame directly.
+                confirmed = Some((pos, hdr));
+                break;
+            }
+        }
+    }
+
+    let (frame_pos, hdr) =
+        confirmed.or_else(|| first_candidate.filter(|(pos, _)| *pos == start))?;
+
+    // Check for Xing / Info VBR header inside the first frame for accurate VBR duration/bitrate.
+    let side_info_len = match (hdr.version == 3, hdr.channels == 1) {
+        (true, true) => 17usize,
+        (true, false) => 32usize,
+        (false, true) => 9usize,
+        (false, false) => 17usize,
+    };
+    let mut duration_secs: Option<f64> = None;
+    let mut bit_rate = hdr.bitrate_bps;
+
+    if let Some(xing_off) = frame_pos
+        .checked_add(4)
+        .and_then(|p| p.checked_add(side_info_len))
+    {
+        if let Some(xing) = bytes.get(xing_off..xing_off.saturating_add(16)) {
+            if &xing[0..4] == b"Xing" || &xing[0..4] == b"Info" {
+                let flags = u32::from_be_bytes([xing[4], xing[5], xing[6], xing[7]]);
+                let mut cursor = 8usize;
+                let frames = if (flags & 0x01) != 0 && xing.len() >= cursor + 4 {
+                    let v = u32::from_be_bytes([
+                        xing[cursor],
+                        xing[cursor + 1],
+                        xing[cursor + 2],
+                        xing[cursor + 3],
+                    ]) as u64;
+                    cursor += 4;
+                    Some(v)
+                } else {
+                    None
+                };
+                let vbr_bytes = if (flags & 0x02) != 0 && xing.len() >= cursor + 4 {
+                    Some(u32::from_be_bytes([
+                        xing[cursor],
+                        xing[cursor + 1],
+                        xing[cursor + 2],
+                        xing[cursor + 3],
+                    ]) as u64)
+                } else {
+                    None
+                };
+                if let Some(total_frames) = frames {
+                    if total_frames > 0 {
+                        let dur =
+                            (total_frames * hdr.samples_per_frame) as f64 / hdr.sample_rate as f64;
+                        if dur.is_finite() && dur > 0.0 {
+                            duration_secs = Some(dur);
+                            let payload_bytes = vbr_bytes
+                                .unwrap_or_else(|| file_size.saturating_sub(frame_pos as u64));
+                            if payload_bytes > 0 {
+                                bit_rate = ((payload_bytes as f64 * 8.0) / dur).round() as u64;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to CBR duration when file holds at least one full audio frame.
+    if duration_secs.is_none() {
+        let audio_bytes = file_size.saturating_sub(frame_pos as u64);
+        if audio_bytes >= hdr.frame_len as u64 && bit_rate > 0 {
+            let dur = (audio_bytes as f64 * 8.0) / (bit_rate as f64);
+            if dur.is_finite() && dur > 0.0 {
+                duration_secs = Some(dur);
+            }
+        }
+    }
+
+    Some(AudioHeaderInfo {
+        sample_rate: Some(hdr.sample_rate),
+        channels: Some(hdr.channels),
+        bits_per_sample: None,
+        duration_secs,
+        bit_rate: Some(bit_rate),
+    })
+}
+
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0a | 0x0c | 0x0d | 0x20)
+}
+
+fn is_pdf_delim_or_ws(b: u8) -> bool {
+    is_pdf_ws(b)
+        || matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+}
+
+fn parse_pdf_version(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"%PDF-") {
+        return None;
+    }
+    let rest = &bytes[5..bytes.len().min(16)];
+    let mut end = 0usize;
+    while end < rest.len() && (rest[end].is_ascii_digit() || rest[end] == b'.') {
+        end += 1;
+    }
+    if end < 3 {
+        return None;
+    }
+    let ver = std::str::from_utf8(&rest[..end]).ok()?;
+    let (major, minor) = ver.split_once('.')?;
+    if major.is_empty()
+        || minor.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(ver.to_string())
+}
+
+fn count_pdf_page_markers_up_to(bytes: &[u8], limit: usize) -> u32 {
+    let mut count = 0u32;
+    let mut i = 0usize;
+    let end = limit.min(bytes.len());
+    while i < end {
+        if bytes[i] == b'/' && bytes[i..].starts_with(b"/Type") {
+            let after_type = i + 5;
+            if after_type < bytes.len()
+                && (is_pdf_ws(bytes[after_type]) || bytes[after_type] == b'/')
+            {
+                let mut j = after_type;
+                while j < bytes.len() && is_pdf_ws(bytes[j]) {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"/Page") {
+                    let after_page = j + 5;
+                    let valid_boundary =
+                        after_page >= bytes.len() || is_pdf_delim_or_ws(bytes[after_page]);
+                    if valid_boundary {
+                        count = count.saturating_add(1);
+                        i = after_page;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn scan_pdf_pages_count_attr(bytes: &[u8]) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes[i..].starts_with(b"/Type") {
+            let mut j = i + 5;
+            if j < bytes.len() && (is_pdf_ws(bytes[j]) || bytes[j] == b'/') {
+                while j < bytes.len() && is_pdf_ws(bytes[j]) {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"/Pages") {
+                    let after_pages = j + 6;
+                    if after_pages >= bytes.len() || is_pdf_delim_or_ws(bytes[after_pages]) {
+                        // Look within the enclosing dictionary (up to 256 bytes) for `/Count N`.
+                        let window_end = after_pages.saturating_add(256).min(bytes.len());
+                        let mut k = after_pages;
+                        while k < window_end {
+                            if bytes[k..window_end].starts_with(b">>")
+                                || bytes[k..window_end].starts_with(b"endobj")
+                            {
+                                break;
+                            }
+                            if bytes[k] == b'/' && bytes[k..window_end].starts_with(b"/Count") {
+                                let mut m = k + 6;
+                                if m < window_end && is_pdf_ws(bytes[m]) {
+                                    while m < window_end && is_pdf_ws(bytes[m]) {
+                                        m += 1;
+                                    }
+                                    let d_start = m;
+                                    while m < window_end && bytes[m].is_ascii_digit() {
+                                        m += 1;
+                                    }
+                                    if m > d_start {
+                                        if let Ok(s) = std::str::from_utf8(&bytes[d_start..m]) {
+                                            if let Ok(n) = s.parse::<u32>() {
+                                                if n > 0 {
+                                                    best = Some(best.map_or(n, |b| b.max(n)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Pure-Rust PDF version and page count probe without external tools.
+///
+/// Parses `%PDF-x.y` and counts `/Type /Page` entries (excluding `/Type /Pages` and
+/// `/PageLabel` etc.), falling back to `/Type /Pages ... /Count N` when page objects
+/// are inside compressed object streams.
+pub fn probe_pdf_info(bytes: &[u8]) -> Option<PdfHeaderInfo> {
+    let version = parse_pdf_version(bytes)?;
+    let direct_pages = count_pdf_page_markers_up_to(bytes, bytes.len());
+    let pages = if direct_pages > 0 {
+        Some(direct_pages)
+    } else {
+        scan_pdf_pages_count_attr(bytes)
+    };
+    Some(PdfHeaderInfo { version, pages })
+}
+
+fn stream_count_pdf_pages(path: &Path) -> Option<u32> {
+    const OVERLAP: usize = 32;
+    const CHUNK: usize = 64 * 1024;
+
+    let mut f = File::open(path).ok()?;
+    let mut total_direct = 0u32;
+    let mut best_count_attr: Option<u32> = None;
+    let mut buf = Vec::with_capacity(OVERLAP + CHUNK);
+    let mut chunk = vec![0u8; CHUNK];
+
+    loop {
+        let n = match f.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        let limit = buf.len().saturating_sub(OVERLAP);
+        if limit > 0 {
+            total_direct = total_direct.saturating_add(count_pdf_page_markers_up_to(&buf, limit));
+            if total_direct == 0 {
+                if let Some(c) = scan_pdf_pages_count_attr(&buf) {
+                    best_count_attr = Some(best_count_attr.map_or(c, |b| b.max(c)));
+                }
+            }
+            let tail = buf[limit..].to_vec();
+            buf.clear();
+            buf.extend_from_slice(&tail);
+        }
+    }
+
+    if !buf.is_empty() {
+        total_direct = total_direct.saturating_add(count_pdf_page_markers_up_to(&buf, buf.len()));
+        if total_direct == 0 {
+            if let Some(c) = scan_pdf_pages_count_attr(&buf) {
+                best_count_attr = Some(best_count_attr.map_or(c, |b| b.max(c)));
+            }
+        }
+    }
+
+    if total_direct > 0 {
+        Some(total_direct)
+    } else {
+        best_count_attr
+    }
+}
+
 /// Return true when a file's extension format disagrees with its binary magic bytes,
 /// while treating legitimate container overlaps (ZIP-based Office/EPUB documents,
 /// Ogg/Opus, MP4/M4A/MOV/3GP, and MKV/WebM/MKA) as matching.
@@ -267,8 +1609,8 @@ fn read_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Inspect a file's size, extension vs magic-byte format, dimensions, media metadata,
-/// valid conversion targets, and shrinkability.
+/// Inspect a file's size, extension vs magic-byte format, dimensions, EXIF, audio/PDF headers,
+/// media metadata, valid conversion targets, and shrinkability.
 pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String> {
     if !path.exists() {
         return Err(format!("File not found: {}", path.display()));
@@ -293,7 +1635,7 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
     } else {
         sniff_magic(&prefix)
     };
-    let detected_format = detect_format(path);
+    let detected_format = detect_format_from_prefix(path, &prefix);
     let family = detected_format.map(Format::family);
     let misnamed = is_misnamed_pair(extension_format, sniffed_format);
 
@@ -301,16 +1643,38 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         Some((w, h)) => (Some(w), Some(h)),
         None => (None, None),
     };
+
+    let (has_exif, exif_orientation) = match probe_jpeg_exif(&prefix) {
+        Some(exif) => (true, exif.orientation),
+        None => (false, None),
+    };
+
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut bits_per_sample = None;
     let mut duration_secs = None;
     let mut bit_rate = None;
     let mut has_audio = None;
+
+    if matches!(family, Some(Family::Audio)) {
+        if let Some(audio) = probe_audio_header(&prefix, size_bytes, detected_format) {
+            sample_rate = audio.sample_rate;
+            channels = audio.channels;
+            bits_per_sample = audio.bits_per_sample;
+            duration_secs = audio.duration_secs;
+            bit_rate = audio.bit_rate;
+            has_audio = Some(true);
+        }
+    }
 
     if matches!(family, Some(Family::Video | Family::Audio | Family::Gif))
         && backends.ffprobe.is_some()
     {
         if let Ok(media) = probe_media(path, backends) {
             duration_secs = Some(media.duration_secs);
-            bit_rate = media.bit_rate;
+            if media.bit_rate.is_some() {
+                bit_rate = media.bit_rate;
+            }
             has_audio = Some(media.has_audio);
             if width.is_none() {
                 width = media.width;
@@ -320,6 +1684,25 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
             }
         }
     }
+
+    let (pdf_version, pdf_pages) = if detected_format == Some(Format::Pdf) {
+        if size_bytes <= prefix.len() as u64 {
+            match probe_pdf_info(&prefix) {
+                Some(pdf) => (Some(pdf.version), pdf.pages),
+                None => (None, None),
+            }
+        } else {
+            let ver = parse_pdf_version(&prefix);
+            let pages = if ver.is_some() && size_bytes <= MAX_PDF_STREAM_SCAN_BYTES {
+                stream_count_pdf_pages(path)
+            } else {
+                None
+            };
+            (ver, pages)
+        }
+    } else {
+        (None, None)
+    };
 
     let valid_targets = match detected_format {
         Some(fmt) => fmt
@@ -352,9 +1735,16 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         misnamed,
         width,
         height,
+        has_exif,
+        exif_orientation,
+        sample_rate,
+        channels,
+        bits_per_sample,
         duration_secs,
         bit_rate,
         has_audio,
+        pdf_version,
+        pdf_pages,
         valid_targets,
         shrinkable,
     })
@@ -412,6 +1802,98 @@ mod tests {
         buf.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
         // SOS + EOI.
         buf.extend_from_slice(&[0xff, 0xda, 0x00, 0x02, 0xff, 0xd9]);
+        buf
+    }
+
+    fn make_tiff_header(
+        little: bool,
+        w: u32,
+        h: u32,
+        short_dims: bool,
+        orient: Option<u16>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let push_u16 = |b: &mut Vec<u8>, v: u16| {
+            if little {
+                b.extend_from_slice(&v.to_le_bytes());
+            } else {
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        let push_u32 = |b: &mut Vec<u8>, v: u32| {
+            if little {
+                b.extend_from_slice(&v.to_le_bytes());
+            } else {
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+
+        buf.extend_from_slice(if little { b"II*\0" } else { b"MM\0*" });
+        push_u32(&mut buf, 8); // IFD0 offset = 8
+        let count = 2u16 + u16::from(orient.is_some());
+        push_u16(&mut buf, count);
+
+        // Tag 0x0100 ImageWidth
+        push_u16(&mut buf, 0x0100);
+        if short_dims {
+            push_u16(&mut buf, 3); // SHORT
+            push_u32(&mut buf, 1);
+            push_u16(&mut buf, w as u16);
+            push_u16(&mut buf, 0);
+        } else {
+            push_u16(&mut buf, 4); // LONG
+            push_u32(&mut buf, 1);
+            push_u32(&mut buf, w);
+        }
+
+        // Tag 0x0101 ImageLength
+        push_u16(&mut buf, 0x0101);
+        if short_dims {
+            push_u16(&mut buf, 3);
+            push_u32(&mut buf, 1);
+            push_u16(&mut buf, h as u16);
+            push_u16(&mut buf, 0);
+        } else {
+            push_u16(&mut buf, 4);
+            push_u32(&mut buf, 1);
+            push_u32(&mut buf, h);
+        }
+
+        if let Some(o) = orient {
+            push_u16(&mut buf, 0x0112);
+            push_u16(&mut buf, 3); // SHORT
+            push_u32(&mut buf, 1);
+            push_u16(&mut buf, o);
+            push_u16(&mut buf, 0);
+        }
+
+        push_u32(&mut buf, 0); // next IFD = 0
+        buf
+    }
+
+    fn make_jpeg_with_exif(w: u16, h: u16, little: bool, orient: Option<u16>) -> Vec<u8> {
+        let mut buf = vec![0xff, 0xd8];
+        // Preceding non-EXIF APP1 (XMP) to make sure scanner skips past it cleanly.
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x/>";
+        let xmp_len = (xmp.len() + 2) as u16;
+        buf.extend_from_slice(&[0xff, 0xe1]);
+        buf.extend_from_slice(&xmp_len.to_be_bytes());
+        buf.extend_from_slice(xmp);
+
+        // APP1 Exif\0\0 segment wrapping TIFF IFD0.
+        let tiff = make_tiff_header(little, w as u32, h as u32, true, orient);
+        let mut exif_payload = b"Exif\0\0".to_vec();
+        exif_payload.extend_from_slice(&tiff);
+        let exif_len = (exif_payload.len() + 2) as u16;
+        buf.extend_from_slice(&[0xff, 0xe1]);
+        buf.extend_from_slice(&exif_len.to_be_bytes());
+        buf.extend_from_slice(&exif_payload);
+
+        // SOF0 + EOI.
+        buf.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        buf.extend_from_slice(&h.to_be_bytes());
+        buf.extend_from_slice(&w.to_be_bytes());
+        buf.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
         buf
     }
 
@@ -491,6 +1973,182 @@ mod tests {
         buf
     }
 
+    fn make_ico_header(entries: &[(u8, u8)]) -> Vec<u8> {
+        let mut buf = vec![0x00, 0x00, 0x01, 0x00];
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(w, h) in entries {
+            let mut e = [0u8; 16];
+            e[0] = w;
+            e[1] = h;
+            buf.extend_from_slice(&e);
+        }
+        buf
+    }
+
+    fn make_qoi_header(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(14);
+        buf.extend_from_slice(b"qoif");
+        buf.extend_from_slice(&w.to_be_bytes());
+        buf.extend_from_slice(&h.to_be_bytes());
+        buf.push(4); // RGBA
+        buf.push(0); // sRGB
+        buf
+    }
+
+    fn make_psd_header(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(26);
+        buf.extend_from_slice(b"8BPS");
+        buf.extend_from_slice(&1u16.to_be_bytes()); // version 1
+        buf.extend_from_slice(&[0u8; 6]); // reserved
+        buf.extend_from_slice(&4u16.to_be_bytes()); // channels
+        buf.extend_from_slice(&h.to_be_bytes()); // height before width
+        buf.extend_from_slice(&w.to_be_bytes());
+        buf.extend_from_slice(&8u16.to_be_bytes()); // depth
+        buf.extend_from_slice(&3u16.to_be_bytes()); // RGB mode
+        buf
+    }
+
+    fn wrap_isobmff_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_avif_ispe(brand: &[u8; 4], dims: &[(u32, u32)]) -> Vec<u8> {
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(brand);
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(brand);
+        let ftyp = wrap_isobmff_box(b"ftyp", &ftyp_payload);
+
+        let mut ipco_payload = wrap_isobmff_box(b"colr", b"nclx\x00\x01\x00\x0d\x00\x01\x00");
+        for &(w, h) in dims {
+            let mut ispe_payload = vec![0u8; 4]; // FullBox version + flags
+            ispe_payload.extend_from_slice(&w.to_be_bytes());
+            ispe_payload.extend_from_slice(&h.to_be_bytes());
+            ipco_payload.extend_from_slice(&wrap_isobmff_box(b"ispe", &ispe_payload));
+        }
+        let ipco = wrap_isobmff_box(b"ipco", &ipco_payload);
+        let iprp = wrap_isobmff_box(b"iprp", &ipco);
+
+        let mut meta_payload = vec![0u8; 4]; // FullBox version + flags
+        meta_payload.extend_from_slice(&wrap_isobmff_box(b"hdlr", &[0u8; 16]));
+        meta_payload.extend_from_slice(&iprp);
+        let meta = wrap_isobmff_box(b"meta", &meta_payload);
+
+        let mut out = ftyp;
+        out.extend_from_slice(&meta);
+        out
+    }
+
+    fn make_wav_fixture(sr: u32, ch: u16, bps: u16, data_len: u32) -> Vec<u8> {
+        let byte_rate = sr * (ch as u32) * ((bps / 8) as u32);
+        let block_align = ch * (bps / 8);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        // Include an odd-length JUNK chunk before `fmt ` to exercise word-alignment padding.
+        buf.extend_from_slice(b"JUNK");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&[1, 2, 3, 0]);
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&ch.to_le_bytes());
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bps.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf
+    }
+
+    fn make_flac_fixture(sr: u32, ch: u16, bps: u16, total_samples: u64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(42);
+        buf.extend_from_slice(b"fLaC");
+        buf.push(0x80); // last-metadata-block=1, type=0 (STREAMINFO)
+        buf.extend_from_slice(&[0x00, 0x00, 34]); // length = 34
+        let mut streaminfo = [0u8; 34];
+        let packed = (((sr as u64) & 0x000f_ffff) << 44)
+            | ((((ch - 1) as u64) & 0x07) << 41)
+            | ((((bps - 1) as u64) & 0x1f) << 36)
+            | (total_samples & 0x000f_ffff_ffff);
+        streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+        buf.extend_from_slice(&streaminfo);
+        buf
+    }
+
+    fn make_ogg_page(header_type: u8, granule: u64, payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 28 + payload.len()];
+        buf[0..4].copy_from_slice(b"OggS");
+        buf[4] = 0;
+        buf[5] = header_type;
+        buf[6..14].copy_from_slice(&granule.to_le_bytes());
+        buf[26] = 1;
+        buf[27] = payload.len() as u8;
+        buf[28..].copy_from_slice(payload);
+        buf
+    }
+
+    fn make_ogg_opus_fixture(channels: u8, pre_skip: u16, eos_granule: Option<u64>) -> Vec<u8> {
+        let mut payload = vec![0u8; 19];
+        payload[0..8].copy_from_slice(b"OpusHead");
+        payload[8] = 1;
+        payload[9] = channels;
+        payload[10..12].copy_from_slice(&pre_skip.to_le_bytes());
+        let mut out = make_ogg_page(0x02, 0, &payload);
+        if let Some(g) = eos_granule {
+            out.extend_from_slice(&make_ogg_page(0x04, g, b"pkt"));
+        }
+        out
+    }
+
+    fn make_ogg_vorbis_fixture(channels: u8, sr: u32, nominal_br: i32) -> Vec<u8> {
+        let mut payload = vec![0u8; 30];
+        payload[0..7].copy_from_slice(b"\x01vorbis");
+        payload[7..11].copy_from_slice(&0u32.to_le_bytes());
+        payload[11] = channels;
+        payload[12..16].copy_from_slice(&sr.to_le_bytes());
+        payload[20..24].copy_from_slice(&nominal_br.to_le_bytes());
+        make_ogg_page(0x02, 0, &payload)
+    }
+
+    fn make_mp3_id3_fixture() -> Vec<u8> {
+        // ID3v2.3 tag with synchsafe payload size = 12 bytes, followed by two valid MPEG-1 Layer III
+        // 192 kbps, 44100 Hz, stereo frames (frame_len = 144 * 192000 / 44100 = 626 bytes).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"ID3");
+        buf.extend_from_slice(&[3, 0, 0]); // v2.3, flags=0
+        buf.extend_from_slice(&[0, 0, 0, 12]); // synchsafe size = 12
+        buf.extend_from_slice(&[0u8; 12]); // tag payload
+                                           // Frame header: 0xFF 0xFB (sync + MPEG1 + Layer III + no CRC),
+                                           // 0xB0 (bitrate idx 11 = 192 kbps, sr idx 0 = 44100 Hz, pad 0),
+                                           // 0x00 (stereo).
+        let hdr = [0xffu8, 0xfb, 0xb0, 0x00];
+        let frame_len = (144 * 192_000) / 44_100; // 626
+        for _ in 0..2 {
+            buf.extend_from_slice(&hdr);
+            buf.resize(buf.len() + frame_len - 4, 0);
+        }
+        buf
+    }
+
+    fn make_pdf_fixture() -> Vec<u8> {
+        b"%PDF-1.7\n\
+          1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+          2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj\n\
+          3 0 obj << /Type /Page /Parent 2 0 R /Type1 /Font >> endobj\n\
+          4 0 obj << /Type/Page /Parent 2 0 R >> endobj\n\
+          5 0 obj << /Type\n /Page /Parent 2 0 R /PageLabel 1 >> endobj\n\
+          %%EOF\n"
+            .to_vec()
+    }
+
     #[test]
     fn probes_png_jpeg_gif_webp_and_bmp_dimensions() {
         assert_eq!(
@@ -545,21 +2203,202 @@ mod tests {
     }
 
     #[test]
-    fn handles_truncated_and_malformed_image_headers_without_panicking() {
-        let samples = [
+    fn probes_extended_image_headers_tiff_ico_qoi_psd_ppm_svg_and_avif() {
+        // TIFF little-endian (SHORT) and big-endian (LONG).
+        assert_eq!(
+            probe_image_dimensions(&make_tiff_header(true, 1600, 900, true, None)),
+            Some((1600, 900))
+        );
+        assert_eq!(
+            probe_image_dimensions(&make_tiff_header(false, 7680, 4320, false, Some(6))),
+            Some((7680, 4320))
+        );
+        assert_eq!(
+            probe_image_dimensions(&make_tiff_header(false, 640, 480, true, None)),
+            Some((640, 480))
+        );
+
+        // ICO with multiple entries and 0 => 256 handling.
+        assert_eq!(
+            probe_image_dimensions(&make_ico_header(&[(16, 16), (48, 48), (0, 0)])),
+            Some((256, 256))
+        );
+        assert_eq!(
+            probe_image_dimensions(&make_ico_header(&[(32, 32), (64, 48)])),
+            Some((64, 48))
+        );
+
+        // QOI and PSD.
+        assert_eq!(
+            probe_image_dimensions(&make_qoi_header(2048, 1024)),
+            Some((2048, 1024))
+        );
+        assert_eq!(
+            probe_image_dimensions(&make_psd_header(3000, 2000)),
+            Some((3000, 2000))
+        );
+
+        // Netpbm P6/P5/P1 with comments.
+        let ppm = b"P6\n# generated by test\n320 # width comment\n240\n255\n\x00\x00\x00";
+        assert_eq!(probe_image_dimensions(ppm), Some((320, 240)));
+        let pbm = b"P1\n# mono bitmap\n64 32\n0 1 0 1\n";
+        assert_eq!(probe_image_dimensions(pbm), Some((64, 32)));
+
+        // SVG with width/height, units, stroke-width decoy, and viewBox fallback.
+        let svg_wh = b"<?xml version=\"1.0\"?><!-- comment --><svg xmlns=\"http://www.w3.org/2000/svg\" stroke-width=\"4\" width=\"300px\" height=\"150px\"></svg>";
+        assert_eq!(probe_image_dimensions(svg_wh), Some((300, 150)));
+        let svg_vb = b"\xef\xbb\xbf<svg width=\"100%\" height=\"100%\" viewBox=\"0, 0, 800, 600\"><rect/></svg>";
+        assert_eq!(probe_image_dimensions(svg_vb), Some((800, 600)));
+        let svg_partial = b"<svg width=\"400\" viewBox=\"0 0 800 600\"/>";
+        assert_eq!(probe_image_dimensions(svg_partial), Some((400, 300)));
+        // Embedded SVG inside HTML document must not falsely trigger.
+        let html_with_svg =
+            b"<!DOCTYPE html><html><body><svg width=\"16\" height=\"16\"/></body></html>";
+        assert_eq!(probe_image_dimensions(html_with_svg), None);
+
+        // AVIF and HEIC ISO BMFF meta -> iprp -> ipco -> ispe (picks largest over thumbnail).
+        assert_eq!(
+            probe_image_dimensions(&make_avif_ispe(b"avif", &[(160, 90), (1920, 1080)])),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            probe_image_dimensions(&make_avif_ispe(b"heic", &[(4032, 3024)])),
+            Some((4032, 3024))
+        );
+    }
+
+    #[test]
+    fn probes_jpeg_exif_audio_headers_and_pdf_metadata() {
+        // JPEG EXIF (LE and BE) with and without orientation.
+        let jpg_le = make_jpeg_with_exif(1200, 800, true, Some(6));
+        assert_eq!(probe_image_dimensions(&jpg_le), Some((1200, 800)));
+        assert_eq!(
+            probe_jpeg_exif(&jpg_le),
+            Some(ExifInfo {
+                orientation: Some(6)
+            })
+        );
+        let jpg_be = make_jpeg_with_exif(1000, 500, false, Some(3));
+        assert_eq!(
+            probe_jpeg_exif(&jpg_be),
+            Some(ExifInfo {
+                orientation: Some(3)
+            })
+        );
+        let jpg_no_orient = make_jpeg_with_exif(640, 480, true, None);
+        assert_eq!(
+            probe_jpeg_exif(&jpg_no_orient),
+            Some(ExifInfo { orientation: None })
+        );
+        assert_eq!(probe_jpeg_exif(&make_jpeg_header(0xc0, 640, 480)), None);
+
+        // WAV: 48 kHz, stereo, 16-bit, 1.5 seconds of PCM data (288,000 bytes).
+        let wav = make_wav_fixture(48_000, 2, 16, 288_000);
+        let wav_info = probe_audio_header(&wav, 288_056, Some(Format::Wav)).unwrap();
+        assert_eq!(wav_info.sample_rate, Some(48_000));
+        assert_eq!(wav_info.channels, Some(2));
+        assert_eq!(wav_info.bits_per_sample, Some(16));
+        assert_eq!(wav_info.bit_rate, Some(1_536_000));
+        assert!((wav_info.duration_secs.unwrap() - 1.5).abs() < 1e-6);
+
+        // FLAC: 44.1 kHz, stereo, 24-bit, 2.0 seconds (88,200 samples), file size 400,000 bytes.
+        let flac = make_flac_fixture(44_100, 2, 24, 88_200);
+        let flac_info = probe_audio_header(&flac, 400_000, Some(Format::Flac)).unwrap();
+        assert_eq!(flac_info.sample_rate, Some(44_100));
+        assert_eq!(flac_info.channels, Some(2));
+        assert_eq!(flac_info.bits_per_sample, Some(24));
+        assert!((flac_info.duration_secs.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(flac_info.bit_rate, Some(1_600_000));
+
+        // Ogg Opus: 48 kHz, stereo, pre_skip=312, EOS granule=48312 => 1.0s.
+        let opus = make_ogg_opus_fixture(2, 312, Some(48_312));
+        let opus_info = probe_audio_header(&opus, opus.len() as u64, Some(Format::Opus)).unwrap();
+        assert_eq!(opus_info.sample_rate, Some(48_000));
+        assert_eq!(opus_info.channels, Some(2));
+        assert!((opus_info.duration_secs.unwrap() - 1.0).abs() < 1e-6);
+
+        // Ogg Vorbis: 44.1 kHz, mono, 112 kbps nominal.
+        let vorbis = make_ogg_vorbis_fixture(1, 44_100, 112_000);
+        let vorbis_info =
+            probe_audio_header(&vorbis, vorbis.len() as u64, Some(Format::Ogg)).unwrap();
+        assert_eq!(vorbis_info.sample_rate, Some(44_100));
+        assert_eq!(vorbis_info.channels, Some(1));
+        assert_eq!(vorbis_info.bit_rate, Some(112_000));
+
+        // MP3 with leading ID3v2 tag: 44.1 kHz, stereo, 192 kbps.
+        let mp3 = make_mp3_id3_fixture();
+        let mp3_info = probe_audio_header(&mp3, mp3.len() as u64, Some(Format::Mp3)).unwrap();
+        assert_eq!(mp3_info.sample_rate, Some(44_100));
+        assert_eq!(mp3_info.channels, Some(2));
+        assert_eq!(mp3_info.bit_rate, Some(192_000));
+        assert!(mp3_info.duration_secs.is_some());
+
+        // PDF version + page count (excluding /Type /Pages, /Type1, /PageLabel).
+        let pdf = make_pdf_fixture();
+        let pdf_info = probe_pdf_info(&pdf).unwrap();
+        assert_eq!(pdf_info.version, "1.7");
+        assert_eq!(pdf_info.pages, Some(3));
+
+        // PDF compressed object stream fallback via `/Type /Pages ... /Count N`.
+        let pdf_objstm = b"%PDF-1.5\n1 0 obj << /Type /Pages /Count 12 >> endobj\n%%EOF\n";
+        let pdf_objstm_info = probe_pdf_info(pdf_objstm).unwrap();
+        assert_eq!(pdf_objstm_info.version, "1.5");
+        assert_eq!(pdf_objstm_info.pages, Some(12));
+    }
+
+    #[test]
+    fn handles_truncated_and_malformed_headers_at_every_byte_offset_without_panicking() {
+        let image_samples: Vec<Vec<u8>> = vec![
             make_png_header(100, 100),
             make_jpeg_header(0xc0, 100, 100),
+            make_jpeg_with_exif(100, 100, true, Some(6)),
+            make_jpeg_with_exif(100, 100, false, Some(8)),
             make_gif_header(b"GIF89a", 100, 100),
             make_webp_vp8(100, 100),
             make_webp_vp8l(100, 100),
             make_webp_vp8x(100, 100),
             make_bmp_v3_header(100, 100),
             make_bmp_core_header(100, 100),
+            make_tiff_header(true, 100, 100, true, Some(1)),
+            make_tiff_header(false, 100, 100, false, Some(6)),
+            make_ico_header(&[(16, 16), (0, 0)]),
+            make_qoi_header(100, 100),
+            make_psd_header(100, 100),
+            make_avif_ispe(b"avif", &[(320, 240)]),
+            b"P6\n# c\n64 32\n255\n\x00".to_vec(),
+            b"<?xml version=\"1.0\"?><svg width=\"100\" viewBox=\"0 0 200 100\"/>".to_vec(),
         ];
-        // Truncate every sample at every possible prefix length: must never panic.
-        for sample in &samples {
+
+        let audio_samples: Vec<(Vec<u8>, Format)> = vec![
+            (make_wav_fixture(48_000, 2, 16, 96_000), Format::Wav),
+            (make_flac_fixture(44_100, 2, 16, 44_100), Format::Flac),
+            (make_ogg_opus_fixture(2, 312, Some(48_312)), Format::Opus),
+            (make_ogg_vorbis_fixture(2, 44_100, 128_000), Format::Ogg),
+            (make_mp3_id3_fixture(), Format::Mp3),
+        ];
+
+        let pdf_samples: Vec<Vec<u8>> = vec![
+            make_pdf_fixture(),
+            b"%PDF-2.0\n1 0 obj << /Type /Pages /Count 7 >> endobj\n".to_vec(),
+        ];
+
+        // Truncate EVERY crafted fixture at EVERY byte offset 0..sample.len(): must never panic.
+        for sample in &image_samples {
             for cut in 0..sample.len() {
-                let _ = probe_image_dimensions(&sample[..cut]);
+                let slice = &sample[..cut];
+                let _ = probe_image_dimensions(slice);
+                let _ = probe_jpeg_exif(slice);
+            }
+        }
+        for (sample, fmt) in &audio_samples {
+            for cut in 0..sample.len() {
+                let slice = &sample[..cut];
+                let _ = probe_audio_header(slice, cut as u64, Some(*fmt));
+            }
+        }
+        for sample in &pdf_samples {
+            for cut in 0..sample.len() {
+                let _ = probe_pdf_info(&sample[..cut]);
             }
         }
 
@@ -569,7 +2408,6 @@ mod tests {
         assert_eq!(probe_image_dimensions(&make_png_header(0, 100)), None);
         assert_eq!(probe_image_dimensions(&make_bmp_v3_header(-10, 10)), None);
         assert_eq!(probe_image_dimensions(&make_bmp_v3_header(10, 0)), None);
-        // Malformed JPEG with seg_len == 0 or seg_len == 1 must terminate cleanly.
         assert_eq!(
             probe_image_dimensions(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00]),
             None
@@ -578,14 +2416,28 @@ mod tests {
             probe_image_dimensions(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01]),
             None
         );
-        // Malformed JPEG with non-0xFF framing byte before SOF.
         assert_eq!(
             probe_image_dimensions(&[0xff, 0xd8, 0x12, 0x34, 0xff, 0xc0]),
             None
         );
-        // Malformed JPEG with huge length exceeding slice.
         assert_eq!(
             probe_image_dimensions(&[0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff, 0x00]),
+            None
+        );
+        // Malformed TIFF with IFD offset pointing inside header or past EOF.
+        assert_eq!(
+            probe_image_dimensions(b"II*\0\x04\x00\x00\x00\x01\x00"),
+            None
+        );
+        assert_eq!(probe_image_dimensions(b"MM\0*\xff\xff\xff\xff"), None);
+        // Malformed AVIF with invalid box size 4.
+        assert_eq!(
+            probe_image_dimensions(b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00\x00\x00\x00\x04meta"),
+            None
+        );
+        // Malformed ID3v2 with non-synchsafe size byte (high bit set).
+        assert_eq!(
+            probe_audio_header(b"ID3\x03\x00\x00\x80\x00\x00\x00", 10, Some(Format::Mp3)),
             None
         );
     }
@@ -611,7 +2463,7 @@ mod tests {
         assert!(!is_misnamed_pair(Some(Format::Mov), Some(Format::Mp4)));
         assert!(!is_misnamed_pair(Some(Format::Mkv), Some(Format::Webm)));
 
-        // End-to-end inspect_file on a misnamed WebP saved with .jpg extension.
+        // End-to-end inspect_file with empty Backends (zero external tools required!).
         let dir = TempDir::new("misnamed");
         let fake_jpg = dir.path.join("downloaded.jpg");
         fs::write(&fake_jpg, make_webp_vp8x(800, 450)).unwrap();
@@ -625,8 +2477,33 @@ mod tests {
         assert!(info.misnamed);
         assert_eq!(info.width, Some(800));
         assert_eq!(info.height, Some(450));
+        assert!(!info.has_exif);
+        assert_eq!(info.exif_orientation, None);
         assert!(info.shrinkable);
         assert!(info.valid_targets.contains(&Format::Png));
         assert!(!info.valid_targets.contains(&Format::Webp));
+
+        // Inspect JPEG with EXIF, WAV audio, and PDF without ffprobe.
+        let exif_jpg = dir.path.join("portrait.jpg");
+        fs::write(&exif_jpg, make_jpeg_with_exif(1200, 900, true, Some(6))).unwrap();
+        let exif_info = inspect_file(&exif_jpg, &Backends::default()).unwrap();
+        assert_eq!((exif_info.width, exif_info.height), (Some(1200), Some(900)));
+        assert!(exif_info.has_exif);
+        assert_eq!(exif_info.exif_orientation, Some(6));
+
+        let wav_path = dir.path.join("clip.wav");
+        fs::write(&wav_path, make_wav_fixture(44_100, 2, 16, 176_400)).unwrap();
+        let wav_info = inspect_file(&wav_path, &Backends::default()).unwrap();
+        assert_eq!(wav_info.sample_rate, Some(44_100));
+        assert_eq!(wav_info.channels, Some(2));
+        assert_eq!(wav_info.bits_per_sample, Some(16));
+        assert_eq!(wav_info.has_audio, Some(true));
+        assert!((wav_info.duration_secs.unwrap() - 1.0).abs() < 1e-6);
+
+        let pdf_path = dir.path.join("doc.pdf");
+        fs::write(&pdf_path, make_pdf_fixture()).unwrap();
+        let pdf_info = inspect_file(&pdf_path, &Backends::default()).unwrap();
+        assert_eq!(pdf_info.pdf_version.as_deref(), Some("1.7"));
+        assert_eq!(pdf_info.pdf_pages, Some(3));
     }
 }

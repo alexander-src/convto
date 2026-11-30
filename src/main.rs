@@ -1031,6 +1031,10 @@ fn format_info_json(info: &FileInfo) -> String {
         Some(s) => json_quote(s),
         None => "null".to_string(),
     };
+    let opt_u16 = |v: Option<u16>| match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
     let opt_u32 = |v: Option<u32>| match v {
         Some(n) => n.to_string(),
         None => "null".to_string(),
@@ -1054,7 +1058,7 @@ fn format_info_json(info: &FileInfo) -> String {
         .map(|t| json_quote(t.ext()))
         .collect();
     format!(
-        "{{\"status\":\"ok\",\"file\":{},\"size_bytes\":{},\"extension_format\":{},\"sniffed_format\":{},\"detected_format\":{},\"family\":{},\"misnamed\":{},\"width\":{},\"height\":{},\"duration_secs\":{},\"bit_rate\":{},\"has_audio\":{},\"shrinkable\":{},\"targets\":[{}]}}",
+        "{{\"status\":\"ok\",\"file\":{},\"size_bytes\":{},\"extension_format\":{},\"sniffed_format\":{},\"detected_format\":{},\"family\":{},\"misnamed\":{},\"width\":{},\"height\":{},\"has_exif\":{},\"exif_orientation\":{},\"sample_rate\":{},\"channels\":{},\"bits_per_sample\":{},\"duration_secs\":{},\"bit_rate\":{},\"has_audio\":{},\"pdf_version\":{},\"pdf_pages\":{},\"shrinkable\":{},\"targets\":[{}]}}",
         json_quote(&info.path.display().to_string()),
         info.size_bytes,
         opt_str(info.extension_format.map(Format::ext)),
@@ -1064,9 +1068,16 @@ fn format_info_json(info: &FileInfo) -> String {
         info.misnamed,
         opt_u32(info.width),
         opt_u32(info.height),
+        info.has_exif,
+        opt_u16(info.exif_orientation),
+        opt_u32(info.sample_rate),
+        opt_u16(info.channels),
+        opt_u16(info.bits_per_sample),
         opt_f64(info.duration_secs),
         opt_u64(info.bit_rate),
         opt_bool(info.has_audio),
+        opt_str(info.pdf_version.as_deref()),
+        opt_u32(info.pdf_pages),
         info.shrinkable,
         targets.join(",")
     )
@@ -1113,6 +1124,27 @@ fn cmd_info(files: &[String], backends: &Backends, json_output: bool) -> ExitCod
                     if let (Some(w), Some(h)) = (info.width, info.height) {
                         println!("dimensions: {w}x{h}");
                     }
+                    if info.has_exif {
+                        match info.exif_orientation {
+                            Some(o) => println!("exif:       present (orientation {o})"),
+                            None => println!("exif:       present"),
+                        }
+                    }
+                    if let Some(sr) = info.sample_rate {
+                        let mut parts = vec![format!("{sr} Hz")];
+                        if let Some(ch) = info.channels {
+                            let label = match ch {
+                                1 => "mono".to_string(),
+                                2 => "stereo".to_string(),
+                                n => format!("{n} ch"),
+                            };
+                            parts.push(label);
+                        }
+                        if let Some(bps) = info.bits_per_sample {
+                            parts.push(format!("{bps}-bit"));
+                        }
+                        println!("audio spec: {}", parts.join(", "));
+                    }
                     if let Some(dur) = info.duration_secs {
                         println!("duration:   {dur:.2}s");
                     }
@@ -1121,6 +1153,13 @@ fn cmd_info(files: &[String], backends: &Backends, json_output: bool) -> ExitCod
                     }
                     if let Some(audio) = info.has_audio {
                         println!("audio:      {}", if audio { "yes" } else { "no" });
+                    }
+                    if let Some(ref ver) = info.pdf_version {
+                        match info.pdf_pages {
+                            Some(1) => println!("pdf:        v{ver} (1 page)"),
+                            Some(pages) => println!("pdf:        v{ver} ({pages} pages)"),
+                            None => println!("pdf:        v{ver}"),
+                        }
                     }
                     println!("shrinkable: {}", if info.shrinkable { "yes" } else { "no" });
                     if !info.valid_targets.is_empty() {
