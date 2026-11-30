@@ -27,6 +27,7 @@ use convto::detect::{find_in_path, Backends};
 use convto::diff::{
     diff_files, format_diff_json, format_diff_text, parse_max_changes, DiffOutputFormat,
 };
+use convto::fmt_cmd::{format_fmt_json, format_fmt_text, format_paths, FmtMode, FmtOptions};
 use convto::format::{detect_format, format_from_path, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
@@ -37,6 +38,7 @@ use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
 };
+use convto::stats::{format_stats_json_line, format_stats_text, stats_file};
 use convto::validate::{
     format_validation_json, format_validation_text, parse_data_format, validate_paths,
 };
@@ -56,6 +58,8 @@ enum HelpTopic {
     Diff,
     Query,
     Merge,
+    Fmt,
+    Stats,
     Validate,
     Info,
     Install,
@@ -99,6 +103,25 @@ enum CliAction {
         out_path: Option<PathBuf>,
         array_strategy: ArrayMergeStrategy,
         data_format: DataFormatOptions,
+        json_output: bool,
+    },
+    Fmt {
+        files: Vec<String>,
+        mode: FmtMode,
+        from_format: Option<Format>,
+        data_format: DataFormatOptions,
+        recursive: bool,
+        ext_filter: Vec<String>,
+        excludes: Vec<String>,
+        json_output: bool,
+        quiet: bool,
+    },
+    Stats {
+        files: Vec<String>,
+        from_format: Option<Format>,
+        recursive: bool,
+        ext_filter: Vec<String>,
+        excludes: Vec<String>,
         json_output: bool,
     },
     Validate {
@@ -174,6 +197,8 @@ USAGE:\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
   convto query [-r|--raw] [--format json|yaml|toml|jsonl|env|xml|raw] <expr> <file>\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
+  convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
+  convto stats [-r] [--from <fmt>] [--json] <path>...\n\
   convto validate [-r] [--from <fmt>] [--json] [--fail-fast] [--quiet] <path>...\n\
   convto info [--json] <file>...\n\
   convto targets <file>\n\
@@ -183,7 +208,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|query|merge|validate|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|merge|fmt|stats|validate|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -375,6 +400,66 @@ EXAMPLES:\n\
   convto merge base.yaml prod.toml local.env -o merged.json\n\
   convto merge --array-strategy unique --sort-keys --to yaml base.json extra.json"
         ),
+        HelpTopic::Fmt => println!(
+            "USAGE:\n\
+  convto fmt [OPTIONS] [--] <path>...\n\
+\n\
+Canonically format structured data files (json, jsonl/ndjson, yaml, toml, ini,\n\
+env, xml, csv, tsv) with zero external tools. Writes changed files atomically\n\
+in place by default (skipping already-canonical files to preserve mtime), or\n\
+acts as a read-only CI gate with --check or --diff.\n\
+\n\
+OPTIONS:\n\
+  -i, --in-place, --write  Format files atomically in place (default mode)\n\
+      --check              Check formatting without modifying files (exit 1 if any would change)\n\
+      --diff               Print unified line diff without modifying files (exit 1 if any would change)\n\
+      --stdout             Print a single formatted file to stdout without writing disk\n\
+      --from <fmt>         Force parser/emitter format for all inputs\n\
+      --compact            Emit compact single-line JSON (or compact YAML/TOML/INI/XML)\n\
+      --sort-keys          Recursively sort object keys and derived CSV/TSV headers\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML/XML output (default: 2)\n\
+  -r, --recursive          Recursively format structured data files in directories\n\
+      --ext <exts>         Filter walked files by extension (comma-separated or repeatable)\n\
+      --exclude <glob>     Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
+      --json               Print machine-readable JSON report\n\
+  -q, --quiet              Suppress normal formatting output (exit code only)\n\
+\n\
+EXIT STATUS:\n\
+  0  All files formatted cleanly (or already canonical in --check/--diff mode)\n\
+  1  Files need formatting (--check/--diff) or parse/IO error occurred\n\
+  2  Invalid CLI options or missing input paths\n\
+\n\
+EXAMPLES:\n\
+  convto fmt --sort-keys config.json settings.yaml\n\
+  convto fmt --check -r --exclude 'build/**' ./configs\n\
+  convto fmt --diff --indent 4 catalog.xml"
+        ),
+        HelpTopic::Stats => println!(
+            "USAGE:\n\
+  convto stats [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--] <path>...\n\
+\n\
+Compute schema and numeric summaries across structured data files (json,\n\
+jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv): record/row or key counts,\n\
+max nesting depth, per-column inferred types (null, bool, int, float, string,\n\
+array, object, mixed), non-null/null/unique counts, and exact min/max/mean/median\n\
+for numeric columns.\n\
+\n\
+OPTIONS:\n\
+  -r, --recursive          Recursively inspect structured data files in directories\n\
+      --from <fmt>         Force parser format for all inputs\n\
+      --ext <exts>         Filter walked files by extension (comma-separated or repeatable)\n\
+      --exclude <glob>     Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
+      --json               Print newline-delimited JSON stats records\n\
+\n\
+EXIT STATUS:\n\
+  0  All files summarized cleanly\n\
+  1  One or more files failed to parse or read\n\
+  2  Invalid CLI options or missing input paths\n\
+\n\
+EXAMPLES:\n\
+  convto stats metrics.csv events.jsonl\n\
+  convto stats --json --from json payload.txt"
+        ),
         HelpTopic::Validate => println!(
             "USAGE:\n\
   convto validate [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--fail-fast] [--quiet] [--] <path>...\n\
@@ -466,6 +551,8 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "diff" => Some(HelpTopic::Diff),
         "query" => Some(HelpTopic::Query),
         "merge" => Some(HelpTopic::Merge),
+        "fmt" | "format" => Some(HelpTopic::Fmt),
+        "stats" => Some(HelpTopic::Stats),
         "validate" | "check" => Some(HelpTopic::Validate),
         "info" | "probe" => Some(HelpTopic::Info),
         "install" | "uninstall" => Some(HelpTopic::Install),
@@ -545,6 +632,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut merge_out: Option<PathBuf> = None;
     let mut used_out_dir = false;
     let mut array_strategy = ArrayMergeStrategy::Replace;
+    let mut fmt_write = false;
+    let mut fmt_check = false;
+    let mut fmt_diff = false;
+    let mut fmt_stdout = false;
     let mut fail_fast = false;
     let mut quiet = false;
     let mut max_changes: Option<usize> = None;
@@ -650,9 +741,26 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 opts.strip_metadata = true;
                 shrink_opts.strip_metadata = true;
             }
-            "--in-place" => {
+            "-i" | "--in-place" => {
                 reject_bool_value(flag, inline_val)?;
                 shrink_opts.in_place = true;
+                fmt_write = true;
+            }
+            "--write" => {
+                reject_bool_value(flag, inline_val)?;
+                fmt_write = true;
+            }
+            "--check" => {
+                reject_bool_value(flag, inline_val)?;
+                fmt_check = true;
+            }
+            "--diff" => {
+                reject_bool_value(flag, inline_val)?;
+                fmt_diff = true;
+            }
+            "--stdout" => {
+                reject_bool_value(flag, inline_val)?;
+                fmt_stdout = true;
             }
             "--gui" => {
                 reject_bool_value(flag, inline_val)?;
@@ -767,7 +875,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
             }
             "-q" | "--quality" => {
-                if flag == "-q" && positional.first().map(String::as_str) == Some("validate") {
+                if flag == "-q"
+                    && matches!(
+                        positional.first().map(String::as_str),
+                        Some("validate" | "fmt")
+                    )
+                {
                     reject_bool_value(flag, inline_val)?;
                     quiet = true;
                 } else {
@@ -1082,7 +1195,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, validate, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, fmt, stats, validate, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -1212,6 +1325,72 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 out_path: merge_out,
                 array_strategy,
                 data_format: opts.data_format,
+                json_output,
+            })
+        }
+        "fmt" => {
+            let files = positional[1..].to_vec();
+            if files.is_empty() {
+                return Err("'convto fmt' requires at least one file or directory".to_string());
+            }
+            if fmt_stdout && (fmt_write || fmt_check || fmt_diff) {
+                return Err(
+                    "conflicting options: '--stdout' cannot be combined with '--in-place', '--write', '--check', or '--diff'"
+                        .to_string(),
+                );
+            }
+            if fmt_write && (fmt_check || fmt_diff) {
+                return Err(
+                    "conflicting options: '--in-place'/'--write' cannot be combined with '--check' or '--diff'"
+                        .to_string(),
+                );
+            }
+            if fmt_stdout && recursive {
+                return Err("conflicting options '--stdout' and '--recursive'".to_string());
+            }
+            if fmt_stdout && files.len() > 1 {
+                return Err("'convto fmt --stdout' accepts only a single file path".to_string());
+            }
+            let mode = if fmt_stdout {
+                FmtMode::Stdout
+            } else if fmt_diff {
+                FmtMode::Diff
+            } else if fmt_check {
+                FmtMode::Check
+            } else {
+                FmtMode::InPlace
+            };
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            Ok(CliAction::Fmt {
+                files,
+                mode,
+                from_format,
+                data_format: opts.data_format,
+                recursive,
+                ext_filter,
+                excludes,
+                json_output,
+                quiet,
+            })
+        }
+        "stats" => {
+            let files = positional[1..].to_vec();
+            if files.is_empty() {
+                return Err("'convto stats' requires at least one file or directory".to_string());
+            }
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            Ok(CliAction::Stats {
+                files,
+                from_format,
+                recursive,
+                ext_filter,
+                excludes,
                 json_output,
             })
         }
@@ -1425,6 +1604,46 @@ fn main() -> ExitCode {
                 data_format,
             };
             cmd_merge(&files, &merge_opts, json_output)
+        }
+        CliAction::Fmt {
+            files,
+            mode,
+            from_format,
+            data_format,
+            recursive,
+            ext_filter,
+            excludes,
+            json_output,
+            quiet,
+        } => {
+            let cfg = FmtCliConfig {
+                mode,
+                from_format,
+                data_format,
+                recursive,
+                ext_filter: &ext_filter,
+                excludes: &excludes,
+                json_output,
+                quiet,
+            };
+            cmd_fmt(&files, &cfg)
+        }
+        CliAction::Stats {
+            files,
+            from_format,
+            recursive,
+            ext_filter,
+            excludes,
+            json_output,
+        } => {
+            let cfg = StatsCliConfig {
+                from_format,
+                recursive,
+                ext_filter: &ext_filter,
+                excludes: &excludes,
+                json_output,
+            };
+            cmd_stats(&files, &cfg)
         }
         CliAction::Validate {
             files,
@@ -1751,6 +1970,185 @@ fn cmd_merge(files: &[PathBuf], opts: &MergeOptions<'_>, json_output: bool) -> E
             }
             ExitCode::from(1)
         }
+    }
+}
+
+struct FmtCliConfig<'a> {
+    mode: FmtMode,
+    from_format: Option<Format>,
+    data_format: DataFormatOptions,
+    recursive: bool,
+    ext_filter: &'a [String],
+    excludes: &'a [String],
+    json_output: bool,
+    quiet: bool,
+}
+
+fn resolve_data_paths(
+    files: &[String],
+    recursive: bool,
+    ext_filter: &[String],
+    excludes: &[String],
+    from_format: Option<Format>,
+) -> Result<Vec<PathBuf>, String> {
+    if recursive || !ext_filter.is_empty() || !excludes.is_empty() {
+        let items = walk_inputs_with_options(
+            files,
+            &WalkOptions {
+                recursive,
+                ext_filter,
+                excludes,
+                exclude_dir: None,
+                exclude_file: None,
+            },
+        )?;
+        Ok(items
+            .into_iter()
+            .filter(|it| {
+                !it.from_dir
+                    || from_format.is_some()
+                    || !ext_filter.is_empty()
+                    || format_from_path(&it.path).map(Format::family) == Some(Family::Data)
+            })
+            .map(|it| it.path)
+            .collect())
+    } else {
+        Ok(files.iter().map(PathBuf::from).collect())
+    }
+}
+
+fn cmd_fmt(files: &[String], cfg: &FmtCliConfig<'_>) -> ExitCode {
+    let resolved_paths = match resolve_data_paths(
+        files,
+        cfg.recursive,
+        cfg.ext_filter,
+        cfg.excludes,
+        cfg.from_format,
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            if !cfg.quiet {
+                if cfg.json_output {
+                    println!("{{\"ok\":false,\"error\":{}}}", json_quote(&msg));
+                } else {
+                    eprintln!("error: {msg}");
+                }
+            }
+            return ExitCode::from(2);
+        }
+    };
+
+    let report = format_paths(
+        &resolved_paths,
+        &FmtOptions {
+            mode: cfg.mode,
+            from_format: cfg.from_format,
+            data_format: cfg.data_format,
+        },
+    );
+
+    if cfg.mode == FmtMode::Stdout {
+        if let Some(rec) = report.files.first() {
+            if let Some(ref text) = rec.formatted_text {
+                print!("{text}");
+                return ExitCode::SUCCESS;
+            }
+            if !cfg.quiet {
+                let err = rec.error.as_deref().unwrap_or("formatting failed");
+                eprintln!("error: {err}");
+            }
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if !cfg.quiet {
+        if cfg.json_output {
+            print!("{}", format_fmt_json(&report));
+        } else {
+            print!("{}", format_fmt_text(&report));
+        }
+    }
+
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+struct StatsCliConfig<'a> {
+    from_format: Option<Format>,
+    recursive: bool,
+    ext_filter: &'a [String],
+    excludes: &'a [String],
+    json_output: bool,
+}
+
+fn cmd_stats(files: &[String], cfg: &StatsCliConfig<'_>) -> ExitCode {
+    let resolved_paths = match resolve_data_paths(
+        files,
+        cfg.recursive,
+        cfg.ext_filter,
+        cfg.excludes,
+        cfg.from_format,
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            if cfg.json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&msg));
+            } else {
+                eprintln!("error: {msg}");
+            }
+            return ExitCode::from(2);
+        }
+    };
+
+    if resolved_paths.is_empty() {
+        if !cfg.json_output {
+            println!("No matching structured data files found.");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut had_error = false;
+
+    for (idx, path) in resolved_paths.iter().enumerate() {
+        match stats_file(path, cfg.from_format) {
+            Ok(st) => {
+                if cfg.json_output {
+                    let _ = writeln!(out, "{}", format_stats_json_line(&st));
+                } else {
+                    if idx > 0 {
+                        let _ = writeln!(out);
+                    }
+                    let _ = write!(out, "{}", format_stats_text(&st));
+                }
+            }
+            Err(err) => {
+                had_error = true;
+                if cfg.json_output {
+                    let _ = writeln!(
+                        out,
+                        "{{\"status\":\"error\",\"path\":{},\"error\":{}}}",
+                        json_quote(&path.display().to_string()),
+                        json_quote(&err)
+                    );
+                } else {
+                    let _ = out.flush();
+                    eprintln!("error: {err}");
+                }
+            }
+        }
+    }
+    let _ = out.flush();
+
+    if had_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -4479,6 +4877,122 @@ mod tests {
             vec!["merge", "--from", "png", "a.json", "b.json"],
             vec!["merge", "--array-strategy", "bogus", "a.json", "b.json"],
             vec!["merge", "--compact", "--indent=2", "a.json", "b.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_fmt_and_stats_subcommand_flags_and_rejects_conflicts() {
+        let f1 = parse_args(&svec(&[
+            "fmt",
+            "--check",
+            "-r",
+            "--sort-keys",
+            "--indent=4",
+            "--exclude",
+            "build/**",
+            "--json",
+            "-q",
+            "./configs",
+        ]))
+        .unwrap();
+        let CliAction::Fmt {
+            files,
+            mode,
+            from_format,
+            data_format,
+            recursive,
+            excludes,
+            json_output,
+            quiet,
+            ..
+        } = f1
+        else {
+            panic!("expected Fmt action");
+        };
+        assert_eq!(files, vec!["./configs"]);
+        assert_eq!(mode, FmtMode::Check);
+        assert_eq!(from_format, None);
+        assert!(data_format.sort_keys);
+        assert_eq!(data_format.indent, Some(4));
+        assert!(recursive);
+        assert_eq!(excludes, vec!["build/**"]);
+        assert!(json_output);
+        assert!(quiet);
+
+        assert!(matches!(
+            parse_args(&svec(&["fmt", "--diff", "a.json"])).unwrap(),
+            CliAction::Fmt {
+                mode: FmtMode::Diff,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["fmt", "--stdout", "--compact", "a.json"])).unwrap(),
+            CliAction::Fmt {
+                mode: FmtMode::Stdout,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["fmt", "-i", "a.json"])).unwrap(),
+            CliAction::Fmt {
+                mode: FmtMode::InPlace,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["fmt", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Fmt)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "fmt"])).unwrap(),
+            CliAction::Help(HelpTopic::Fmt)
+        ));
+
+        let s1 = parse_args(&svec(&[
+            "stats",
+            "-r",
+            "--from=csv",
+            "--json",
+            "metrics.txt",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            s1,
+            CliAction::Stats {
+                from_format: Some(Format::Csv),
+                recursive: true,
+                json_output: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["stats", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Stats)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "stats"])).unwrap(),
+            CliAction::Help(HelpTopic::Stats)
+        ));
+
+        for bad in [
+            vec!["fmt"],
+            vec!["fmt", "--stdout", "a.json", "b.json"],
+            vec!["fmt", "--stdout", "-r", "./dir"],
+            vec!["fmt", "--stdout", "--check", "a.json"],
+            vec!["fmt", "--stdout", "-i", "a.json"],
+            vec!["fmt", "-i", "--check", "a.json"],
+            vec!["fmt", "--write", "--diff", "a.json"],
+            vec!["fmt", "--from", "png", "a.json"],
+            vec!["fmt", "--compact", "--indent=2", "a.json"],
+            vec!["fmt", "--check=1", "a.json"],
+            vec!["stats"],
+            vec!["stats", "--from", "png", "a.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

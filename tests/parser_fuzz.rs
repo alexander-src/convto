@@ -5,6 +5,7 @@ use convto::data::{
     parse_jsonl, parse_toml, parse_xml, parse_yaml, sort_value_keys, DataFormatOptions, Value,
 };
 use convto::diff::diff_values;
+use convto::fmt_cmd::unified_line_diff;
 use convto::format::{sniff_magic, Format};
 use convto::info::{
     probe_audio_header, probe_binary_exec_info, probe_env_info, probe_font_info, probe_gzip_info,
@@ -13,6 +14,8 @@ use convto::info::{
 };
 use convto::merge::{merge_values, ArrayMergeStrategy};
 use convto::query::{eval_query, parse_query_path};
+use convto::stats::{format_stats_json_line, stats_value};
+use std::path::Path;
 
 struct Xorshift64(u64);
 
@@ -728,14 +731,22 @@ fn fuzz_structured_roundtrip_invariants() {
         assert_eq!(decoded, doc, "XML roundtrip mismatch:\n{encoded}");
     }
 
-    // 8. Merge invariants over 100 random trees: idempotence for Replace and Unique strategies.
+    // 8. Merge, stats, and unified diff invariants over 100 random trees.
     for _ in 0..100 {
         let a = gen_value(&mut rng, 0, true);
         let b = gen_value(&mut rng, 0, true);
         let aa_rep = merge_values(a.clone(), a.clone(), ArrayMergeStrategy::Replace);
         assert!(diff_values(&a, &aa_rep, None).equal);
         let ab_uniq = merge_values(a.clone(), b.clone(), ArrayMergeStrategy::Unique);
-        let ab_uniq_again = merge_values(ab_uniq.clone(), b, ArrayMergeStrategy::Unique);
+        let ab_uniq_again = merge_values(ab_uniq.clone(), b.clone(), ArrayMergeStrategy::Unique);
         assert!(diff_values(&ab_uniq, &ab_uniq_again, None).equal);
+
+        let st = stats_value(Path::new("fuzz.json").to_path_buf(), Format::Json, 0, &a);
+        let st_json = format_stats_json_line(&st);
+        assert!(parse_json(&st_json).is_ok());
+
+        let ja = emit_json(&a);
+        let jb = emit_json(&b);
+        let _ = unified_line_diff(Path::new("fuzz.json"), &ja, &jb);
     }
 }

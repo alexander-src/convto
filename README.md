@@ -18,6 +18,8 @@ Key details:
 - `convto diff <file_a> <file_b>` performs semantic structural diff across any pair of structured data files (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`), including cross-format comparisons (`config.yaml` vs `config.json`), ignoring key ordering and formatting, with `--format text|json`, `--max-changes <N>`, and exit codes `0` (equal), `1` (differences found), or `2` (usage/parse/IO error).
 - `convto query <expr> <file>` extracts values by path from any structured data file (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) using dotted keys (`package.version`, `$.server.port`, `catalog.book[0].@id`), quoted bracket keys (`$["weird.key"]`), positive or negative array indices (`items[0].name`, `items[-1]`), and wildcard projections (`items[*].name`), with `-r`/`--raw`, `--format json|yaml|toml|jsonl|env|xml|raw`, `--compact`, `--sort-keys`, `--indent <1-8>`, and exit codes `0` (found), `1` (missing path), or `2` (syntax/parse/IO error).
 - `convto merge <base> <overlay>...` deep-merges two or more structured data files across any of the 9 built-in data formats (`base.yaml` + `prod.toml` + `.env`), merging nested objects recursively left-to-right with `--array-strategy replace|append|unique`, `--to <fmt>`, `--from <fmt>`, `--compact`, `--sort-keys`, `--indent <1-8>`, and atomic `-o`/`--out <path>` writing (or stdout when omitted).
+- `convto fmt <path>...` canonically formats structured data files (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) atomically in place by default (skipping unchanged files to preserve mtime), or runs as a read-only CI gate with `--check` (exit `1` if any file would change), `--diff` (unified line diff without writing), or `--stdout` (single file to stdout), supporting `--compact`, `--sort-keys`, `--indent <1-8>`, `--from <fmt>`, `-r`/`--recursive`, `--ext`, `--exclude`, `--json`, and `-q`/`--quiet`.
+- `convto stats <path>...` computes schema and numeric summaries across structured data files (record/row or key counts, max nesting depth, per-column inferred types `null`/`bool`/`int`/`float`/`string`/`array`/`object`/`mixed`, non-null/null/unique counts, and exact `min`/`max`/`mean`/`median` for numeric columns), with `--json`, `--from <fmt>`, and `-r`/`--recursive`.
 - `convto validate <path>...` checks syntax and structure across all supported structured data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) without external tools, auto-detecting extensions (including `.env` and `.env.*`) or overriding with `--from <fmt>`, with `-r`/`--recursive`, `--ext`, `--exclude`, `--json` (`path`, `format`, `valid`, `error`, `bytes`), `--fail-fast`, `-q`/`--quiet`, and exit codes `0` (all valid), `1` (any invalid), or `2` (usage error).
 - Recursive directory batching (`-r`/`--recursive`) with `--ext` extension filters, repeatable glob exclusions (`--exclude` supporting `*`, `?`, and `**` with directory subtree pruning), symlink-cycle protection, automatic skipping of nested `--out-dir` and `--manifest` paths, relative subdirectory preservation under `--out-dir`, race-free parallel execution (`-j`), aggregate `--summary` reports, and atomic JSON batch manifests (`--manifest <file>`).
 - Built-in structured data converter (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) with no external tools, streaming CSV/TSV/JSONL conversion paths, 128-level nesting guards across all parsers, YAML block scalars (`|`/`>`) and flow collections, TOML multiline strings and radix integers, INI sections and typed scalars, dotenv `export` / single-quoted / double-quoted multiline values (flattening nested objects with `_` on `.env` output and rejecting non-object roots or flattened key collisions), XML 1.0 elements/attributes (`@attr`)/text (`#text`)/CDATA/entities/repeated sibling arrays, RFC 4180 CSV/TSV, and `--compact`, `--sort-keys`, and `--indent <1-8>` formatting options.
@@ -129,6 +131,15 @@ convto query -r DATABASE_URL .env
 convto merge base.yaml prod.toml local.env -o merged.json
 convto merge --array-strategy unique --sort-keys --to yaml base.json extra.json
 
+# Canonically format structured data files in place or gate CI with --check / --diff
+convto fmt --sort-keys config.json settings.yaml catalog.xml
+convto fmt --check -r --exclude 'build/**' ./configs
+convto fmt --diff --indent 4 config.json
+
+# Summarize schema, types, null/unique counts, and numeric stats (min/max/mean/median)
+convto stats metrics.csv events.jsonl
+convto stats --json config.toml
+
 # Validate syntax and structure across structured data files (exit 0 valid, 1 invalid, 2 error)
 convto validate config.json settings.yaml .env catalog.xml
 convto validate -r --json ./configs
@@ -147,7 +158,7 @@ Useful convert flags: `--out-dir <dir>`, `-r`/`--recursive`, `--ext <exts>`, `--
 
 Useful shrink flags: `--target-size <size>`, `--percent <1-99>`, `--quality <1-100>`, `--lossless`, `--profile discord|discord-nitro|email|web|thumbnail`, `--to <fmt>`, `--hevc`, `--max-dim <px>`, `--preset fast|medium|slow|<profile>`, `--no-two-pass`, `--keep-metadata`, `--in-place`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--summary`, `--manifest <file>`, `--gui`, `--json`.
 
-Value-taking long options accept both `--flag value` and `--flag=value`, while boolean flags reject `=value`. `--json` works across convert, shrink, `validate`, `info`, `targets`, `formats`, and `doctor` (with `--format json` on `diff` and `query`) for scripting, and batch `--json` output includes `"source"` on both successes and per-file error records.
+Value-taking long options accept both `--flag value` and `--flag=value`, while boolean flags reject `=value`. `--json` works across convert, shrink, `fmt`, `stats`, `validate`, `info`, `targets`, `formats`, and `doctor` (with `--format json` on `diff` and `query`) for scripting, and batch `--json` output includes `"source"` on both successes and per-file error records.
 
 ## Limitations
 

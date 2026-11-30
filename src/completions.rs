@@ -28,9 +28,9 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge validate info probe targets formats doctor install uninstall completions man help";
+const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge fmt stats validate info probe targets formats doctor install uninstall completions man help";
 const HELP_TOPICS: &str =
-    "convert shrink diff query merge validate info targets formats doctor install completions man";
+    "convert shrink diff query merge fmt stats validate info targets formats doctor install completions man";
 const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
 const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
@@ -40,7 +40,7 @@ const OUTPUT_FORMATS: &str = "text json yaml toml jsonl env xml raw";
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --array-strategy --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --array-strategy --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -199,6 +199,8 @@ _convto() {{
         'diff:Semantically diff two structured data files'
         'query:Extract values by path from structured data files'
         'merge:Deep-merge two or more structured data files'
+        'fmt:Canonically format or check structured data files'
+        'stats:Compute schema and numeric summaries for structured data files'
         'validate:Validate syntax and structure of structured data files'
         'info:Inspect file format, dimensions, and targets'
         'probe:Alias for info'
@@ -254,12 +256,16 @@ _convto() {{
         '(--compact --indent)--indent[Indentation spaces for JSON/YAML (1-8)]:spaces:(1 2 3 4 6 8)' \
         '--raw[Print unquoted scalar output for query]' \
         '--format[Output format for diff or query]:format:(text json yaml toml jsonl env xml raw)' \
-        '--from[Force structured data parser format for validate or merge]:format:({DATA_FORMATS})' \
+        '--from[Force structured data parser format for validate, merge, fmt, or stats]:format:({DATA_FORMATS})' \
         '--array-strategy[How to merge arrays in merge]:strategy:({ARRAY_STRATEGIES})' \
+        '--check[Check canonical formatting without modifying files]' \
+        '--diff[Print unified diff without modifying files in fmt]' \
+        '--stdout[Print single formatted file to stdout in fmt]' \
+        '--write[Write canonical formatting atomically in place]' \
         '--fail-fast[Stop validating after the first invalid file]' \
-        '--quiet[Suppress normal validation output]' \
+        '--quiet[Suppress normal validation or formatting output]' \
         '--max-changes[Cap displayed diff changes while reporting total count]:count:(10 25 50 100)' \
-        '--in-place[Replace original file in-place]' \
+        '(-i --in-place)'{{-i,--in-place}}'[Replace original file atomically in-place]' \
         '--gui[Launch interactive Shrink & Optimize dialog]' \
         '--desktop[Desktop file manager target]:desktop:->desktops' \
         '--all-menus[Install menus even for missing backends]' \
@@ -331,6 +337,8 @@ complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "diff" -d "Semantically diff two structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "query" -d "Extract values by path from structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "merge" -d "Deep-merge two or more structured data files"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "fmt" -d "Canonically format or check structured data files"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "stats" -d "Compute schema and numeric summaries for structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "validate" -d "Validate syntax and structure of structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "info probe" -d "Inspect file format, dimensions, and targets"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "targets" -d "List valid conversion targets for a file"
@@ -391,10 +399,14 @@ complete -c convto -l raw -d "Print unquoted scalar output for query"
 complete -c convto -l format -r -f -a "{OUTPUT_FORMATS}" -d "Output format for diff or query"
 complete -c convto -l from -r -f -a "{DATA_FORMATS}" -d "Force structured data parser format for validate or merge"
 complete -c convto -l array-strategy -r -f -a "{ARRAY_STRATEGIES}" -d "How to merge arrays in merge"
+complete -c convto -l check -d "Check canonical formatting without modifying files"
+complete -c convto -l diff -d "Print unified diff without modifying files in fmt"
+complete -c convto -l stdout -d "Print single formatted file to stdout in fmt"
+complete -c convto -l write -d "Write canonical formatting atomically in place"
 complete -c convto -l fail-fast -d "Stop validating after the first invalid file"
-complete -c convto -l quiet -d "Suppress normal validation output"
+complete -c convto -l quiet -d "Suppress normal validation or formatting output"
 complete -c convto -l max-changes -r -d "Cap displayed diff changes while reporting total count"
-complete -c convto -l in-place -d "Replace original file in-place"
+complete -c convto -s i -l in-place -d "Replace original file in-place"
 complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
 
 # Install/uninstall flags.
@@ -531,6 +543,8 @@ mod tests {
             "diff",
             "query",
             "merge",
+            "fmt",
+            "stats",
             "validate",
             "info",
             "probe",
@@ -567,6 +581,10 @@ mod tests {
             "from",
             "out",
             "array-strategy",
+            "check",
+            "diff",
+            "stdout",
+            "write",
             "fail-fast",
             "quiet",
             "summary",
