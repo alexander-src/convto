@@ -14,7 +14,8 @@ Key details:
 - Interactive Shrink & Optimize dialog (native GTK4 / Libadwaita with `kdialog`/`zenity` fallback) with three modes: Target Size (`10 MB`, `500 KB`, Discord/Email presets), Size % Wheel (slider + scroll-wheel spinbox), and Quality Wheel (`10%` to `100%` + lossless-only toggle), plus GIF target choices (MP4, WebM, WebP, AVIF, MKV), mid-run `Stop` cancellation, and retry on error.
 - Named shrink profiles via `--profile` (or `--preset`): `discord` (10 MB), `discord-nitro` (50 MB), `email` (25 MB), `web` (1 MB, max 1920px), and `thumbnail` (250 KB, max 640px), with `--max-dim` overrides.
 - Binary-search image quality solver (JPEG, WebP, AVIF, JXL, lossless and quantized PNG, optional `jpegoptim` fast path for JPEG) plus two-pass exact-bitrate video/audio shrinking via `ffprobe` + `ffmpeg` and tiered-DPI Ghostscript PDF shrinking that preserves vector text.
-- `convto info` (alias `probe`) inspects PNG, JPEG (including `APP1` EXIF presence and orientation), GIF, WebP, BMP, TIFF, ICO, QOI, PSD, Netpbm (`P1`..`P6`), SVG, AVIF/HEIC, WAV, FLAC, Ogg Opus/Vorbis, MP3 (ID3v2 + MPEG frame headers), PDF (version and page count), and JSONL/NDJSON (record count, top-level value types, and first-record keys) directly in pure Rust without requiring `ffprobe`, while flagging misnamed extensions (for example, WebP saved as `.jpg`) and optionally enriching video streams with `ffprobe`.
+- `convto info` (alias `probe`) inspects PNG, JPEG (including `APP1` EXIF presence and orientation), GIF, WebP, BMP, TIFF, ICO, QOI, PSD, Netpbm (`P1`..`P6`), SVG, AVIF/HEIC, WAV, FLAC, Ogg Opus/Vorbis, MP3 (ID3v2 + MPEG frame headers), MP4/MOV/M4A (`moov` -> `mvhd`/`tkhd` duration, timescale, and dimensions via box seeking), PDF (version and page count), JSONL/NDJSON (record count, top-level value types, and first-record keys), ZIP/JAR/WHL/EPUB (tail-seek EOCD and Central Directory entry count, compressed/uncompressed bytes, and ratio), GZIP (flags, `FNAME`, `MTIME`, and trailer `ISIZE`), and fonts (TrueType, OpenType, WOFF, WOFF2 table counts) directly in pure Rust without requiring `ffprobe`, while flagging misnamed extensions (for example, WebP saved as `.jpg`) and optionally enriching video streams with `ffprobe`.
+- `convto diff <file_a> <file_b>` performs semantic structural diff across any pair of structured data files (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `csv`, `tsv`), including cross-format comparisons (`config.yaml` vs `config.json`), ignoring key ordering and formatting, with `--format text|json`, `--max-changes <N>`, and exit codes `0` (equal), `1` (differences found), or `2` (usage/parse/IO error).
 - Recursive directory batching (`-r`/`--recursive`) with `--ext` extension filters, repeatable glob exclusions (`--exclude` supporting `*`, `?`, and `**` with directory subtree pruning), symlink-cycle protection, automatic skipping of nested `--out-dir` and `--manifest` paths, relative subdirectory preservation under `--out-dir`, race-free parallel execution (`-j`), aggregate `--summary` reports, and atomic JSON batch manifests (`--manifest <file>`).
 - Built-in structured data converter (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `csv`, `tsv`) with no external tools, streaming CSV/TSV/JSONL conversion paths, 128-level nesting guards across all parsers, YAML block scalars (`|`/`>`) and flow collections, TOML multiline strings and radix integers, RFC 4180 CSV/TSV, and `--compact`, `--sort-keys`, and `--indent <1-8>` formatting options.
 - Archive repacking checks exact extract/pack backend availability before running (including during `--dry-run`), blocks path traversal (`..`, absolute paths, Windows drive prefixes), and rejects symlinks before repacking.
@@ -104,9 +105,13 @@ convto shrink photo.jpg --percent=45
 convto shrink photo.jpg --lossless
 convto shrink --gui photo.png clip.mp4
 
-# Inspect files (dimensions, EXIF, audio/PDF/JSONL headers, misnamed extensions, targets)
-convto info photo.jpg voice.wav deck.pdf events.jsonl
+# Inspect files (dimensions, EXIF, audio/MP4/PDF/JSONL/ZIP/GZIP/font headers, targets)
+convto info photo.jpg voice.wav clip.mp4 deck.pdf events.jsonl archive.zip font.woff2
 convto probe -r --exclude 'build/**' --json photos/
+
+# Semantic structural diff across structured data formats (exit 0 equal, 1 diff, 2 error)
+convto diff config.yaml config.json
+convto diff --format json --max-changes 25 a.toml b.json
 
 # Pass -- before filenames starting with -, or inspect per-command help
 convto jpg -- -leading-dash.png

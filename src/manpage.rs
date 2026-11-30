@@ -14,6 +14,9 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .B convto shrink
 [\fISHRINK OPTIONS\fR] [\fB\-\-\fR] \fIFILE\fR...
 .br
+.B convto diff
+[\fB\-\-format\fR \fBtext\fR|\fBjson\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
+.br
 .B convto info
 [\fB\-\-json\fR] [\fB\-r\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-\fR] \fIFILE\fR...
 .br
@@ -57,11 +60,21 @@ Shrink images, GIFs, audio, video, or PDFs under a byte budget (\fB\-s\fR),
 percentage of original size (\fB\-p\fR), named profile (\fB\-\-profile\fR),
 perceptual quality level (\fB\-q\fR), or lossless metadata strip (\fB\-\-lossless\fR).
 .TP
+.B diff \fIFILE_A\fR \fIFILE_B\fR
+Semantically compare two structured data files (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR,
+\fByaml\fR, \fBtoml\fR, \fBcsv\fR, or \fBtsv\fR), including cross\-format pairs.
+Ignores key ordering and formatting, reporting \fBadded\fR, \fBremoved\fR,
+\fBchanged\fR, and \fBtype_changed\fR paths such as \fB$.server.port\fR or
+\fB$.items[2].name\fR.
+.TP
 .BR info ", " probe " \fIFILE\fR..."
 Inspect file size, extension vs magic\-byte format (flagging misnamed files),
 image dimensions, JPEG EXIF orientation, audio header specs, PDF version and page
-count, JSONL/NDJSON record counts and first\-record keys, shrinkability, and
-valid conversion targets without requiring \fBffprobe\fR.
+count, JSONL/NDJSON record counts and first\-record keys, ZIP entry counts and
+compression ratios, GZIP flags/filename/mtime/ISIZE, MP4/MOV/M4A duration,
+timescale, and dimensions, font container format and table counts (TrueType,
+OpenType, WOFF, WOFF2), shrinkability, and valid conversion targets without
+requiring \fBffprobe\fR.
 .TP
 .B targets \fIFILE\fR
 List valid conversion targets for \fIFILE\fR.
@@ -205,6 +218,15 @@ Atomically replace the original file instead of writing a \fB\-shrunk\fR sibling
 .TP
 .B \-\-gui
 Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
+.SS Diff Options
+.TP
+.B \-\-format \fItext|json\fR
+Select human\-readable text (default) or machine\-readable JSON output for
+\fBconvto diff\fR (\fB\-\-json\fR is accepted as an alias for \fB\-\-format json\fR).
+.TP
+.B \-\-max\-changes \fIN\fR
+Cap the number of displayed differences (\fIN\fR >= 1) while still reporting
+\fBtotal_changes\fR and \fBtruncated\fR.
 .SS Desktop Integration Options
 .TP
 .B \-\-desktop \fIauto|dolphin|nautilus|nemo|thunar|all\fR
@@ -234,15 +256,17 @@ Embed an explicit \fBconvto\fR executable path in generated desktop menus.
 .SH EXIT STATUS
 .TP
 .B 0
-Command completed with zero file failures.
+Command completed with zero file failures, or \fBconvto diff\fR found files
+semantically equal.
 .TP
 .B 1
 One or more files failed during conversion, shrinking, inspection, or desktop
-integration, or writing the requested manifest failed.
+integration, writing the requested manifest failed, or \fBconvto diff\fR found
+semantic differences.
 .TP
 .B 2
-Invalid CLI options, unknown subcommand or target format, or missing required
-arguments.
+Invalid CLI options, unknown subcommand or target format, missing required
+arguments, or \fBconvto diff\fR parse, format, or I/O error.
 .SH EXAMPLES
 .TP
 Convert a directory recursively while skipping build caches and writing a manifest:
@@ -266,9 +290,15 @@ convto \-\-sort\-keys \-\-indent 4 json events.jsonl
 convto \-\-sort\-keys csv events.ndjson
 .EE
 .TP
+Semantically diff a YAML config against a JSON config:
+.EX
+convto diff config.yaml config.json
+convto diff \-\-format json \-\-max\-changes 20 a.toml b.json
+.EE
+.TP
 Inspect files without external tools:
 .EX
-convto info \-\-json photo.jpg voice.wav deck.pdf events.jsonl
+convto info \-\-json photo.jpg voice.wav deck.pdf events.jsonl bundle.zip font.woff2
 .EE
 .TP
 View this manual page directly:
@@ -319,7 +349,11 @@ mod tests {
             "\\-\\-compact",
             "\\-\\-sort\\-keys",
             "\\-\\-indent",
+            "\\-\\-format",
+            "\\-\\-max\\-changes",
+            "convto diff",
             "JSONL/NDJSON",
+            "WOFF2",
             "powershell",
             "discord\\-nitro",
             "convto man",
