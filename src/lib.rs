@@ -49,5 +49,6 @@ pub mod format;
 pub mod gui;
 pub mod info;
 pub mod manpage;
+pub mod query;
 pub mod shrink;
 pub mod walk;

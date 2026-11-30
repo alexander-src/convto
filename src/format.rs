@@ -85,6 +85,7 @@ pub enum Format {
     Jsonl,
     Yaml,
     Toml,
+    Ini,
     Csv,
     Tsv,
     // Archives
@@ -148,6 +149,7 @@ impl Format {
             "jsonl" | "ndjson" => Some(Self::Jsonl),
             "yaml" | "yml" => Some(Self::Yaml),
             "toml" => Some(Self::Toml),
+            "ini" => Some(Self::Ini),
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
             "zip" => Some(Self::Zip),
@@ -210,6 +212,7 @@ impl Format {
             Self::Jsonl => "jsonl",
             Self::Yaml => "yaml",
             Self::Toml => "toml",
+            Self::Ini => "ini",
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Zip => "zip",
@@ -260,9 +263,13 @@ impl Format {
             | Self::Mpg
             | Self::ThreeGp => Family::Video,
             Self::Pdf => Family::Pdf,
-            Self::Json | Self::Jsonl | Self::Yaml | Self::Toml | Self::Csv | Self::Tsv => {
-                Family::Data
-            }
+            Self::Json
+            | Self::Jsonl
+            | Self::Yaml
+            | Self::Toml
+            | Self::Ini
+            | Self::Csv
+            | Self::Tsv => Family::Data,
             Self::Zip
             | Self::Tar
             | Self::TarGz
@@ -327,6 +334,7 @@ impl Format {
                 Self::Jsonl,
                 Self::Yaml,
                 Self::Toml,
+                Self::Ini,
                 Self::Csv,
                 Self::Tsv,
             ],
@@ -660,6 +668,7 @@ mod tests {
         Format::Jsonl,
         Format::Yaml,
         Format::Toml,
+        Format::Ini,
         Format::Csv,
         Format::Tsv,
         Format::Zip,
@@ -724,6 +733,12 @@ mod tests {
         assert_eq!(Format::parse("markdown"), Some(Format::Md));
         assert_eq!(Format::parse("htm"), Some(Format::Html));
         assert_eq!(Format::parse("yml"), Some(Format::Yaml));
+        assert_eq!(Format::parse("ini"), Some(Format::Ini));
+        assert_eq!(Format::parse(".INI"), Some(Format::Ini));
+        assert_eq!(
+            format_from_path(Path::new("/tmp/settings.ini")),
+            Some(Format::Ini)
+        );
         assert_eq!(Format::parse("jsonl"), Some(Format::Jsonl));
         assert_eq!(Format::parse("ndjson"), Some(Format::Jsonl));
         assert_eq!(Format::parse(".NDJSON"), Some(Format::Jsonl));
@@ -813,6 +828,7 @@ mod tests {
                 | Format::Jsonl
                 | Format::Yaml
                 | Format::Toml
+                | Format::Ini
                 | Format::Csv
                 | Format::Tsv
                 | Format::Zip
@@ -865,6 +881,9 @@ mod tests {
         assert!(Format::Mp4.valid_targets().contains(&Format::Gif));
         assert!(Format::ThreeGp.valid_targets().contains(&Format::Mp4));
         assert!(Format::Pdf.valid_targets().contains(&Format::Txt));
+        assert!(Format::Json.valid_targets().contains(&Format::Ini));
+        assert!(Format::Ini.valid_targets().contains(&Format::Json));
+        assert!(Format::Ini.valid_targets().contains(&Format::Toml));
         assert!(Format::Json.valid_targets().contains(&Format::Jsonl));
         assert!(Format::Json.valid_targets().contains(&Format::Toml));
         assert!(Format::Jsonl.valid_targets().contains(&Format::Json));

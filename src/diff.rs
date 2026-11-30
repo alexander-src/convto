@@ -291,13 +291,13 @@ fn load_structured_file(path: &Path) -> Result<(Format, Value), String> {
     }
     let fmt = detect_format(path).ok_or_else(|| {
         format!(
-            "Unrecognized file format for {} (expected json, jsonl/ndjson, yaml, toml, csv, or tsv)",
+            "Unrecognized file format for {} (expected json, jsonl/ndjson, yaml, toml, ini, csv, or tsv)",
             path.display()
         )
     })?;
     if fmt.family() != Family::Data {
         return Err(format!(
-            "{} is {} ({}), not a structured data file (expected json, jsonl/ndjson, yaml, toml, csv, or tsv)",
+            "{} is {} ({}), not a structured data file (expected json, jsonl/ndjson, yaml, toml, ini, csv, or tsv)",
             path.display(),
             fmt,
             fmt.family()

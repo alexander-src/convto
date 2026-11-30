@@ -19,7 +19,7 @@ use convto::convert::{
     convert_file_with_reservations, parse_audio_bitrate, parse_fps, parse_max_dim, ConvertOptions,
     Outcome,
 };
-use convto::data::parse_indent;
+use convto::data::{parse_indent, DataFormatOptions};
 use convto::desktop::{
     dolphin_menu_dir, install_menus, uninstall_menus, DesktopTarget, MENU_GROUPS,
 };
@@ -31,6 +31,7 @@ use convto::format::{detect_format, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
+use convto::query::{format_query_value, query_file, QueryError, QueryOutputFormat};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
@@ -49,6 +50,7 @@ enum HelpTopic {
     Convert,
     Shrink,
     Diff,
+    Query,
     Info,
     Install,
     Targets,
@@ -77,6 +79,12 @@ enum CliAction {
         right: PathBuf,
         format: DiffOutputFormat,
         max_changes: Option<usize>,
+    },
+    Query {
+        expr: String,
+        path: PathBuf,
+        format: QueryOutputFormat,
+        data_format: DataFormatOptions,
     },
     Info {
         files: Vec<String>,
@@ -139,6 +147,7 @@ USAGE:\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
+  convto query [-r|--raw] [--format json|yaml|toml|jsonl|raw] <expr> <file>\n\
   convto info [--json] <file>...\n\
   convto targets <file>\n\
   convto formats\n\
@@ -147,7 +156,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -268,9 +277,9 @@ OTHER OPTIONS:\n\
   convto diff [--format text|json] [--max-changes <N>] [--] <file_a> <file_b>\n\
 \n\
 Semantically compare any two structured data files (json, jsonl/ndjson, yaml,\n\
-toml, csv, tsv), including cross-format pairs. Ignores object key ordering and\n\
-whitespace/formatting, reporting exact added, removed, changed, and type_changed\n\
-paths (e.g. $.server.port, $.items[2].name).\n\
+toml, ini, csv, tsv), including cross-format pairs. Ignores object key ordering\n\
+and whitespace/formatting, reporting exact added, removed, changed, and\n\
+type_changed paths (e.g. $.server.port, $.items[2].name).\n\
 \n\
 OPTIONS:\n\
       --format <fmt>       Output format: text (default) or json (alias --json)\n\
@@ -285,15 +294,40 @@ EXAMPLES:\n\
   convto diff config.yaml config.json\n\
   convto diff --format json --max-changes 20 a.toml b.json"
         ),
+        HelpTopic::Query => println!(
+            "USAGE:\n\
+  convto query [-r|--raw] [--format json|yaml|toml|jsonl|raw] [--compact] [--sort-keys] [--indent <1-8>] [--] <expr> <file>\n\
+\n\
+Extract values from any structured data file (json, jsonl/ndjson, yaml, toml,\n\
+ini, csv, tsv) using dotted keys, quoted bracket keys, array indices (including\n\
+negative indices from the end), and wildcard projections.\n\
+\n\
+OPTIONS:\n\
+  -r, --raw                Print unquoted scalar strings/numbers/booleans (one per line for scalar arrays)\n\
+      --format <fmt>       Output format: json (default), yaml, toml, jsonl, or raw\n\
+      --compact            Emit minified single-line JSON (or compact YAML/TOML)\n\
+      --sort-keys          Recursively sort object keys in extracted output\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML output (default: 2)\n\
+\n\
+EXIT STATUS:\n\
+  0  Path resolved cleanly\n\
+  1  Path not found\n\
+  2  Invalid query syntax, unsupported format, parse, or I/O error\n\
+\n\
+EXAMPLES:\n\
+  convto query -r package.version Cargo.toml\n\
+  convto query 'items[*].name' data.json\n\
+  convto query -r '$.server[\"tls.enabled\"]' settings.ini"
+        ),
         HelpTopic::Info => println!(
             "USAGE:\n\
   convto info [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
   convto probe [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
 \n\
 Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
-image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL/ZIP/GZIP/\n\
-MP4/MOV/font headers, media duration/bitrate/audio, shrinkability, and valid\n\
-conversion targets."
+image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL/INI/ZIP/\n\
+GZIP/MP4/MOV/font headers, media duration/bitrate/audio, shrinkability, and\n\
+valid conversion targets."
         ),
         HelpTopic::Install => println!(
             "USAGE:\n\
@@ -347,6 +381,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "convert" | "to" => Some(HelpTopic::Convert),
         "shrink" | "optimize" => Some(HelpTopic::Shrink),
         "diff" => Some(HelpTopic::Diff),
+        "query" => Some(HelpTopic::Query),
         "info" | "probe" => Some(HelpTopic::Info),
         "install" | "uninstall" => Some(HelpTopic::Install),
         "targets" => Some(HelpTopic::Targets),
@@ -411,14 +446,16 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut shrink_goal_flag: Option<&'static str> = None;
     let mut shrink_profile: Option<ShrinkProfile> = None;
     let mut metadata_mode: Option<(bool, &'static str)> = None;
-    let mut recursive = false;
+    let mut short_r = false;
+    let mut recursive_long = false;
+    let mut raw_output = false;
     let mut ext_filter: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
     let mut summary = false;
     let mut manifest: Option<PathBuf> = None;
     let mut launch_gui = false;
     let mut json_output = false;
-    let mut diff_format: Option<DiffOutputFormat> = None;
+    let mut format_arg: Option<String> = None;
     let mut max_changes: Option<usize> = None;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
@@ -551,9 +588,17 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 manifest = Some(PathBuf::from(v));
             }
-            "-r" | "--recursive" => {
+            "-r" => {
                 reject_bool_value(flag, inline_val)?;
-                recursive = true;
+                short_r = true;
+            }
+            "--recursive" => {
+                reject_bool_value(flag, inline_val)?;
+                recursive_long = true;
+            }
+            "--raw" => {
+                reject_bool_value(flag, inline_val)?;
+                raw_output = true;
             }
             "--ext" => {
                 let v = take_opt_value(
@@ -733,14 +778,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     &mut i,
                     inline_val,
                     "--format",
-                    "--format requires 'text' or 'json'",
+                    "--format requires an output format",
                 )?;
-                let Some(f) = DiffOutputFormat::parse(v) else {
-                    return Err(format!(
-                        "invalid --format '{v}' (expected 'text' or 'json')"
-                    ));
-                };
-                diff_format = Some(f);
+                format_arg = Some(v.to_string());
             }
             "--max-changes" => {
                 let v = take_opt_value(
@@ -884,12 +924,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         return Err("missing command or target format (try --help)".to_string());
     }
 
+    let recursive = short_r || recursive_long;
+
     match positional[0].as_str() {
         "help" => match positional.get(1) {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -906,6 +948,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                         .to_string(),
                 );
             }
+            let diff_format = match format_arg.as_deref() {
+                Some(raw) => Some(DiffOutputFormat::parse(raw).ok_or_else(|| {
+                    format!("invalid --format '{raw}' (expected 'text' or 'json')")
+                })?),
+                None => None,
+            };
             if json_output && diff_format == Some(DiffOutputFormat::Text) {
                 return Err("conflicting options '--json' and '--format text'".to_string());
             }
@@ -919,6 +967,61 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 right: PathBuf::from(&positional[2]),
                 format,
                 max_changes,
+            })
+        }
+        "query" => {
+            if positional.len() < 3 {
+                return Err(
+                    "'convto query' requires an expression and a file path: convto query <expr> <file>"
+                        .to_string(),
+                );
+            }
+            if positional.len() > 3 {
+                return Err(
+                    "'convto query' accepts one expression and one file path: convto query <expr> <file>"
+                        .to_string(),
+                );
+            }
+            let raw_flag = raw_output || short_r;
+            let parsed_format = match format_arg.as_deref() {
+                Some(raw) => Some(QueryOutputFormat::parse(raw).ok_or_else(|| {
+                    format!("invalid --format '{raw}' (expected json, yaml, toml, jsonl, or raw)")
+                })?),
+                None => None,
+            };
+            if raw_flag {
+                if let Some(f) = parsed_format {
+                    if f != QueryOutputFormat::Raw {
+                        return Err(format!(
+                            "conflicting options '--raw' and '--format {}'",
+                            f.as_str()
+                        ));
+                    }
+                }
+                if json_output {
+                    return Err("conflicting options '--json' and '--raw'".to_string());
+                }
+            }
+            if json_output {
+                if let Some(f) = parsed_format {
+                    if f != QueryOutputFormat::Json {
+                        return Err(format!(
+                            "conflicting options '--json' and '--format {}'",
+                            f.as_str()
+                        ));
+                    }
+                }
+            }
+            let format = parsed_format.unwrap_or(if raw_flag {
+                QueryOutputFormat::Raw
+            } else {
+                QueryOutputFormat::Json
+            });
+            Ok(CliAction::Query {
+                expr: positional[1].clone(),
+                path: PathBuf::from(&positional[2]),
+                format,
+                data_format: opts.data_format,
             })
         }
         "formats" => Ok(CliAction::Formats { json_output }),
@@ -1088,6 +1191,12 @@ fn main() -> ExitCode {
             format,
             max_changes,
         } => cmd_diff(&left, &right, format, max_changes),
+        CliAction::Query {
+            expr,
+            path,
+            format,
+            data_format,
+        } => cmd_query(&expr, &path, format, &data_format),
         CliAction::Info {
             files,
             recursive,
@@ -1245,7 +1354,7 @@ fn cmd_formats(json_output: bool) {
             })
             .collect();
         println!(
-            "{{\"groups\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"csv\",\"tsv\"]}}",
+            "{{\"groups\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"csv\",\"tsv\"]}}",
             groups.join(",")
         );
         return;
@@ -1255,7 +1364,7 @@ fn cmd_formats(json_output: bool) {
         let targets: Vec<&str> = group.actions.iter().map(|a| a.target.ext()).collect();
         println!("  {:10} -> {}", group.slug, targets.join(", "));
     }
-    println!("\nBuilt-in (zero external tools): json, jsonl (ndjson), yaml, toml, csv, tsv");
+    println!("\nBuilt-in (zero external tools): json, jsonl (ndjson), yaml, toml, ini, csv, tsv");
     println!(
         "Shrink / optimize: images, GIF, video (2-pass target size), audio, PDF (Ghostscript)"
     );
@@ -1323,6 +1432,34 @@ fn cmd_diff(
             } else {
                 eprintln!("error: {e}");
             }
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_query(
+    expr: &str,
+    path: &Path,
+    format: QueryOutputFormat,
+    data_format: &DataFormatOptions,
+) -> ExitCode {
+    match query_file(expr, path) {
+        Ok(val) => match format_query_value(&val, format, data_format) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Err(QueryError::NotFound(msg)) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+        Err(QueryError::Invalid(msg)) => {
+            eprintln!("error: {msg}");
             ExitCode::from(2)
         }
     }
@@ -1432,6 +1569,34 @@ fn write_info_json(info: &FileInfo, out: &mut String) {
                     out.push(',');
                 }
                 write_json_quoted(key, out);
+            }
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"ini_sections\":");
+    match info.ini_sections {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"ini_keys\":");
+    match info.ini_keys {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"ini_section_names\":");
+    match info.ini_section_names {
+        Some(ref names) => {
+            out.push('[');
+            for (idx, name) in names.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_quoted(name, out);
             }
             out.push(']');
         }
@@ -1664,6 +1829,16 @@ fn cmd_info(
                             let _ = writeln!(out, "keys:       {}", keys.join(", "));
                         }
                     }
+                    if let (Some(secs), Some(keys)) = (info.ini_sections, info.ini_keys) {
+                        let s_noun = if secs == 1 { "section" } else { "sections" };
+                        let k_noun = if keys == 1 { "key" } else { "keys" };
+                        let _ = writeln!(out, "ini:        {secs} {s_noun}, {keys} {k_noun}");
+                    }
+                    if let Some(ref names) = info.ini_section_names {
+                        if !names.is_empty() {
+                            let _ = writeln!(out, "sections:   {}", names.join(", "));
+                        }
+                    }
                     if let Some(entries) = info.zip_entries {
                         let noun = if entries == 1 { "entry" } else { "entries" };
                         let comp = info.zip_compressed_bytes.unwrap_or(0);
@@ -1862,7 +2037,7 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
             })
             .collect();
         println!(
-            "{{\"version\":{},\"backends\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"csv\",\"tsv\"],\"gui\":{}}}",
+            "{{\"version\":{},\"backends\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"csv\",\"tsv\"],\"gui\":{}}}",
             json_quote(VERSION),
             items.join(","),
             json_quote(gui_status)
@@ -1879,7 +2054,7 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
         }
     }
     println!(
-        "  [builtin] {:14} json, jsonl (ndjson), yaml, toml, csv, tsv",
+        "  [builtin] {:14} json, jsonl (ndjson), yaml, toml, ini, csv, tsv",
         "data"
     );
     println!("  [gui]     {:14} {gui_status}", "shrink-ui");
@@ -3538,6 +3713,80 @@ mod tests {
             vec!["diff", "--max-changes=0", "a.json", "b.json"],
             vec!["diff", "--max-changes=abc", "a.json", "b.json"],
             vec!["diff", "--json", "--format=text", "a.json", "b.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_query_subcommand_flags_and_rejects_conflicts() {
+        let q1 = parse_args(&svec(&["query", "package.version", "Cargo.toml"])).unwrap();
+        let CliAction::Query {
+            expr,
+            path,
+            format,
+            data_format,
+        } = q1
+        else {
+            panic!("expected Query action");
+        };
+        assert_eq!(expr, "package.version");
+        assert_eq!(path, PathBuf::from("Cargo.toml"));
+        assert_eq!(format, QueryOutputFormat::Json);
+        assert_eq!(data_format, DataFormatOptions::default());
+
+        // `-r` acts as `--raw` for `query` (while remaining `--recursive` for convert/shrink/info).
+        let q2 = parse_args(&svec(&["query", "-r", "package.version", "Cargo.toml"])).unwrap();
+        let CliAction::Query { format, .. } = q2 else {
+            panic!("expected Query action");
+        };
+        assert_eq!(format, QueryOutputFormat::Raw);
+
+        let q3 = parse_args(&svec(&[
+            "query",
+            "--format=yaml",
+            "--sort-keys",
+            "--indent=4",
+            "server",
+            "settings.ini",
+        ]))
+        .unwrap();
+        let CliAction::Query {
+            format,
+            data_format,
+            ..
+        } = q3
+        else {
+            panic!("expected Query action");
+        };
+        assert_eq!(format, QueryOutputFormat::Yaml);
+        assert!(data_format.sort_keys);
+        assert_eq!(data_format.indent, Some(4));
+
+        assert!(matches!(
+            parse_args(&svec(&["query", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Query)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "query"])).unwrap(),
+            CliAction::Help(HelpTopic::Query)
+        ));
+
+        for bad in [
+            vec!["query"],
+            vec!["query", "only_expr"],
+            vec!["query", "a", "b.json", "extra.json"],
+            vec!["query", "--format=xml", "a", "b.json"],
+            vec!["query", "--format=text", "a", "b.json"],
+            vec!["query", "-r", "--format=json", "a", "b.json"],
+            vec!["query", "--raw", "--format=yaml", "a", "b.json"],
+            vec!["query", "--json", "--raw", "a", "b.json"],
+            vec!["query", "--json", "--format=yaml", "a", "b.json"],
+            vec!["query", "--raw=1", "a", "b.json"],
+            vec!["query", "--compact", "--indent=2", "a", "b.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),
