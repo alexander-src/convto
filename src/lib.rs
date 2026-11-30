@@ -45,6 +45,7 @@ pub mod data;
 pub mod desktop;
 pub mod detect;
 pub mod diff;
+pub mod flatten;
 pub mod fmt_cmd;
 pub mod format;
 pub mod gui;

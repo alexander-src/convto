@@ -5,6 +5,7 @@ use convto::data::{
     parse_jsonl, parse_toml, parse_xml, parse_yaml, sort_value_keys, DataFormatOptions, Value,
 };
 use convto::diff::diff_values;
+use convto::flatten::{flatten_value, unflatten_value};
 use convto::fmt_cmd::unified_line_diff;
 use convto::format::{sniff_magic, Format};
 use convto::info::{
@@ -822,6 +823,21 @@ fn fuzz_structured_roundtrip_invariants() {
                 ..Default::default()
             },
         );
+        // Arbitrary random trees never panic in flatten / unflatten, and collision-free
+        // delimiter round-trips preserve nested object/array structures faithfully.
+        if let Ok(flat) = flatten_value(&a, "\x1f", true) {
+            if let Ok(rebuilt) = unflatten_value(&flat, "\x1f", false) {
+                if !matches!(a, Value::Array(ref items) if items.is_empty()) {
+                    assert!(
+                        diff_values(&a, &rebuilt, None).equal,
+                        "flatten/unflatten round-trip mismatch"
+                    );
+                }
+            }
+        }
+        let _ = flatten_value(&a, ".", false);
+        let _ = unflatten_value(&a, ".", false);
+        let _ = unflatten_value(&a, ".", true);
         let ja = emit_json(&a);
         let jb = emit_json(&b);
         let _ = unified_line_diff(Path::new("fuzz.json"), &ja, &jb);

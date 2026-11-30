@@ -23,6 +23,12 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .B convto merge
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
 .br
+.B convto flatten
+[\fB\-\-delimiter\fR \fISTR\fR] [\fB\-\-preserve\-empty\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
+.br
+.B convto unflatten
+[\fB\-\-delimiter\fR \fISTR\fR] [\fB\-\-no\-arrays\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
+.br
 .B convto fmt
 [\fB\-i\fR|\fB\-\-in\-place\fR|\fB\-\-write\fR|\fB\-\-check\fR|\fB\-\-diff\fR|\fB\-\-stdout\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-r\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
 .br
@@ -106,6 +112,22 @@ formats (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR
 left\-to\-right with overlay keys winning, while arrays follow
 \fB\-\-array\-strategy\fR (\fBreplace\fR, \fBappend\fR, or \fBunique\fR).
 Writes atomically to \fB\-o\fR/\fB\-\-out\fR or prints to standard output.
+.TP
+.B flatten \fIPATH\fR|\fB\-\fR
+Flatten a nested structured data file (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR,
+\fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR, \fBcsv\fR, or
+\fBtsv\fR) or standard input (\fB\-\fR) into a single flat key\-value object
+using deterministic delimited paths (for example \fBserver.ports.0\fR and
+\fBdb.host\fR). Emits \fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBenv\fR,
+\fBini\fR, or \fBkey,value\fR rows for \fBcsv\fR/\fBtsv\fR to stdout or
+atomically to \fB\-o\fR/\fB\-\-out\fR.
+.TP
+.B unflatten \fIPATH\fR|\fB\-\fR
+Reconstruct nested objects and arrays from flat delimited key\-value pairs (or
+\fBkey,value\fR CSV/TSV rows) read from a file or standard input (\fB\-\fR).
+Enforces structural conflict checks and a maximum array index guard
+(\fB10000\fR; pass \fB\-\-no\-arrays\fR to treat numeric segments as object
+keys).
 .TP
 .B fmt \fIPATH\fR...
 Canonically format structured data files (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR,
@@ -391,6 +413,18 @@ Control how \fBconvto merge\fR combines arrays at matching paths: \fBreplace\fR
 (default), \fBappend\fR, or \fBunique\fR (semantic deduplication in first\-seen
 order).
 .TP
+.B \-\-delimiter \fISTR\fR
+Key path delimiter for \fBconvto flatten\fR and \fBconvto unflatten\fR (default
+\fB.\fR; must not be empty).
+.TP
+.B \-\-preserve\-empty
+In \fBconvto flatten\fR, preserve empty objects (\fB{{}}\fR) and empty arrays
+(\fB[]\fR) in the flat key\-value map instead of omitting them.
+.TP
+.B \-\-no\-arrays
+In \fBconvto unflatten\fR, treat numeric path segments as object keys rather
+than array indices.
+.TP
 .B \-\-from \fIFMT\fR
 Force the structured data parser format in \fBconvto query\fR,
 \fBconvto validate\fR, \fBconvto merge\fR, \fBconvto fmt\fR, \fBconvto stats\fR,
@@ -520,6 +554,14 @@ Deep\-merge YAML, TOML, and ENV overlays into a single sorted JSON file:
 convto merge \-\-array\-strategy unique \-\-sort\-keys base.yaml prod.toml local.env \-o merged.json
 .EE
 .TP
+Flatten nested configs to JSON, ENV, or CSV key,value rows and reconstruct with unflatten:
+.EX
+convto flatten \-\-delimiter _ \-\-format env config.yaml
+convto flatten \-\-format csv \-\-sort\-keys config.json \-o flat.csv
+convto flatten \-\-preserve\-empty config.json | convto unflatten \-
+convto unflatten \-\-no\-arrays flat_ids.json \-o nested.yaml
+.EE
+.TP
 Check canonical formatting in CI, summarize tabular stats, or infer a Draft 2020\-12 JSON Schema:
 .EX
 convto fmt \-\-check \-r \-\-sort\-keys ./configs
@@ -610,6 +652,9 @@ mod tests {
             "\\-\\-from",
             "\\-\\-schema",
             "\\-\\-array\\-strategy",
+            "\\-\\-delimiter",
+            "\\-\\-preserve\\-empty",
+            "\\-\\-no\\-arrays",
             "\\-\\-out",
             "\\-\\-check",
             "\\-\\-diff",
@@ -620,6 +665,8 @@ mod tests {
             "convto diff",
             "convto query",
             "convto merge",
+            "convto flatten",
+            "convto unflatten",
             "convto fmt",
             "convto stats",
             "convto schema",
