@@ -69,13 +69,14 @@ pub fn sort_value_keys(val: &mut Value) {
     }
 }
 
-/// Parse structured data text in any `Family::Data` format (`json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`).
+/// Parse structured data text in any `Family::Data` format (`json`, `jsonl`, `yaml`, `toml`, `ini`, `csv`, `tsv`).
 pub fn parse_data(input: &str, from: Format) -> Result<Value, String> {
     match from {
         Format::Json => parse_json(input),
         Format::Jsonl => parse_jsonl(input),
         Format::Yaml => parse_yaml(input),
         Format::Toml => parse_toml(input),
+        Format::Ini => parse_ini(input),
         Format::Csv => parse_delimited(input, ','),
         Format::Tsv => parse_delimited(input, '\t'),
         _ => Err(format!("Unsupported structured data input format: {from}")),
@@ -200,6 +201,13 @@ fn write_value_for_format(
         }
         Format::Toml => {
             write_toml_root(val, opts.compact, out)?;
+            if !out.ends_with_byte(b'\n') {
+                out.buf_mut().push('\n');
+            }
+            Ok(())
+        }
+        Format::Ini => {
+            write_ini_root(val, opts.compact, out)?;
             if !out.ends_with_byte(b'\n') {
                 out.buf_mut().push('\n');
             }
@@ -2635,6 +2643,308 @@ fn write_toml_inline_val(val: &Value, compact: bool, out: &mut String) -> Result
 }
 
 // ============================================================================
+// INI
+// ============================================================================
+
+fn strip_ini_section_tail(line: &str) -> Result<&str, String> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b']' && !in_single && !in_double {
+            let rest = line[i + 1..].trim();
+            if !rest.is_empty() && !rest.starts_with(';') && !rest.starts_with('#') {
+                return Err(format!("unexpected trailing text '{rest}' after ']'"));
+            }
+            return Ok(&line[1..i]);
+        }
+    }
+    Err("unterminated '[section]' header".to_string())
+}
+
+fn strip_ini_value_comment(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with(';')
+        || trimmed.starts_with("# ")
+        || trimmed.starts_with("#\t")
+        || trimmed == "#"
+    {
+        return "";
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if (b == b';' || b == b'#')
+            && !in_single
+            && !in_double
+            && i > 0
+            && matches!(bytes[i - 1], b' ' | b'\t')
+        {
+            return trimmed[..i].trim_end();
+        }
+    }
+    trimmed.trim_end()
+}
+
+fn parse_ini_number(t: &str) -> Option<Value> {
+    let bytes = t.as_bytes();
+    let &first = bytes.first()?;
+    if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') {
+        return None;
+    }
+    let unsigned = t
+        .strip_prefix('-')
+        .or_else(|| t.strip_prefix('+'))
+        .unwrap_or(t);
+    let has_leading_zero_int =
+        unsigned.len() > 1 && unsigned.starts_with('0') && unsigned.as_bytes()[1].is_ascii_digit();
+    if !has_leading_zero_int {
+        if let Ok(i) = t.parse::<i64>() {
+            return Some(Value::Int(i));
+        }
+    }
+    if (t.contains('.') || t.contains('e') || t.contains('E'))
+        && !t.starts_with("0x")
+        && !t.starts_with("0X")
+        && !has_leading_zero_int
+    {
+        if let Ok(f) = t.parse::<f64>() {
+            if f.is_finite() {
+                return Some(Value::Float(f));
+            }
+        }
+    }
+    None
+}
+
+fn parse_ini_key(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("empty key before '='".to_string());
+    }
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        let Value::Str(s) = parse_json(t)? else {
+            return Err("invalid quoted key".to_string());
+        };
+        return Ok(s);
+    }
+    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        return Ok(t[1..t.len() - 1].replace("''", "'"));
+    }
+    Ok(t.to_string())
+}
+
+fn parse_ini_scalar(raw: &str) -> Result<Value, String> {
+    let t = strip_ini_value_comment(raw);
+    if t.is_empty() {
+        return Ok(Value::Str(String::new()));
+    }
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        return parse_json(t);
+    }
+    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        return Ok(Value::Str(t[1..t.len() - 1].replace("''", "'")));
+    }
+    match t {
+        "true" | "True" | "TRUE" => Ok(Value::Bool(true)),
+        "false" | "False" | "FALSE" => Ok(Value::Bool(false)),
+        "null" | "Null" | "NULL" => Ok(Value::Null),
+        _ => {
+            if let Some(num) = parse_ini_number(t) {
+                return Ok(num);
+            }
+            Ok(Value::Str(t.to_string()))
+        }
+    }
+}
+
+/// Parse an INI document (`[section]`, nested `[a.b]` sections, root keys, `;`/`#` comments,
+/// quoted values, and typed scalars) into a `Value::Object`.
+pub fn parse_ini(input: &str) -> Result<Value, String> {
+    let text = input.trim_start_matches('\u{feff}');
+    let mut root: Vec<(String, Value)> = Vec::new();
+    let mut current_path: Vec<String> = Vec::new();
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header =
+                strip_ini_section_tail(trimmed).map_err(|e| format!("INI line {lineno}: {e}"))?;
+            let path = parse_toml_key_path(header)
+                .map_err(|e| format!("INI line {lineno}: invalid section header ({e})"))?;
+            if path.len() > MAX_NESTING_DEPTH {
+                return Err(format!(
+                    "INI line {lineno}: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+                ));
+            }
+            ensure_table(&mut root, &path).map_err(|e| format!("INI line {lineno}: {e}"))?;
+            current_path = path;
+            continue;
+        }
+        let eq = find_toml_eq(trimmed)
+            .ok_or_else(|| format!("INI line {lineno}: expected 'key = value' or '[section]'"))?;
+        let key = parse_ini_key(&trimmed[..eq]).map_err(|e| format!("INI line {lineno}: {e}"))?;
+        let val =
+            parse_ini_scalar(&trimmed[eq + 1..]).map_err(|e| format!("INI line {lineno}: {e}"))?;
+        let target = resolve_current_table(&mut root, &current_path, false)
+            .map_err(|e| format!("INI line {lineno}: {e}"))?;
+        set_key(target, key, val);
+    }
+
+    Ok(Value::Object(root))
+}
+
+pub fn emit_ini(val: &Value) -> Result<String, String> {
+    emit_ini_with_options(val, &DataFormatOptions::default())
+}
+
+pub fn emit_ini_with_options(val: &Value, opts: &DataFormatOptions) -> Result<String, String> {
+    let mut out = OutBuf::in_memory();
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        write_ini_root(&sorted, opts.compact, &mut out)?;
+    } else {
+        write_ini_root(val, opts.compact, &mut out)?;
+    }
+    if !out.ends_with_byte(b'\n') {
+        out.buf_mut().push('\n');
+    }
+    Ok(out.into_string())
+}
+
+fn write_ini_root(val: &Value, compact: bool, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let Value::Object(entries) = val else {
+        return Err("INI output requires an object/table root".to_string());
+    };
+    let mut path: Vec<&str> = Vec::new();
+    write_ini_table(&mut path, entries, compact, out)
+}
+
+fn write_ini_table<'a>(
+    path: &mut Vec<&'a str>,
+    entries: &'a [(String, Value)],
+    compact: bool,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    // Pass 1: non-object entries in the current section.
+    for (k, v) in entries {
+        if matches!(v, Value::Object(_)) {
+            continue;
+        }
+        write_ini_key(k, out.buf_mut());
+        out.buf_mut().push_str(if compact { "=" } else { " = " });
+        write_ini_val(v, out.buf_mut())?;
+        out.buf_mut().push('\n');
+        out.maybe_flush();
+    }
+    // Pass 2: nested `[section]` tables.
+    for (k, v) in entries {
+        if let Value::Object(sub) = v {
+            path.push(k.as_str());
+            if !compact && !out.is_empty() && !out.ends_with_double_newline() {
+                out.buf_mut().push('\n');
+            }
+            out.buf_mut().push('[');
+            write_toml_path(path, out.buf_mut());
+            out.buf_mut().push_str("]\n");
+            write_ini_table(path, sub, compact, out)?;
+            path.pop();
+            out.maybe_flush();
+        }
+    }
+    Ok(())
+}
+
+fn write_ini_key(k: &str, out: &mut String) {
+    let safe_bare = !k.is_empty()
+        && !k.starts_with([' ', '\t', '[', ';', '#', '"', '\''])
+        && !k.ends_with([' ', '\t'])
+        && !k.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'=');
+    if safe_bare {
+        out.push_str(k);
+    } else {
+        write_json_str(k, out);
+    }
+}
+
+fn write_ini_val(val: &Value, out: &mut String) -> Result<(), String> {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(i) => push_i64(out, *i),
+        Value::Float(f) => {
+            if !f.is_finite() {
+                out.push_str("null");
+            } else {
+                push_f64_with_decimal(out, *f);
+            }
+        }
+        Value::Str(s) => write_ini_str(s, out),
+        Value::Array(_) => {
+            let compact = emit_json_compact(val);
+            write_ini_str(&compact, out);
+        }
+        Value::Object(_) => {
+            return Err("INI does not support inline nested objects as scalar values".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn write_ini_str(s: &str, out: &mut String) {
+    let needs_quote = s.is_empty()
+        || s.starts_with([' ', '\t', '"', '\'', ';', '#'])
+        || s.ends_with([' ', '\t'])
+        || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || s.contains(" ;")
+        || s.contains("\t;")
+        || s.contains(" #")
+        || s.contains("\t#")
+        || matches!(
+            s,
+            "true" | "True" | "TRUE" | "false" | "False" | "FALSE" | "null" | "Null" | "NULL"
+        )
+        || parse_ini_number(s).is_some();
+    if needs_quote {
+        write_json_str(s, out);
+    } else {
+        out.push_str(s);
+    }
+}
+
+// ============================================================================
 // CSV / TSV (RFC 4180)
 // ============================================================================
 
@@ -4506,5 +4816,115 @@ items:
                 emit_json_with_options(&parsed_jsonl, &opts)
             );
         }
+    }
+
+    #[test]
+    fn ini_parse_emit_roundtrip_comments_nested_sections_and_errors() {
+        let ini = "\u{feff}\
+; leading semicolon comment
+# leading hash comment
+app = convto ; inline comment
+color = #ff00aa
+zip = 01234
+empty =
+
+[server]
+host = 127.0.0.1 # local host
+port = 8080
+ratio = 0.75
+enabled = true
+disabled = false
+unset = null
+quoted = \"hello ; # world\\nline2\"
+single = 'it''s ok'
+
+[server.tls]
+cert = /etc/ssl/cert.pem
+
+[\"a.b\"]
+key = value
+";
+        let parsed = parse_ini(ini).unwrap();
+        let expected = obj(vec![
+            ("app", Value::Str("convto".into())),
+            ("color", Value::Str("#ff00aa".into())),
+            ("zip", Value::Str("01234".into())),
+            ("empty", Value::Str(String::new())),
+            (
+                "server",
+                obj(vec![
+                    ("host", Value::Str("127.0.0.1".into())),
+                    ("port", Value::Int(8080)),
+                    ("ratio", Value::Float(0.75)),
+                    ("enabled", Value::Bool(true)),
+                    ("disabled", Value::Bool(false)),
+                    ("unset", Value::Null),
+                    ("quoted", Value::Str("hello ; # world\nline2".into())),
+                    ("single", Value::Str("it's ok".into())),
+                    (
+                        "tls",
+                        obj(vec![("cert", Value::Str("/etc/ssl/cert.pem".into()))]),
+                    ),
+                ]),
+            ),
+            ("a.b", obj(vec![("key", Value::Str("value".into()))])),
+        ]);
+        assert_eq!(parsed, expected);
+
+        // INI -> JSON -> INI and INI -> YAML -> INI round-trip losslessly.
+        let as_json = convert_data(ini, Format::Ini, Format::Json).unwrap();
+        let back_ini = convert_data(&as_json, Format::Json, Format::Ini).unwrap();
+        assert_eq!(parse_ini(&back_ini).unwrap(), expected);
+
+        let as_yaml = convert_data(ini, Format::Ini, Format::Yaml).unwrap();
+        let yaml_ini = convert_data(&as_yaml, Format::Yaml, Format::Ini).unwrap();
+        assert_eq!(parse_ini(&yaml_ini).unwrap(), expected);
+
+        // --sort-keys and --compact sort root keys and sections cleanly.
+        let sorted_opts = DataFormatOptions {
+            compact: false,
+            sort_keys: true,
+            indent: None,
+        };
+        let ini_sorted = convert_data_with_options(
+            r#"{"z":1,"a":2,"s2":{"y":2,"x":1},"s1":{"b":2,"a":1}}"#,
+            Format::Json,
+            Format::Ini,
+            &sorted_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            ini_sorted,
+            "a = 2\nz = 1\n\n[s1]\na = 1\nb = 2\n\n[s2]\nx = 1\ny = 2\n"
+        );
+        let compact_opts = DataFormatOptions {
+            compact: true,
+            sort_keys: true,
+            indent: None,
+        };
+        let ini_compact = convert_data_with_options(
+            r#"{"z":1,"a":2,"s1":{"b":2,"a":1}}"#,
+            Format::Json,
+            Format::Ini,
+            &compact_opts,
+        )
+        .unwrap();
+        assert_eq!(ini_compact, "a=2\nz=1\n[s1]\na=1\nb=2\n");
+
+        // Reject malformed INI inputs with 1-based line numbers and enforce depth guard.
+        for bad in [
+            "[]\n",
+            "[unclosed\n",
+            "[sec] trailing\n",
+            "[a..b]\n",
+            "missing_equals\n",
+            "= no_key\n",
+        ] {
+            let err = parse_ini(bad).unwrap_err();
+            assert!(err.contains("INI line 1:"), "bad={bad:?} err={err}");
+        }
+        let deep_sec = format!("[{}]\nk = 1\n", vec!["a"; 140].join("."));
+        assert!(parse_ini(&deep_sec).unwrap_err().contains("nesting depth"));
+        assert!(emit_ini(&Value::Array(vec![Value::Int(1)])).is_err());
     }
 }

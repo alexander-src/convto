@@ -1,15 +1,16 @@
 use convto::data::{
-    convert_data, convert_data_with_options, emit_delimited, emit_json, emit_json_with_options,
-    emit_jsonl, emit_jsonl_with_options, emit_toml, emit_toml_with_options, emit_yaml,
-    emit_yaml_with_options, parse_delimited, parse_json, parse_jsonl, parse_toml, parse_yaml,
-    sort_value_keys, DataFormatOptions, Value,
+    convert_data, convert_data_with_options, emit_delimited, emit_ini, emit_json,
+    emit_json_with_options, emit_jsonl, emit_jsonl_with_options, emit_toml, emit_toml_with_options,
+    emit_yaml, emit_yaml_with_options, parse_delimited, parse_ini, parse_json, parse_jsonl,
+    parse_toml, parse_yaml, sort_value_keys, DataFormatOptions, Value,
 };
 use convto::diff::diff_values;
 use convto::format::{sniff_magic, Format};
 use convto::info::{
-    probe_audio_header, probe_font_info, probe_gzip_info, probe_image_dimensions, probe_jpeg_exif,
-    probe_jsonl_info, probe_mp4_info, probe_pdf_info, probe_zip_info,
+    probe_audio_header, probe_font_info, probe_gzip_info, probe_image_dimensions, probe_ini_info,
+    probe_jpeg_exif, probe_jsonl_info, probe_mp4_info, probe_pdf_info, probe_zip_info,
 };
+use convto::query::{eval_query, parse_query_path};
 
 struct Xorshift64(u64);
 
@@ -147,19 +148,24 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         Format::Jsonl,
         Format::Yaml,
         Format::Toml,
+        Format::Ini,
         Format::Csv,
         Format::Tsv,
     ];
 
-    // 1. 1,500 adversarial syntax-soup strings across every data parser and convert_data.
+    // 1. 1,500 adversarial syntax-soup strings across every data parser, query parser, and convert_data.
     for _ in 0..1_500 {
         let input = gen_adversarial_text(&mut rng, 28);
         let _ = parse_json(&input);
         let _ = parse_jsonl(&input);
         let _ = parse_yaml(&input);
         let _ = parse_toml(&input);
+        let _ = parse_ini(&input);
         let _ = parse_delimited(&input, ',');
         let _ = parse_delimited(&input, '\t');
+        if let Ok(qp) = parse_query_path(&input) {
+            let _ = eval_query(&Value::Object(Vec::new()), &qp);
+        }
 
         let src_fmt = formats[rng.gen_range(formats.len())];
         let dst_fmt = formats[rng.gen_range(formats.len())];
@@ -173,8 +179,10 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         let _ = parse_jsonl(&input);
         let _ = parse_yaml(&input);
         let _ = parse_toml(&input);
+        let _ = parse_ini(&input);
         let _ = parse_delimited(&input, ',');
         let _ = parse_delimited(&input, '\t');
+        let _ = parse_query_path(&input);
     }
 
     // 3. Adversarial deep-nesting bombs across JSON, JSONL, YAML (block + flow), and TOML.
@@ -210,6 +218,9 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
 
         let toml_dotted = format!("{} = 1\n", vec!["k"; depth].join("."));
         assert!(parse_toml(&toml_dotted).is_err());
+
+        let ini_dotted = format!("[{}]\nk = 1\n", vec!["s"; depth].join("."));
+        assert!(parse_ini(&ini_dotted).is_err());
     }
 }
 
@@ -267,6 +278,7 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_audio_header(&buf, buf.len() as u64, None);
         let _ = probe_pdf_info(&buf);
         let _ = probe_jsonl_info(&buf);
+        let _ = probe_ini_info(&buf);
         let _ = probe_zip_info(&buf);
         let _ = probe_gzip_info(&buf);
         let _ = probe_mp4_info(&buf);
@@ -306,6 +318,7 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_audio_header(&buf, buf.len() as u64, Some(Format::Mp3));
         let _ = probe_pdf_info(&buf);
         let _ = probe_jsonl_info(&buf);
+        let _ = probe_ini_info(&buf);
         let _ = probe_zip_info(&buf);
         let _ = probe_gzip_info(&buf);
         let _ = probe_mp4_info(&buf);
@@ -545,5 +558,33 @@ fn fuzz_structured_roundtrip_invariants() {
         let ba = diff_values(&b, &a, None);
         assert_eq!(ab.equal, ba.equal);
         assert_eq!(ab.total_changes, ba.total_changes);
+    }
+
+    // 5. 100 random scalar+section INI objects round-trip losslessly through emit_ini/parse_ini.
+    for _ in 0..100 {
+        let sec_entries = vec![
+            (
+                "label".to_string(),
+                Value::Str(gen_safe_string(&mut rng, true)),
+            ),
+            ("flag".to_string(), Value::Null),
+        ];
+        let root_entries = vec![
+            (
+                "root_str".to_string(),
+                Value::Str(gen_safe_string(&mut rng, true)),
+            ),
+            (
+                "root_int".to_string(),
+                Value::Int((rng.next_u64() as i64) % 10_000),
+            ),
+            ("root_bool".to_string(), Value::Bool(rng.gen_bool())),
+            ("section".to_string(), Value::Object(sec_entries)),
+        ];
+        let obj = Value::Object(root_entries);
+        let encoded = emit_ini(&obj).unwrap();
+        let decoded = parse_ini(&encoded)
+            .unwrap_or_else(|e| panic!("INI roundtrip parse failed: {e}\n{encoded}"));
+        assert_eq!(decoded, obj, "INI roundtrip mismatch:\n{encoded}");
     }
 }

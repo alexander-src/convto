@@ -348,6 +348,7 @@ pub const MENU_GROUPS: &[MenuGroup] = &[
             "text/x-yaml",
             "application/toml",
             "text/x-toml",
+            "text/x-ini",
             "text/csv",
             "text/tab-separated-values",
         ],
@@ -374,6 +375,12 @@ pub const MENU_GROUPS: &[MenuGroup] = &[
                 id: "toml",
                 label: "TOML (.toml)",
                 target: Format::Toml,
+                icon: "text-plain",
+            },
+            ActionSpec {
+                id: "ini",
+                label: "INI (.ini)",
+                target: Format::Ini,
                 icon: "text-plain",
             },
             ActionSpec {
@@ -684,8 +691,8 @@ GROUPS = {{
         [("png", "PNG Images (.png)"), ("jpg", "JPEG Images (.jpg)"), ("webp", "WebP Images (.webp)"), ("txt", "Plain Text (.txt)")],
     ),
     "data": (
-        {{"json", "jsonl", "ndjson", "yaml", "yml", "toml", "csv", "tsv"}},
-        [("json", "JSON (.json)"), ("jsonl", "JSONL (.jsonl)"), ("yaml", "YAML (.yaml)"), ("toml", "TOML (.toml)"), ("csv", "CSV (.csv)"), ("tsv", "TSV (.tsv)")],
+        {{"json", "jsonl", "ndjson", "yaml", "yml", "toml", "ini", "csv", "tsv"}},
+        [("json", "JSON (.json)"), ("jsonl", "JSONL (.jsonl)"), ("yaml", "YAML (.yaml)"), ("toml", "TOML (.toml)"), ("ini", "INI (.ini)"), ("csv", "CSV (.csv)"), ("tsv", "TSV (.tsv)")],
     ),
     "archive": (
         {{"zip", "tar", "tar.gz", "tgz", "tar.zst", "tzst", "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "7z", "rar"}},
@@ -1107,7 +1114,7 @@ fn thunar_patterns_for(family: Family) -> &'static str {
         Family::Audio => "*.mp3;*.wav;*.wave;*.flac;*.ogg;*.oga;*.opus;*.m4a;*.aac;*.wma;*.aif;*.aiff;*.mka",
         Family::Video => "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.flv;*.wmv;*.m4v;*.mpg;*.mpeg;*.3gp",
         Family::Pdf => "*.pdf",
-        Family::Data => "*.json;*.jsonl;*.ndjson;*.yaml;*.yml;*.toml;*.csv;*.tsv",
+        Family::Data => "*.json;*.jsonl;*.ndjson;*.yaml;*.yml;*.toml;*.ini;*.csv;*.tsv",
         Family::Archive => "*.zip;*.tar;*.tar.gz;*.tgz;*.tar.zst;*.tzst;*.tar.xz;*.txz;*.tar.bz2;*.tbz2;*.tbz;*.7z;*.rar",
         Family::Document => "*.md;*.markdown;*.html;*.htm;*.docx;*.odt;*.epub;*.rtf;*.txt",
     }

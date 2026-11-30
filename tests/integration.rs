@@ -655,9 +655,8 @@ fn cli_json_output_across_convert_targets_formats_and_doctor() {
     let doctor_out = String::from_utf8(doctor.stdout).unwrap();
     assert!(doctor_out.trim().starts_with('{'));
     assert!(doctor_out.contains("\"backends\":["));
-    assert!(
-        doctor_out.contains("\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"csv\",\"tsv\"]")
-    );
+    assert!(doctor_out
+        .contains("\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"csv\",\"tsv\"]"));
 
     // 2. formats --json
     let formats = Command::new(bin)
@@ -3057,6 +3056,256 @@ fn cli_semantic_diff_and_container_font_info_probes() {
         ("zsh", ["diff", "--format", "--max-changes"]),
         ("fish", ["diff", "-l format", "-l max-changes"]),
         ("powershell", ["diff", "--format", "--max-changes"]),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}
+
+#[test]
+fn cli_ini_format_info_diff_and_query_across_all_data_formats() {
+    let dir = TempWorkDir::new("cli_ini_query");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. INI <-> JSON/YAML/TOML conversion + `convto diff` + `convto info` on `.ini`.
+    let ini_path = dir.path().join("settings.ini");
+    fs::write(
+        &ini_path,
+        "; app settings\napp = convto\n\n[server]\nhost = 127.0.0.1\nport = 8080\n\n[server.tls]\nenabled = true\n",
+    )
+    .unwrap();
+
+    let ini_to_json = Command::new(bin)
+        .args(["--sort-keys", "json"])
+        .arg(&ini_path)
+        .output()
+        .unwrap();
+    assert!(
+        ini_to_json.status.success(),
+        "ini->json stderr: {}",
+        String::from_utf8_lossy(&ini_to_json.stderr)
+    );
+    let json_path = dir.path().join("settings.json");
+    assert!(json_path.exists());
+
+    // Cross-format semantic diff between INI and converted JSON -> exit 0!
+    let diff_eq = Command::new(bin)
+        .args(["diff"])
+        .arg(&ini_path)
+        .arg(&json_path)
+        .output()
+        .unwrap();
+    assert_eq!(diff_eq.status.code(), Some(0));
+
+    // `convto info` on `.ini` reports section count, key count, and section names.
+    let info_json = Command::new(bin)
+        .args(["info", "--json"])
+        .arg(&ini_path)
+        .output()
+        .unwrap();
+    assert!(info_json.status.success());
+    let convto::data::Value::Object(info_obj) =
+        convto::data::parse_json(&String::from_utf8(info_json.stdout).unwrap()).unwrap()
+    else {
+        panic!("expected info JSON object");
+    };
+    let get = |obj: &[(String, convto::data::Value)], k: &str| {
+        obj.iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("missing key '{k}' in {obj:?}"))
+    };
+    assert_eq!(
+        get(&info_obj, "detected_format"),
+        convto::data::Value::Str("ini".into())
+    );
+    assert_eq!(get(&info_obj, "ini_sections"), convto::data::Value::Int(2));
+    assert_eq!(get(&info_obj, "ini_keys"), convto::data::Value::Int(4));
+    assert_eq!(
+        get(&info_obj, "ini_section_names"),
+        convto::data::Value::Array(vec![
+            convto::data::Value::Str("server".into()),
+            convto::data::Value::Str("server.tls".into()),
+        ])
+    );
+
+    let info_human = Command::new(bin)
+        .args(["info"])
+        .arg(&ini_path)
+        .output()
+        .unwrap();
+    assert!(info_human.status.success());
+    let human = String::from_utf8(info_human.stdout).unwrap();
+    assert!(human.contains("format:     ini (data)"), "{human}");
+    assert!(human.contains("ini:        2 sections, 4 keys"), "{human}");
+    assert!(human.contains("sections:   server, server.tls"), "{human}");
+
+    // 2. `convto query` across ALL 7 structured data formats!
+    // 2a. TOML: query the repo's real Cargo.toml with `-r` raw flag!
+    let cargo_toml = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let q_toml = Command::new(bin)
+        .args(["query", "-r", "package.version"])
+        .arg(&cargo_toml)
+        .output()
+        .unwrap();
+    assert_eq!(q_toml.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(q_toml.stdout).unwrap().trim(),
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // 2b. INI: query nested section with `--format yaml --sort-keys`.
+    let q_ini = Command::new(bin)
+        .args(["query", "--format", "yaml", "--sort-keys", "server"])
+        .arg(&ini_path)
+        .output()
+        .unwrap();
+    assert_eq!(q_ini.status.code(), Some(0));
+    let q_ini_out = String::from_utf8(q_ini.stdout).unwrap();
+    assert!(q_ini_out.contains("host: 127.0.0.1"), "{q_ini_out}");
+    assert!(q_ini_out.contains("port: 8080"), "{q_ini_out}");
+
+    // 2c. JSON: wildcard projection with `-r`, quoted key, and `--compact --sort-keys`.
+    let data_json = dir.path().join("data.json");
+    fs::write(
+        &data_json,
+        r#"{"weird.key": 42, "items": [{"id": 1, "name": "alice"}, {"id": 2, "name": "bob"}]}"#,
+    )
+    .unwrap();
+
+    let q_wc = Command::new(bin)
+        .args(["query", "-r", "items[*].name"])
+        .arg(&data_json)
+        .output()
+        .unwrap();
+    assert_eq!(q_wc.status.code(), Some(0));
+    assert_eq!(String::from_utf8(q_wc.stdout).unwrap(), "alice\nbob\n");
+
+    let q_quoted = Command::new(bin)
+        .args(["query", "-r", r#"$["weird.key"]"#])
+        .arg(&data_json)
+        .output()
+        .unwrap();
+    assert_eq!(q_quoted.status.code(), Some(0));
+    assert_eq!(String::from_utf8(q_quoted.stdout).unwrap(), "42\n");
+
+    let q_jsonl = Command::new(bin)
+        .args(["query", "--format=jsonl", "--sort-keys", "items"])
+        .arg(&data_json)
+        .output()
+        .unwrap();
+    assert_eq!(q_jsonl.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(q_jsonl.stdout).unwrap(),
+        "{\"id\":1,\"name\":\"alice\"}\n{\"id\":2,\"name\":\"bob\"}\n"
+    );
+
+    // 2d. JSONL: negative index `[-1].user`.
+    let jsonl_path = dir.path().join("events.jsonl");
+    fs::write(&jsonl_path, "{\"user\":\"first\"}\n{\"user\":\"last\"}\n").unwrap();
+    let q_neg = Command::new(bin)
+        .args(["query", "--raw", "$[-1].user"])
+        .arg(&jsonl_path)
+        .output()
+        .unwrap();
+    assert_eq!(q_neg.status.code(), Some(0));
+    assert_eq!(String::from_utf8(q_neg.stdout).unwrap(), "last\n");
+
+    // 2e. YAML, CSV, and TSV queries.
+    let yaml_path = dir.path().join("cfg.yaml");
+    fs::write(&yaml_path, "env: prod\nports:\n  - 80\n  - 443\n").unwrap();
+    let q_yaml = Command::new(bin)
+        .args(["query", "-r", "ports[1]"])
+        .arg(&yaml_path)
+        .output()
+        .unwrap();
+    assert_eq!(q_yaml.status.code(), Some(0));
+    assert_eq!(String::from_utf8(q_yaml.stdout).unwrap(), "443\n");
+
+    let csv_path = dir.path().join("users.csv");
+    fs::write(&csv_path, "id,name\n1,Alice\n2,Bob\n").unwrap();
+    let q_csv = Command::new(bin)
+        .args(["query", "-r", "$[*].name"])
+        .arg(&csv_path)
+        .output()
+        .unwrap();
+    assert_eq!(q_csv.status.code(), Some(0));
+    assert_eq!(String::from_utf8(q_csv.stdout).unwrap(), "Alice\nBob\n");
+
+    let tsv_path = dir.path().join("users.tsv");
+    fs::write(&tsv_path, "id\tname\n1\tAlice\n2\tBob\n").unwrap();
+    let q_tsv = Command::new(bin)
+        .args(["query", "-r", "$[0].name"])
+        .arg(&tsv_path)
+        .output()
+        .unwrap();
+    assert_eq!(q_tsv.status.code(), Some(0));
+    assert_eq!(String::from_utf8(q_tsv.stdout).unwrap(), "Alice\n");
+
+    // 3. Exit codes: 1 on missing path, 2 on invalid syntax / bad flags / non-data file.
+    let q_missing = Command::new(bin)
+        .args(["query", "server.nonexistent"])
+        .arg(&ini_path)
+        .output()
+        .unwrap();
+    assert_eq!(q_missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&q_missing.stderr).contains("path not found"));
+
+    let png_path = dir.path().join("img.png");
+    fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+    for bad in [
+        vec![
+            "query".to_string(),
+            "items[".to_string(),
+            data_json.display().to_string(),
+        ],
+        vec![
+            "query".to_string(),
+            "--format=xml".to_string(),
+            "items".to_string(),
+            data_json.display().to_string(),
+        ],
+        vec![
+            "query".to_string(),
+            "-r".to_string(),
+            "--format=json".to_string(),
+            "items".to_string(),
+            data_json.display().to_string(),
+        ],
+        vec![
+            "query".to_string(),
+            "a".to_string(),
+            png_path.display().to_string(),
+        ],
+        vec![
+            "query".to_string(),
+            "a".to_string(),
+            dir.path().join("nope.json").display().to_string(),
+        ],
+    ] {
+        let out = Command::new(bin).args(&bad).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad:?}, got {:?}, stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. All 4 shells expose `query`, `ini`, and `--raw`.
+    for (shell, expected) in [
+        ("bash", ["query", "ini", "--raw"]),
+        ("zsh", ["query", "ini", "--raw"]),
+        ("fish", ["query", "ini", "-l raw"]),
+        ("powershell", ["query", "ini", "--raw"]),
     ] {
         let comp = Command::new(bin)
             .args(["completions", shell])

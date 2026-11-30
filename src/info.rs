@@ -12,6 +12,8 @@ const MAX_HEADER_PROBE_BYTES: usize = 256 * 1024;
 const MAX_PDF_STREAM_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JSONL_STREAM_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_JSONL_FIRST_KEYS: usize = 64;
+const MAX_INI_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_INI_SECTION_NAMES: usize = 64;
 const MAX_ZIP_EOCD_TAIL_BYTES: usize = 65_557;
 const MAX_ZIP_CD_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZIP_CD_ENTRIES: usize = 1_000_000;
@@ -45,6 +47,9 @@ pub struct FileInfo {
     pub jsonl_invalid_lines: Option<u64>,
     pub jsonl_types: Option<Vec<String>>,
     pub jsonl_keys: Option<Vec<String>>,
+    pub ini_sections: Option<usize>,
+    pub ini_keys: Option<usize>,
+    pub ini_section_names: Option<Vec<String>>,
     pub zip_entries: Option<u64>,
     pub zip_compressed_bytes: Option<u64>,
     pub zip_uncompressed_bytes: Option<u64>,
@@ -89,6 +94,14 @@ pub struct JsonlInfo {
     pub invalid_lines: u64,
     pub record_types: Vec<String>,
     pub first_record_keys: Vec<String>,
+}
+
+/// INI configuration metadata extracted without external tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IniInfo {
+    pub section_count: usize,
+    pub key_count: usize,
+    pub section_names: Vec<String>,
 }
 
 /// ZIP container metadata extracted from the End of Central Directory and Central Directory.
@@ -1741,6 +1754,55 @@ fn stream_probe_jsonl(path: &Path) -> Option<JsonlInfo> {
     Some(state.finish())
 }
 
+fn collect_ini_stats(
+    entries: &[(String, Value)],
+    prefix: &str,
+    section_count: &mut usize,
+    key_count: &mut usize,
+    section_names: &mut Vec<String>,
+) {
+    for (k, v) in entries {
+        if let Value::Object(sub) = v {
+            *section_count += 1;
+            let full = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            if section_names.len() < MAX_INI_SECTION_NAMES {
+                section_names.push(full.clone());
+            }
+            collect_ini_stats(sub, &full, section_count, key_count, section_names);
+        } else {
+            *key_count += 1;
+        }
+    }
+}
+
+/// Pure-Rust INI metadata probe extracting section count, key count, and section names.
+/// Returns `None` cleanly on invalid UTF-8 or malformed INI without panicking.
+pub fn probe_ini_info(bytes: &[u8]) -> Option<IniInfo> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let Value::Object(entries) = crate::data::parse_ini(text).ok()? else {
+        return None;
+    };
+    let mut section_count = 0usize;
+    let mut key_count = 0usize;
+    let mut section_names = Vec::new();
+    collect_ini_stats(
+        &entries,
+        "",
+        &mut section_count,
+        &mut key_count,
+        &mut section_names,
+    );
+    Some(IniInfo {
+        section_count,
+        key_count,
+        section_names,
+    })
+}
+
 // ============================================================================
 // Pure-Rust ZIP, GZIP, ISO BMFF (MP4/MOV/M4A), and Font Header Probes
 // ============================================================================
@@ -2834,6 +2896,26 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
             (None, None, None, None)
         };
 
+    let (ini_sections, ini_keys, ini_section_names) = if detected_format == Some(Format::Ini) {
+        let probed = if size_bytes <= prefix.len() as u64 {
+            probe_ini_info(prefix)
+        } else if size_bytes <= MAX_INI_SCAN_BYTES {
+            fs::read(path).ok().and_then(|buf| probe_ini_info(&buf))
+        } else {
+            None
+        };
+        match probed {
+            Some(i) => (
+                Some(i.section_count),
+                Some(i.key_count),
+                Some(i.section_names),
+            ),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+
     let (zip_entries, zip_compressed_bytes, zip_uncompressed_bytes, zip_compression_ratio) =
         if detected_format == Some(Format::Zip) || sniffed_format == Some(Format::Zip) {
             match probe_zip_file(path, size_bytes, prefix) {
@@ -2919,6 +3001,9 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         jsonl_invalid_lines,
         jsonl_types,
         jsonl_keys,
+        ini_sections,
+        ini_keys,
+        ini_section_names,
         zip_entries,
         zip_compressed_bytes,
         zip_uncompressed_bytes,
@@ -4215,5 +4300,53 @@ mod tests {
         let font_info = inspect_file(&woff2_path, &Backends::default()).unwrap();
         assert_eq!(font_info.font_format.as_deref(), Some("woff2"));
         assert_eq!(font_info.font_tables, Some(18));
+    }
+
+    #[test]
+    fn probes_ini_sections_keys_and_section_names() {
+        let dir = TempDir::new("ini_probe");
+        let ini_path = dir.path.join("settings.ini");
+        fs::write(
+            &ini_path,
+            "app = convto\n\n[server]\nhost = 127.0.0.1\nport = 8080\n\n[server.tls]\nenabled = true\n\n[empty]\n",
+        )
+        .unwrap();
+
+        let info = inspect_file(&ini_path, &Backends::default()).unwrap();
+        assert_eq!(info.detected_format, Some(Format::Ini));
+        assert_eq!(info.family, Some(Family::Data));
+        assert_eq!(info.ini_sections, Some(3));
+        assert_eq!(info.ini_keys, Some(4));
+        assert_eq!(
+            info.ini_section_names,
+            Some(vec![
+                "server".to_string(),
+                "server.tls".to_string(),
+                "empty".to_string(),
+            ])
+        );
+        assert!(info.valid_targets.contains(&Format::Json));
+        assert!(info.valid_targets.contains(&Format::Toml));
+        assert!(!info.valid_targets.contains(&Format::Ini));
+
+        // Large `.ini` (> 4 KiB) reads full file to count all sections and keys.
+        let mut big_ini = String::new();
+        for i in 0..120 {
+            big_ini.push_str(&format!("[sec_{i:03}]\nkey_a = val_{i}\nkey_b = {i}\n\n"));
+        }
+        assert!(big_ini.len() > INITIAL_HEADER_PROBE_BYTES);
+        let big_path = dir.path.join("big.ini");
+        fs::write(&big_path, &big_ini).unwrap();
+        let big_info = inspect_file(&big_path, &Backends::default()).unwrap();
+        assert_eq!(big_info.ini_sections, Some(120));
+        assert_eq!(big_info.ini_keys, Some(240));
+        assert_eq!(
+            big_info.ini_section_names.as_ref().map(Vec::len),
+            Some(MAX_INI_SECTION_NAMES)
+        );
+
+        // Invalid UTF-8 or malformed INI returns None cleanly.
+        assert_eq!(probe_ini_info(&[0xff, 0xfe]), None);
+        assert_eq!(probe_ini_info(b"[broken\n"), None);
     }
 }
