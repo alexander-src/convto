@@ -2,6 +2,22 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.4.0] - 2026-11-30
+
+### Added
+- Convert transform flags for images, video, audio, and GIFs (#17): `--resize <px>` (alias `--max-dim`), `--fps <rate>` (`0.1..=240`), `--audio-bitrate <rate>` (e.g. `128k`, `192k`, `320k`, `1M`), `--strip-metadata` (alias `--strip`), and `--keep-metadata`, propagated into ImageMagick (with `rsvg-convert` fallback for SVG to PNG) and `ffmpeg` filtergraphs and audio encoding.
+- Extended pure-Rust binary and text header probing in `convto info` without requiring `ffprobe` (#18): TIFF (little-endian and big-endian IFD0), ICO (max entry with `0 => 256`), QOI, PSD, Netpbm (`P1`..`P6` with comments), SVG (`width`/`height`/`viewBox`), AVIF/HEIC (`ispe` box scan), JPEG `APP1` EXIF presence and orientation (`1..=8`), WAV, FLAC `STREAMINFO`, Ogg Opus/Vorbis, MP3 (with ID3v2 synchsafe skip), and PDF version and page count.
+- Repeatable glob exclusions (`--exclude <glob>` supporting `*`, `?`, and `**` with directory subtree pruning), aggregate batch summaries (`--summary`, human and NDJSON), deterministic atomic JSON batch manifests (`--manifest <file>`), recursive `convto info -r`, and built-in Unix roff manpage generation (`convto man`) (#19).
+- YAML literal (`|`, `|-`, `|+`) and folded (`>`, `>-`, `>+`) block scalar parsing and deterministic parser fuzzing (`tests/parser_fuzz.rs`) (#16).
+- Bundled `convto.1` manual page at archive root in all 6 release targets (Linux x86_64 GNU/musl, Linux aarch64, macOS arm64/x86_64, Windows x86_64) (#20).
+- Updated bash, zsh, and fish completions with `man`, `--resize`, `--fps`, `--audio-bitrate`, `--strip-metadata`, `--exclude`, `--summary`, and `--manifest` (#17, #19).
+
+### Fixed
+- Fixed stack overflow risk on deeply nested YAML block structures and TOML inline/dotted tables by enforcing the 128-level nesting depth limit across all structured data parsers, and fixed 1-column empty CSV/TSV cell round-tripping (#16).
+- Fixed silent flag drop where `--strip`, `--keep-metadata`, and `--max-dim` were parsed only into shrink options and ignored during `convto to` conversions (#17).
+- Eliminated redundant file opens in `inspect_file` by extracting `detect_format_from_prefix` and reusing the already-read header buffer (#18).
+- Fixed recursive batch walks (`-r`) re-ingesting previously generated files when `--out-dir` (or `--manifest`) is nested inside an input directory (#19).
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
