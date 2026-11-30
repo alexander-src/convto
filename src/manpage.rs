@@ -153,13 +153,13 @@ Strip EXIF, GPS, and container metadata during conversion or shrinking.
 Preserve EXIF, GPS, and container metadata. Conflicts with \fB\-\-strip\-metadata\fR.
 .TP
 .B \-\-compact
-Emit minified single\-line JSON (and compact YAML/TOML output). Conflicts with
-\fB\-\-indent\fR. Passing structured\-data formatting flags reformats matching
+Emit minified single\-line JSON (and compact YAML, TOML, or INI output). Conflicts
+with \fB\-\-indent\fR. Passing structured\-data formatting flags reformats matching
 inputs without requiring \fB\-\-force\fR.
 .TP
 .B \-\-sort\-keys
 Deterministically sort object keys recursively for JSON, JSONL/NDJSON, YAML,
-and TOML output, and sort derived CSV/TSV column headers.
+TOML, and INI output, and sort derived CSV/TSV column headers.
 .TP
 .B \-\-indent \fI1\-8\fR
 Set indentation width in spaces for JSON and YAML output (default 2). Conflicts

@@ -2,6 +2,28 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.5.0] - 2026-11-30
+
+### Added
+- Pure-Rust JSONL/NDJSON support (`Format::Jsonl`, `.jsonl` and `.ndjson`) across conversions with JSON, YAML, TOML, INI, CSV, and TSV, including streaming CSV/TSV to JSONL and JSONL to JSON/JSONL paths, line-numbered parse error reporting, file-manager menu registration, and `convto info` probing (record count, invalid line count, top-level value types, and first-record keys) (#22).
+- Structured-data formatting flags for `convto to` and `convto query` (#22, #24): `--compact` (minified single-line JSON and compact YAML/TOML/INI), `--sort-keys` (recursive deterministic key sorting and sorted CSV/TSV headers), and `--indent <1-8>` (indentation width for JSON and YAML, conflicting with `--compact`).
+- Pure-Rust INI format (`Format::Ini`, `.ini`) supporting root keys, `[section]`, dotted nested `[a.b]`, and quoted `["a.b"]` headers, `;` and `#` comments (preserving `#hex` color values), quoted values, typed scalar parsing, `--sort-keys`/`--compact` emission, file-manager menu registration, and `convto info` probing (section count, key count, and section names) (#24).
+- Semantic cross-format structured-data diff subcommand (`convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>`) across all 7 data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `csv`, `tsv`), ignoring key ordering and whitespace, reporting `added`, `removed`, `changed`, and `type_changed` paths, with exit codes `0` (equal), `1` (differences found), and `2` (usage, parse, or I/O error) (#23, #24).
+- Structured-data path query subcommand (`convto query [-r|--raw] [--format json|yaml|toml|jsonl|raw] [--compact] [--sort-keys] [--indent <1-8>] <expr> <file>`) across all 7 data formats, supporting optional `$` or `.` prefixes, dotted keys, quoted bracket keys, positive and negative array indices, and `*`/`[*]` wildcard projections, with exit codes `0` (found), `1` (missing path), and `2` (syntax, parse, or I/O error) (#24).
+- Pure-Rust binary container and font probes in `convto info` without external tools (#23): tail-seeking ZIP and ZIP64 EOCD/Central Directory probing (`zip_entries`, `zip_compressed_bytes`, `zip_uncompressed_bytes`, `zip_compression_ratio`, including JAR/WHL/EPUB), RFC 1952 GZIP headers and trailer `ISIZE` (`gzip_flags`, `gzip_flag_names`, `gzip_filename`, `gzip_mtime`, `gzip_uncompressed_size_mod32`), box-seeking ISO BMFF MP4/MOV/M4A probing (`moov` -> `mvhd` duration/timescale and `trak` -> `tkhd` dimensions), and SFNT/WOFF/WOFF2 font container format and table count detection (TrueType, OpenType, WOFF, WOFF2).
+- PowerShell tab completions (`convto completions powershell` / `pwsh`) plus updated bash, zsh, fish, and PowerShell completions, `convto man` manual page, and parser fuzz coverage for JSONL, INI, `diff`, `query`, and ZIP/GZIP/MP4/font probes (#22, #23, #24).
+
+### Performance
+- Eliminated `O(N^2)` UTF-8 re-validation in `JsonParser::parse_string` via bulk-sliced contiguous unescaped chunks, replaced `O(K^2)` key deduplication in large JSON/YAML objects (`>= 16` keys) with a lazy `HashMap` index (`ObjectBuilder`), removed per-line allocations in `YamlStream` and deep clones in TOML/CSV/TSV emitters, added 64 KiB buffered streaming (`convert_data_to_writer`) and a zero-AST streaming path for CSV/TSV to JSON, reduced `inspect_file` to a single `fs::metadata` call with a two-stage 4 KiB stack header probe, and scoped `$PATH` probing in `main()` (#21).
+- Verified bit-for-bit identical output SHA-256 and Pareto speedups via `oa compare --check-output --pairs 11 --warmup 2 --metric pareto --pin-core 0` (#21):
+  - `json -> toml` (592 KB): 62.14x faster (1164.12 ms to 18.25 ms, 95% CI `[54.30x, 69.79x]`, `p=0.0001`).
+  - `json -> yaml` (592 KB): 60.08x faster (1072.40 ms to 17.97 ms, 95% CI `[52.96x, 65.68x]`, `p=0.0001`).
+  - `json -> csv` (385 KB, 3,000 rows): 46.22x faster (820.28 ms to 17.73 ms, 95% CI `[42.51x, 49.17x]`, `p=0.0001`).
+  - Large-object `json -> yaml` (5,000 keys): 24.92x faster (451.89 ms to 17.26 ms, 95% CI `[24.68x, 26.51x]`, `p=0.0001`).
+  - `info -r --json` (1,000 x 300 KB PNG/WebP files, 300 MB corpus): 3.69x faster (71.51 ms to 19.36 ms, 95% CI `[3.58x, 3.85x]`, `p=0.0001`).
+  - `csv -> json` (4.5 MB to 9.45 MB, 50,000 rows): 2.17x faster (62.98 ms to 28.87 ms, `p=0.0001`) and 2.87x lower peak RSS (66104 KiB to 23000 KiB, `-65.2%`, `p=0.0001`).
+  - `yaml -> json` (2.8 MB to 3.17 MB, 20,000 objects): 1.10x lower peak RSS (28156 KiB to 25552 KiB, `-9.2%`, `p=0.0001`) and 1.07x faster wall time (39.89 ms to 36.91 ms).
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

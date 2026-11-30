@@ -9,7 +9,7 @@ Zero-dependency Rust CLI and Linux file-manager context menu ("Convert to" and "
 Right-click one or more files in your Linux file manager, hover **Convert to**, and either pick a target format or click **Shrink / Optimize...** to reduce file size while keeping the highest quality that fits your budget. `convto` writes outputs atomically beside the source file without overwriting originals (`photo.png`, then `photo (1).png`; `clip-shrunk.mp4` for shrinking), reserves unique output paths across parallel workers, and sends a desktop notification via `notify-send`.
 
 Key details:
-- Single ~890 KB stripped binary (`#![forbid(unsafe_code)]`, zero external crates, MSRV Rust 1.80).
+- Single ~1.0 MB stripped binary (`#![forbid(unsafe_code)]`, zero external crates, MSRV Rust 1.80).
 - Convert-time transforms for images, audio, video, and GIFs: `--resize` / `--max-dim` (cap longest edge or GIF width while maintaining even dimensions for H.264/VP9), `--fps` (`0.1..=240`), `--audio-bitrate` (`128k`, `192k`, `320k`, `1M`), and `--strip-metadata` / `--keep-metadata`.
 - Interactive Shrink & Optimize dialog (native GTK4 / Libadwaita with `kdialog`/`zenity` fallback) with three modes: Target Size (`10 MB`, `500 KB`, Discord/Email presets), Size % Wheel (slider + scroll-wheel spinbox), and Quality Wheel (`10%` to `100%` + lossless-only toggle), plus GIF target choices (MP4, WebM, WebP, AVIF, MKV), mid-run `Stop` cancellation, and retry on error.
 - Named shrink profiles via `--profile` (or `--preset`): `discord` (10 MB), `discord-nitro` (50 MB), `email` (25 MB), `web` (1 MB, max 1920px), and `thumbnail` (250 KB, max 640px), with `--max-dim` overrides.
@@ -92,6 +92,7 @@ convto yaml config.json
 convto --sort-keys --indent 4 json events.jsonl
 convto --compact --sort-keys json config.yaml
 convto jsonl metrics.csv
+convto json settings.ini
 convto tar.zst backup.zip
 
 # Recursively convert a directory tree with exclusions, summary, and JSON manifest
@@ -106,8 +107,8 @@ convto shrink photo.jpg --percent=45
 convto shrink photo.jpg --lossless
 convto shrink --gui photo.png clip.mp4
 
-# Inspect files (dimensions, EXIF, audio/MP4/PDF/JSONL/ZIP/GZIP/font headers, targets)
-convto info photo.jpg voice.wav clip.mp4 deck.pdf events.jsonl archive.zip font.woff2
+# Inspect files (dimensions, EXIF, audio/MP4/PDF/JSONL/INI/ZIP/GZIP/font headers, targets)
+convto info photo.jpg voice.wav clip.mp4 deck.pdf events.jsonl settings.ini archive.zip font.woff2
 convto probe -r --exclude 'build/**' --json photos/
 
 # Semantic structural diff across structured data formats (exit 0 equal, 1 diff, 2 error)
@@ -132,7 +133,7 @@ Useful convert flags: `--out-dir <dir>`, `-r`/`--recursive`, `--ext <exts>`, `--
 
 Useful shrink flags: `--target-size <size>`, `--percent <1-99>`, `--quality <1-100>`, `--lossless`, `--profile discord|discord-nitro|email|web|thumbnail`, `--to <fmt>`, `--hevc`, `--max-dim <px>`, `--preset fast|medium|slow|<profile>`, `--no-two-pass`, `--keep-metadata`, `--in-place`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--summary`, `--manifest <file>`, `--gui`, `--json`.
 
-Value-taking long options accept both `--flag value` and `--flag=value`, while boolean flags reject `=value`. `--json` works across convert, shrink, `info`, `targets`, `formats`, and `doctor` for scripting, and batch `--json` output includes `"source"` on both successes and per-file error records.
+Value-taking long options accept both `--flag value` and `--flag=value`, while boolean flags reject `=value`. `--json` works across convert, shrink, `info`, `targets`, `formats`, and `doctor` (with `--format json` on `diff` and `query`) for scripting, and batch `--json` output includes `"source"` on both successes and per-file error records.
 
 ## Limitations
 
