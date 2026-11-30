@@ -1,0 +1,312 @@
+/// Generate a Unix `man(1)` roff manual page for `convto`.
+pub fn generate_manpage(version: &str) -> String {
+    format!(
+        r#".TH CONVTO 1 "" "convto {version}" "User Commands"
+.SH NAME
+convto \- file format converter, size\-budget shrinker, and binary file inspector
+.SH SYNOPSIS
+.B convto
+[\fIOPTIONS\fR] \fITARGET\fR [\fB\-\-\fR] \fIFILE\fR...
+.br
+.B convto
+[\fIOPTIONS\fR] \fBto\fR \fITARGET\fR [\fB\-\-\fR] \fIFILE\fR...
+.br
+.B convto shrink
+[\fISHRINK OPTIONS\fR] [\fB\-\-\fR] \fIFILE\fR...
+.br
+.B convto info
+[\fB\-\-json\fR] [\fB\-r\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-\fR] \fIFILE\fR...
+.br
+.B convto targets
+[\fB\-\-json\fR] \fIFILE\fR
+.br
+.B convto formats
+[\fB\-\-json\fR]
+.br
+.B convto doctor
+[\fB\-\-json\fR]
+.br
+.B convto completions
+\fBbash\fR|\fBzsh\fR|\fBfish\fR
+.br
+.B convto man
+.br
+.B convto install
+[\fB\-\-desktop\fR \fITARGET\fR] [\fB\-\-all\-menus\fR] [\fB\-\-bin\fR \fIPATH\fR]
+.br
+.B convto uninstall
+[\fB\-\-desktop\fR \fITARGET\fR]
+.SH DESCRIPTION
+.B convto
+converts, optimizes, and inspects images, audio, video, GIFs, PDFs, documents,
+archives, and structured data files (JSON, YAML, TOML, CSV, TSV) from the command
+line or Linux file manager context menus (Dolphin, Nautilus, Nemo, Thunar).
+Structured data conversions and header inspection run natively in Rust with zero
+external crate dependencies; media, image, PDF, document, and archive conversions
+delegate to installed system backends such as ImageMagick, FFmpeg, Ghostscript,
+Pandoc, LibreOffice, and standard archive tools.
+.SH SUBCOMMANDS
+.TP
+.BR to ", " convert " \fITARGET\fR \fIFILE\fR..."
+Convert one or more files (or directories when \fB\-r\fR is set) to \fITARGET\fR.
+The \fBto\fR keyword may be omitted when \fITARGET\fR is a format name.
+.TP
+.BR shrink ", " optimize " \fIFILE\fR..."
+Shrink images, GIFs, audio, video, or PDFs under a byte budget (\fB\-s\fR),
+percentage of original size (\fB\-p\fR), named profile (\fB\-\-profile\fR),
+perceptual quality level (\fB\-q\fR), or lossless metadata strip (\fB\-\-lossless\fR).
+.TP
+.BR info ", " probe " \fIFILE\fR..."
+Inspect file size, extension vs magic\-byte format (flagging misnamed files),
+image dimensions, JPEG EXIF orientation, audio header specs, PDF version and page
+count, shrinkability, and valid conversion targets without requiring \fBffprobe\fR.
+.TP
+.B targets \fIFILE\fR
+List valid conversion targets for \fIFILE\fR.
+.TP
+.B formats
+List supported format families, target extensions, and built\-in converters.
+.TP
+.B doctor
+Probe installed external backends, GUI support, and file manager menu status.
+.TP
+.B completions \fIbash|zsh|fish\fR
+Print a self\-contained tab\-completion script for the selected shell.
+.TP
+.B man
+Print this \fBman(1)\fR roff manual page to standard output.
+.TP
+.B install
+Install right\-click context menus for Dolphin, Nautilus, Nemo, or Thunar.
+.TP
+.B uninstall
+Remove convto\-managed right\-click context menus.
+.TP
+.B help [\fITOPIC\fR]
+Show general or topic\-specific usage help.
+.SH OPTIONS
+Value options accept both \fB\-\-flag value\fR and \fB\-\-flag=value\fR.
+Pass \fB\-\-\fR before filenames starting with \fB\-\fR.
+.SS Convert and Batch Options
+.TP
+.BR \-o ", " \-\-out\-dir " \fIDIR\fR"
+Write converted or shrunk files into \fIDIR\fR. When \fB\-r\fR is set, relative
+subdirectory layout is preserved and nested output directories inside an input
+tree are skipped automatically to prevent re\-ingestion.
+.TP
+.BR \-r ", " \-\-recursive
+Recursively walk directory arguments (skips directory symlinks to prevent cycles).
+.TP
+.B \-\-ext \fIEXTS\fR
+Include only files matching the given comma\-separated extensions (repeatable;
+supports compound extensions such as \fBtar.gz\fR).
+.TP
+.B \-\-exclude \fIGLOB\fR
+Exclude matching files or directories during traversal (repeatable). Supports
+\fB*\fR, \fB?\fR, and \fB**\fR against basenames and \fB/\fR\-normalized relative
+paths, pruning excluded directory subtrees before descending.
+.TP
+.BR \-q ", " \-\-quality " \fI1\-100\fR"
+Lossy image quality for conversions (jpg, webp, avif, jxl) or direct perceptual
+quality level for \fBshrink\fR (default 82).
+.TP
+.BR \-\-resize ", " \-\-max\-dim " \fIPX\fR"
+Cap longest image or video dimension (or GIF width) to \fIPX\fR pixels (>= 32).
+.TP
+.B \-\-fps \fIRATE\fR
+Set target frame rate for video or GIF conversions (0.1 to 240).
+.TP
+.B \-\-audio\-bitrate \fIRATE\fR
+Set audio bitrate for media conversions (for example \fB128k\fR, \fB192k\fR,
+\fB320k\fR, or \fB1M\fR).
+.TP
+.BR \-\-strip\-metadata ", " \-\-strip
+Strip EXIF, GPS, and container metadata during conversion or shrinking.
+.TP
+.B \-\-keep\-metadata
+Preserve EXIF, GPS, and container metadata. Conflicts with \fB\-\-strip\-metadata\fR.
+.TP
+.BR \-j ", " \-\-jobs " \fI1\-128\fR"
+Number of parallel worker threads for batch processing.
+.TP
+.BR \-f ", " \-\-overwrite
+Overwrite existing destination files instead of appending \fB(1)\fR, \fB(2)\fR.
+.TP
+.B \-\-force
+Re\-encode even when input already matches target format, or keep shrunk output
+even if it is not smaller.
+.TP
+.B \-\-delete\-source
+Delete source files after successful conversion.
+.TP
+.B \-\-dry\-run
+Show planned operations without modifying files or creating output directories.
+.TP
+.B \-\-summary
+Print an aggregate batch summary (file counts, total input and output bytes, and
+net percentage saved). When combined with \fB\-\-json\fR, appends a final NDJSON
+summary object.
+.TP
+.B \-\-manifest \fIFILE\fR
+Atomically write a deterministic JSON manifest mapping each source path to its
+destination path, formats, byte sizes, status, and any error message.
+.TP
+.B \-\-json
+Print machine\-readable JSON output (NDJSON for batch commands and \fBinfo\fR).
+.TP
+.BR \-n ", " \-\-notify
+Send a desktop notification via \fBnotify\-send\fR when the batch completes.
+.SS Shrink Options
+.TP
+.BR \-s ", " \-\-target\-size ", " \-\-size " \fISIZE\fR"
+Fit output under \fISIZE\fR at the highest achievable quality (e.g. \fB10MB\fR,
+\fB500KB\fR, \fB2.5MiB\fR).
+.TP
+.BR \-p ", " \-\-percent " \fI1\-99\fR"
+Target a percentage of the original file size.
+.TP
+.B \-\-lossless
+Strip metadata and apply lossless recompression only.
+.TP
+.B \-\-profile \fINAME\fR
+Apply a named size/dimension preset (see \fBSHRINK PROFILES\fR).
+.TP
+.B \-\-preset \fINAME\fR
+Select video encoder speed (\fBfast\fR, \fBmedium\fR, \fBslow\fR) or a shrink
+profile name.
+.TP
+.B \-\-to \fIFORMAT\fR
+Change output format while shrinking (for example \fBwebp\fR, \fBavif\fR,
+\fBmp4\fR, or \fBopus\fR).
+.TP
+.B \-\-hevc
+Use H.265/HEVC (\fBlibx265\fR) for MP4 and MKV video shrinking.
+.TP
+.B \-\-no\-two\-pass
+Use single\-pass bitrate encoding instead of two\-pass video shrinking.
+.TP
+.B \-\-in\-place
+Atomically replace the original file instead of writing a \fB\-shrunk\fR sibling.
+.TP
+.B \-\-gui
+Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
+.SS Desktop Integration Options
+.TP
+.B \-\-desktop \fIauto|dolphin|nautilus|nemo|thunar|all\fR
+Choose which file manager integration(s) to install or uninstall.
+.TP
+.B \-\-all\-menus
+Install menus even when optional external backends are not yet present.
+.TP
+.B \-\-bin \fIPATH\fR
+Embed an explicit \fBconvto\fR executable path in generated desktop menus.
+.SH SHRINK PROFILES
+.TP
+.B discord
+10 MB ceiling (10,000,000 bytes).
+.TP
+.B discord\-nitro
+50 MB ceiling (50,000,000 bytes).
+.TP
+.B email
+25 MB ceiling (25,000,000 bytes).
+.TP
+.B web
+1 MB ceiling with default max dimension of 1920 px.
+.TP
+.B thumbnail
+250 KB ceiling with default max dimension of 640 px.
+.SH EXIT STATUS
+.TP
+.B 0
+Command completed with zero file failures.
+.TP
+.B 1
+One or more files failed during conversion, shrinking, inspection, or desktop
+integration, or writing the requested manifest failed.
+.TP
+.B 2
+Invalid CLI options, unknown subcommand or target format, or missing required
+arguments.
+.SH EXAMPLES
+.TP
+Convert a directory recursively while skipping build caches and writing a manifest:
+.EX
+convto to \-r \-\-ext json \-\-exclude 'build/**' \-\-exclude '*.tmp.json' \-\-out\-dir ./out \-\-summary \-\-manifest report.json yaml ./configs
+.EE
+.TP
+Resize and strip metadata while converting images:
+.EX
+convto \-\-resize 1600 \-\-strip\-metadata webp photo.png
+.EE
+.TP
+Shrink a clip to fit under the Discord 10 MB limit:
+.EX
+convto shrink \-\-profile discord clip.mp4
+.EE
+.TP
+Inspect files without external tools:
+.EX
+convto info \-\-json photo.jpg voice.wav deck.pdf
+.EE
+.TP
+View this manual page directly:
+.EX
+convto man | man \-l \-
+.EE
+.SH SEE ALSO
+.BR ffmpeg (1),
+.BR magick (1),
+.BR pandoc (1),
+.BR gs (1)
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_manpage_roff_structure_and_sections() {
+        let page = generate_manpage("0.3.0");
+        assert!(page.starts_with(".TH CONVTO 1 \"\" \"convto 0.3.0\" \"User Commands\"\n"));
+        for required_section in [
+            ".SH NAME",
+            ".SH SYNOPSIS",
+            ".SH DESCRIPTION",
+            ".SH SUBCOMMANDS",
+            ".SH OPTIONS",
+            ".SH SHRINK PROFILES",
+            ".SH EXIT STATUS",
+            ".SH EXAMPLES",
+            ".SH SEE ALSO",
+        ] {
+            assert!(
+                page.contains(required_section),
+                "manpage missing section '{required_section}'"
+            );
+        }
+        for required_token in [
+            "\\-\\-exclude",
+            "\\-\\-summary",
+            "\\-\\-manifest",
+            "\\-\\-resize",
+            "\\-\\-fps",
+            "\\-\\-audio\\-bitrate",
+            "\\-\\-strip\\-metadata",
+            "discord\\-nitro",
+            "convto man",
+            "completions",
+        ] {
+            assert!(
+                page.contains(required_token),
+                "manpage missing token '{required_token}'"
+            );
+        }
+        // Zero em dashes or en dashes.
+        assert!(!page.contains('\u{2014}'));
+        assert!(!page.contains('\u{2013}'));
+        assert!(!page.contains("\\(em"));
+    }
+}

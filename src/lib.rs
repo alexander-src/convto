@@ -38,6 +38,7 @@
 //! assert_eq!(parse_size_bytes("2.5MiB").unwrap(), 2_621_440);
 //! ```
 
+pub mod batch;
 pub mod completions;
 pub mod convert;
 pub mod data;
@@ -46,5 +47,6 @@ pub mod detect;
 pub mod format;
 pub mod gui;
 pub mod info;
+pub mod manpage;
 pub mod shrink;
 pub mod walk;
