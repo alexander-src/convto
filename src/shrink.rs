@@ -296,7 +296,11 @@ impl<T> BestCandidate<T> {
     }
 
     fn consider(&mut self, cand: T, bytes: u64, label: impl Into<String>) {
-        if self.item.as_ref().is_none_or(|(_, best, _)| bytes < *best) {
+        if self
+            .item
+            .as_ref()
+            .map_or(true, |(_, best, _)| bytes < *best)
+        {
             self.item = Some((cand, bytes, label.into()));
         }
     }
