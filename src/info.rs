@@ -6,6 +6,7 @@ use crate::detect::Backends;
 use crate::format::{detect_format_from_prefix, format_from_path, sniff_magic, Family, Format};
 use crate::shrink::{probe_media, validate_shrink_pair};
 
+const INITIAL_HEADER_PROBE_BYTES: usize = 4096;
 const MAX_HEADER_PROBE_BYTES: usize = 256 * 1024;
 const MAX_PDF_STREAM_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -1592,14 +1593,32 @@ pub fn is_misnamed_pair(ext_fmt: Option<Format>, sniffed_fmt: Option<Format>) ->
     true
 }
 
-fn read_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut f = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-    let mut buf = Vec::new();
+fn read_exact_up_to(file: &mut File, buf: &mut [u8], path: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
+        }
+    }
+    Ok(total)
+}
+
+fn extend_prefix(
+    file: &mut File,
+    initial: &[u8],
+    max_bytes: usize,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(max_bytes);
+    buf.extend_from_slice(initial);
     let mut chunk = [0u8; 8192];
     while buf.len() < max_bytes {
         let remaining = max_bytes - buf.len();
         let to_read = remaining.min(chunk.len());
-        match f.read(&mut chunk[..to_read]) {
+        match file.read(&mut chunk[..to_read]) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1609,44 +1628,161 @@ fn read_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+fn jpeg_reached_scan_or_eoi(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return true;
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xff {
+            return true;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0x00 | 0x01 | 0xd0..=0xd8 => continue,
+            0xd9 | 0xda => return true,
+            _ => {}
+        }
+        if pos + 2 > bytes.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 {
+            return true;
+        }
+        let Some(next) = pos.checked_add(seg_len) else {
+            return true;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+fn needs_extended_probe(detected_format: Option<Format>, initial: &[u8], size_bytes: u64) -> bool {
+    if size_bytes <= initial.len() as u64 {
+        return false;
+    }
+    match detected_format {
+        Some(
+            Format::Png
+            | Format::Gif
+            | Format::Webp
+            | Format::Bmp
+            | Format::Qoi
+            | Format::Psd
+            | Format::Flac,
+        ) => false,
+        Some(Format::Ico) => {
+            if initial.len() < 6 {
+                return true;
+            }
+            let declared = u16::from_le_bytes([initial[4], initial[5]]) as usize;
+            let available = (initial.len() - 6) / 16;
+            declared > available
+        }
+        Some(Format::Jpg) => {
+            probe_jpeg_dimensions(initial).is_none()
+                || (probe_jpeg_exif(initial).is_none() && !jpeg_reached_scan_or_eoi(initial))
+        }
+        Some(Format::Tiff | Format::Avif | Format::Heic | Format::Svg | Format::Ppm) => {
+            probe_image_dimensions(initial).is_none()
+        }
+        Some(Format::Wav) => match probe_wav_header(initial, size_bytes) {
+            Some(info) => info.duration_secs.is_none(),
+            None => true,
+        },
+        Some(Format::Mp3) => probe_mp3_header(initial, size_bytes).is_none(),
+        Some(Format::Ogg | Format::Opus) => {
+            size_bytes <= MAX_HEADER_PROBE_BYTES as u64 || probe_ogg_header(initial).is_none()
+        }
+        Some(Format::Pdf) => size_bytes <= MAX_HEADER_PROBE_BYTES as u64,
+        Some(_) => false,
+        None => matches!(
+            initial.first(),
+            Some(b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xef | b'P')
+        ),
+    }
+}
+
 /// Inspect a file's size, extension vs magic-byte format, dimensions, EXIF, audio/PDF headers,
 /// media metadata, valid conversion targets, and shrinkability.
 pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String> {
-    if !path.exists() {
-        return Err(format!("File not found: {}", path.display()));
-    }
-    if path.is_dir() {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        Err(e) => return Err(format!("Failed to stat {}: {e}", path.display())),
+    };
+    if meta.is_dir() {
         return Err(format!("Cannot inspect directory: {}", path.display()));
     }
 
-    let size_bytes = fs::metadata(path)
-        .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?
-        .len();
+    let size_bytes = meta.len();
     let extension_format = format_from_path(path);
-    let probe_limit = (size_bytes as usize).min(MAX_HEADER_PROBE_BYTES);
-    let prefix = if probe_limit > 0 {
-        read_prefix(path, probe_limit)?
+
+    let mut stack_buf = [0u8; INITIAL_HEADER_PROBE_BYTES];
+    let mut initial_len = 0usize;
+    let mut open_file = if size_bytes > 0 {
+        let mut f =
+            File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        let to_read = (size_bytes as usize).min(INITIAL_HEADER_PROBE_BYTES);
+        initial_len = read_exact_up_to(&mut f, &mut stack_buf[..to_read], path)?;
+        Some(f)
     } else {
-        Vec::new()
+        None
     };
 
-    let sniffed_format = if prefix.is_empty() {
+    let initial = &stack_buf[..initial_len];
+    let sniffed_format = if initial.is_empty() {
         None
     } else {
-        sniff_magic(&prefix)
+        sniff_magic(initial)
     };
-    let detected_format = detect_format_from_prefix(path, &prefix);
+    let detected_format = detect_format_from_prefix(path, initial);
     let family = detected_format.map(Format::family);
     let misnamed = is_misnamed_pair(extension_format, sniffed_format);
 
-    let (mut width, mut height) = match probe_image_dimensions(&prefix) {
-        Some((w, h)) => (Some(w), Some(h)),
-        None => (None, None),
+    let extended: Option<Vec<u8>> = if needs_extended_probe(detected_format, initial, size_bytes) {
+        if let Some(ref mut f) = open_file {
+            let probe_limit = (size_bytes as usize).min(MAX_HEADER_PROBE_BYTES);
+            Some(extend_prefix(f, initial, probe_limit, path)?)
+        } else {
+            None
+        }
+    } else {
+        None
     };
+    drop(open_file);
+    let prefix: &[u8] = extended.as_deref().unwrap_or(initial);
 
-    let (has_exif, exif_orientation) = match probe_jpeg_exif(&prefix) {
-        Some(exif) => (true, exif.orientation),
-        None => (false, None),
+    let (mut width, mut height) =
+        if matches!(family, Some(Family::Audio | Family::Pdf | Family::Archive)) {
+            (None, None)
+        } else {
+            match probe_image_dimensions(prefix) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (None, None),
+            }
+        };
+
+    let (has_exif, exif_orientation) = if detected_format == Some(Format::Jpg) {
+        match probe_jpeg_exif(prefix) {
+            Some(exif) => (true, exif.orientation),
+            None => (false, None),
+        }
+    } else {
+        (false, None)
     };
 
     let mut sample_rate = None;
@@ -1657,7 +1793,7 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
     let mut has_audio = None;
 
     if matches!(family, Some(Family::Audio)) {
-        if let Some(audio) = probe_audio_header(&prefix, size_bytes, detected_format) {
+        if let Some(audio) = probe_audio_header(prefix, size_bytes, detected_format) {
             sample_rate = audio.sample_rate;
             channels = audio.channels;
             bits_per_sample = audio.bits_per_sample;
@@ -1687,12 +1823,12 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
 
     let (pdf_version, pdf_pages) = if detected_format == Some(Format::Pdf) {
         if size_bytes <= prefix.len() as u64 {
-            match probe_pdf_info(&prefix) {
+            match probe_pdf_info(prefix) {
                 Some(pdf) => (Some(pdf.version), pdf.pages),
                 None => (None, None),
             }
         } else {
-            let ver = parse_pdf_version(&prefix);
+            let ver = parse_pdf_version(prefix);
             let pages = if ver.is_some() && size_bytes <= MAX_PDF_STREAM_SCAN_BYTES {
                 stream_count_pdf_pages(path)
             } else {
@@ -2505,5 +2641,71 @@ mod tests {
         let pdf_info = inspect_file(&pdf_path, &Backends::default()).unwrap();
         assert_eq!(pdf_info.pdf_version.as_deref(), Some("1.7"));
         assert_eq!(pdf_info.pdf_pages, Some(3));
+    }
+
+    #[test]
+    fn two_stage_probe_handles_headers_beyond_initial_4kib_window() {
+        let dir = TempDir::new("two_stage_probe");
+
+        // 1. JPEG with a 6 KiB COM segment before APP1 EXIF and SOF0.
+        let mut padded_jpg = vec![0xff, 0xd8, 0xff, 0xfe];
+        let com_len: u16 = 6146; // 2-byte length + 6144 payload bytes (> 4096)
+        padded_jpg.extend_from_slice(&com_len.to_be_bytes());
+        padded_jpg.resize(padded_jpg.len() + 6144, b'x');
+        let exif_jpg = make_jpeg_with_exif(1600, 1200, true, Some(6));
+        padded_jpg.extend_from_slice(&exif_jpg[2..]); // append APP1 + SOF0 + EOI
+        let jpg_path = dir.path.join("deep_exif.jpg");
+        fs::write(&jpg_path, &padded_jpg).unwrap();
+        let jpg_info = inspect_file(&jpg_path, &Backends::default()).unwrap();
+        assert_eq!((jpg_info.width, jpg_info.height), (Some(1600), Some(1200)));
+        assert!(jpg_info.has_exif);
+        assert_eq!(jpg_info.exif_orientation, Some(6));
+
+        // 2. WAV with a 6 KiB JUNK chunk before `fmt ` and `data`.
+        let mut padded_wav = Vec::new();
+        let junk_len: u32 = 6144;
+        let data_len: u32 = 16_000;
+        padded_wav.extend_from_slice(b"RIFF");
+        padded_wav.extend_from_slice(&(44 + junk_len + data_len).to_le_bytes());
+        padded_wav.extend_from_slice(b"WAVEJUNK");
+        padded_wav.extend_from_slice(&junk_len.to_le_bytes());
+        padded_wav.resize(padded_wav.len() + junk_len as usize, 0);
+        padded_wav.extend_from_slice(b"fmt ");
+        padded_wav.extend_from_slice(&16u32.to_le_bytes());
+        padded_wav.extend_from_slice(&1u16.to_le_bytes());
+        padded_wav.extend_from_slice(&1u16.to_le_bytes());
+        padded_wav.extend_from_slice(&16_000u32.to_le_bytes());
+        padded_wav.extend_from_slice(&32_000u32.to_le_bytes());
+        padded_wav.extend_from_slice(&2u16.to_le_bytes());
+        padded_wav.extend_from_slice(&16u16.to_le_bytes());
+        padded_wav.extend_from_slice(b"data");
+        padded_wav.extend_from_slice(&data_len.to_le_bytes());
+        padded_wav.resize(padded_wav.len() + data_len as usize, 0);
+        let wav_path = dir.path.join("deep_fmt.wav");
+        fs::write(&wav_path, &padded_wav).unwrap();
+        let wav_info = inspect_file(&wav_path, &Backends::default()).unwrap();
+        assert_eq!(wav_info.sample_rate, Some(16_000));
+        assert_eq!(wav_info.channels, Some(1));
+        assert_eq!(wav_info.bits_per_sample, Some(16));
+        assert!((wav_info.duration_secs.unwrap() - 0.5).abs() < 1e-6);
+
+        // 3. SVG with a 6 KiB leading XML comment before `<svg width="320" height="180">`.
+        let mut padded_svg = String::from("<!-- ");
+        padded_svg.push_str(&"a".repeat(6144));
+        padded_svg.push_str(
+            " --><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"180\"/>",
+        );
+        let svg_path = dir.path.join("deep_root.svg");
+        fs::write(&svg_path, &padded_svg).unwrap();
+        let svg_info = inspect_file(&svg_path, &Backends::default()).unwrap();
+        assert_eq!((svg_info.width, svg_info.height), (Some(320), Some(180)));
+
+        // 4. Large 300 KB PNG completes via the 4 KiB fast-path without reading full file.
+        let mut big_png = make_png_header(1920, 1080);
+        big_png.resize(300 * 1024, 0);
+        let png_path = dir.path.join("large.png");
+        fs::write(&png_path, &big_png).unwrap();
+        let png_info = inspect_file(&png_path, &Backends::default()).unwrap();
+        assert_eq!((png_info.width, png_info.height), (Some(1920), Some(1080)));
     }
 }

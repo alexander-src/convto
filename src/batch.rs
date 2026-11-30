@@ -7,22 +7,48 @@ use crate::shrink::{format_bytes, savings_percent};
 
 static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Write a string as an escaped JSON string literal directly into `out` (RFC 8259).
+pub fn write_json_quoted(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if i > last {
+                out.push_str(&s[last..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => {
+                    let buf = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(b >> 4) as usize],
+                        HEX[(b & 0x0f) as usize],
+                    ];
+                    out.push_str(std::str::from_utf8(&buf).unwrap());
+                }
+            }
+            last = i + 1;
+        }
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+    out.push('"');
+}
+
 /// Escape a string as a JSON string literal (RFC 8259).
 pub fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    write_json_quoted(s, &mut out);
     out
 }
 

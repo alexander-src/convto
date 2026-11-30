@@ -1,3 +1,7 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io;
+
 use crate::format::Format;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -11,15 +15,25 @@ pub enum Value {
     Object(Vec<(String, Value)>),
 }
 
+fn parse_data(input: &str, from: Format) -> Result<Value, String> {
+    match from {
+        Format::Json => parse_json(input),
+        Format::Yaml => parse_yaml(input),
+        Format::Toml => parse_toml(input),
+        Format::Csv => parse_delimited(input, ','),
+        Format::Tsv => parse_delimited(input, '\t'),
+        _ => Err(format!("Unsupported structured data input format: {from}")),
+    }
+}
+
 pub fn convert_data(input: &str, from: Format, to: Format) -> Result<String, String> {
-    let val = match from {
-        Format::Json => parse_json(input)?,
-        Format::Yaml => parse_yaml(input)?,
-        Format::Toml => parse_toml(input)?,
-        Format::Csv => parse_delimited(input, ',')?,
-        Format::Tsv => parse_delimited(input, '\t')?,
-        _ => return Err(format!("Unsupported structured data input format: {from}")),
-    };
+    if matches!(from, Format::Csv | Format::Tsv) && to == Format::Json {
+        let delim = if from == Format::Csv { ',' } else { '\t' };
+        let mut out = OutBuf::in_memory();
+        stream_delimited_to_json(input, delim, &mut out)?;
+        return Ok(out.into_string());
+    }
+    let val = parse_data(input, from)?;
     match to {
         Format::Json => Ok(emit_json(&val)),
         Format::Yaml => Ok(emit_yaml(&val)),
@@ -30,6 +44,47 @@ pub fn convert_data(input: &str, from: Format, to: Format) -> Result<String, Str
     }
 }
 
+/// Convert structured data while streaming output directly to `writer` and dropping
+/// the input buffer immediately after parsing to minimize peak memory usage.
+pub fn convert_data_to_writer<W: io::Write>(
+    input: String,
+    from: Format,
+    to: Format,
+    writer: &mut W,
+) -> Result<(), String> {
+    if matches!(from, Format::Csv | Format::Tsv) && to == Format::Json {
+        let delim = if from == Format::Csv { ',' } else { '\t' };
+        let mut out = OutBuf::streaming(writer);
+        stream_delimited_to_json(&input, delim, &mut out)?;
+        return out.finish_writer();
+    }
+    let val = parse_data(&input, from)?;
+    drop(input);
+    let mut out = OutBuf::streaming(writer);
+    match to {
+        Format::Json => {
+            write_json_out(&val, 0, true, &mut out);
+            out.buf_mut().push('\n');
+        }
+        Format::Yaml => {
+            write_yaml_out(&val, 0, &mut out);
+            if !out.ends_with_byte(b'\n') {
+                out.buf_mut().push('\n');
+            }
+        }
+        Format::Toml => {
+            write_toml_root(&val, &mut out)?;
+            if !out.ends_with_byte(b'\n') {
+                out.buf_mut().push('\n');
+            }
+        }
+        Format::Csv => write_delimited_out(&val, ',', &mut out)?,
+        Format::Tsv => write_delimited_out(&val, '\t', &mut out)?,
+        _ => return Err(format!("Unsupported structured data output format: {to}")),
+    }
+    out.finish_writer()
+}
+
 // ============================================================================
 // JSON (RFC 8259)
 // ============================================================================
@@ -37,6 +92,7 @@ pub fn convert_data(input: &str, from: Format, to: Format) -> Result<String, Str
 const MAX_NESTING_DEPTH: usize = 128;
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -51,6 +107,7 @@ impl<'a> JsonParser<'a> {
             0
         };
         Self {
+            input,
             bytes,
             pos,
             depth: 0,
@@ -101,14 +158,25 @@ impl<'a> JsonParser<'a> {
             return Err(format!("JSON: expected '\"' at offset {}", self.pos));
         }
         self.pos += 1;
-        let mut out = String::new();
+        let mut chunk_start = self.pos;
+        let mut out: Option<String> = None;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
+                let tail = &self.input[chunk_start..self.pos];
                 self.pos += 1;
-                return Ok(out);
+                return match out {
+                    None => Ok(tail.to_string()),
+                    Some(mut buf) => {
+                        buf.push_str(tail);
+                        Ok(buf)
+                    }
+                };
             }
             if b == b'\\' {
+                let buf =
+                    out.get_or_insert_with(|| String::with_capacity(self.pos - chunk_start + 16));
+                buf.push_str(&self.input[chunk_start..self.pos]);
                 self.pos += 1;
                 let esc = *self
                     .bytes
@@ -116,18 +184,22 @@ impl<'a> JsonParser<'a> {
                     .ok_or_else(|| "JSON: unterminated escape".to_string())?;
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => buf.push('"'),
+                    b'\\' => buf.push('\\'),
+                    b'/' => buf.push('/'),
+                    b'b' => buf.push('\u{0008}'),
+                    b'f' => buf.push('\u{000c}'),
+                    b'n' => buf.push('\n'),
+                    b'r' => buf.push('\r'),
+                    b't' => buf.push('\t'),
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xd800..=0xdbff).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                            let next2 = self
+                                .pos
+                                .checked_add(2)
+                                .and_then(|end| self.bytes.get(self.pos..end));
+                            if next2 != Some(b"\\u") {
                                 return Err("JSON: missing low surrogate".to_string());
                             }
                             self.pos += 2;
@@ -139,40 +211,43 @@ impl<'a> JsonParser<'a> {
                                 0x10000 + (((code as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
                             let ch = char::from_u32(cp)
                                 .ok_or_else(|| "JSON: invalid unicode scalar".to_string())?;
-                            out.push(ch);
+                            buf.push(ch);
                         } else {
                             let ch = char::from_u32(code as u32)
                                 .ok_or_else(|| "JSON: invalid unicode escape".to_string())?;
-                            out.push(ch);
+                            buf.push(ch);
                         }
                     }
                     _ => return Err(format!("JSON: invalid escape \\{}", esc as char)),
                 }
+                chunk_start = self.pos;
             } else if b < 0x20 {
                 return Err(format!(
                     "JSON: unescaped control character at offset {}",
                     self.pos
                 ));
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "JSON: invalid UTF-8".to_string())?;
-                let ch = s.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // `self.input` is already valid UTF-8, and `"`, `\`, and `0x00..=0x1f`
+                // are ASCII (< 0x80) so they never occur inside multi-byte UTF-8 sequences.
+                self.pos += 1;
             }
         }
         Err("JSON: unterminated string".to_string())
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| "JSON: truncated \\u escape".to_string())?;
         let slice = self
             .bytes
-            .get(self.pos..self.pos + 4)
+            .get(self.pos..end)
             .ok_or_else(|| "JSON: truncated \\u escape".to_string())?;
         let text = std::str::from_utf8(slice).map_err(|_| "JSON: invalid hex".to_string())?;
         let v = u16::from_str_radix(text, 16)
             .map_err(|_| format!("JSON: invalid hex escape {text}"))?;
-        self.pos += 4;
+        self.pos = end;
         Ok(v)
     }
 
@@ -220,7 +295,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
+        let text = &self.input[start..self.pos];
         if !is_float {
             if let Ok(i) = text.parse::<i64>() {
                 return Ok(Value::Int(i));
@@ -285,11 +360,11 @@ impl<'a> JsonParser<'a> {
 
     fn parse_object_inner(&mut self) -> Result<Value, String> {
         self.pos += 1;
-        let mut entries = Vec::new();
+        let mut entries = ObjectBuilder::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Value::Object(entries));
+            return Ok(Value::Object(entries.finish()));
         }
         loop {
             self.skip_ws();
@@ -300,13 +375,13 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value()?;
-            set_key(&mut entries, key, val);
+            entries.insert(key, val);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(Value::Object(entries));
+                    return Ok(Value::Object(entries.finish()));
                 }
                 _ => return Err(format!("JSON: expected ',' or '}}' at offset {}", self.pos)),
             }
@@ -325,30 +400,72 @@ pub fn parse_json(input: &str) -> Result<Value, String> {
 }
 
 pub fn emit_json(val: &Value) -> String {
-    let mut out = String::new();
-    write_json(val, 0, true, &mut out);
-    out.push('\n');
-    out
+    let mut out = OutBuf::in_memory();
+    write_json_out(val, 0, true, &mut out);
+    out.buf_mut().push('\n');
+    out.into_string()
 }
 
 fn emit_json_compact(val: &Value) -> String {
-    let mut out = String::new();
-    write_json(val, 0, false, &mut out);
+    let mut out = String::with_capacity(64);
+    write_json_str_buf(val, 0, false, &mut out);
     out
 }
 
-fn write_json(val: &Value, indent: usize, pretty: bool, out: &mut String) {
+fn write_json_out(val: &Value, indent: usize, pretty: bool, out: &mut OutBuf<'_>) {
+    match val {
+        Value::Array(items) if !items.is_empty() => {
+            out.buf_mut().push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.buf_mut().push(',');
+                }
+                if pretty {
+                    out.buf_mut().push('\n');
+                    push_spaces(out.buf_mut(), indent + 2);
+                }
+                write_json_out(item, indent + 2, pretty, out);
+                out.maybe_flush();
+            }
+            if pretty {
+                out.buf_mut().push('\n');
+                push_spaces(out.buf_mut(), indent);
+            }
+            out.buf_mut().push(']');
+        }
+        Value::Object(entries) if !entries.is_empty() => {
+            out.buf_mut().push('{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.buf_mut().push(',');
+                }
+                if pretty {
+                    out.buf_mut().push('\n');
+                    push_spaces(out.buf_mut(), indent + 2);
+                }
+                write_json_str(k, out.buf_mut());
+                out.buf_mut().push_str(if pretty { ": " } else { ":" });
+                write_json_out(v, indent + 2, pretty, out);
+                out.maybe_flush();
+            }
+            if pretty {
+                out.buf_mut().push('\n');
+                push_spaces(out.buf_mut(), indent);
+            }
+            out.buf_mut().push('}');
+        }
+        _ => write_json_str_buf(val, indent, pretty, out.buf_mut()),
+    }
+}
+
+fn write_json_str_buf(val: &Value, indent: usize, pretty: bool, out: &mut String) {
     match val {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Int(i) => out.push_str(&i.to_string()),
+        Value::Int(i) => push_i64(out, *i),
         Value::Float(f) => {
             if f.is_finite() {
-                let s = f.to_string();
-                out.push_str(&s);
-                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                    out.push_str(".0");
-                }
+                push_f64_with_decimal(out, *f);
             } else {
                 out.push_str("null");
             }
@@ -368,7 +485,7 @@ fn write_json(val: &Value, indent: usize, pretty: bool, out: &mut String) {
                     out.push('\n');
                     push_spaces(out, indent + 2);
                 }
-                write_json(item, indent + 2, pretty, out);
+                write_json_str_buf(item, indent + 2, pretty, out);
             }
             if pretty {
                 out.push('\n');
@@ -392,7 +509,7 @@ fn write_json(val: &Value, indent: usize, pretty: bool, out: &mut String) {
                 }
                 write_json_str(k, out);
                 out.push_str(if pretty { ": " } else { ":" });
-                write_json(v, indent + 2, pretty, out);
+                write_json_str_buf(v, indent + 2, pretty, out);
             }
             if pretty {
                 out.push('\n');
@@ -404,21 +521,40 @@ fn write_json(val: &Value, indent: usize, pretty: bool, out: &mut String) {
 }
 
 fn write_json_str(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{007f}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f {
+            if i > last {
+                out.push_str(&s[last..i]);
             }
-            c => out.push(c),
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => {
+                    let buf = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(b >> 4) as usize],
+                        HEX[(b & 0x0f) as usize],
+                    ];
+                    out.push_str(std::str::from_utf8(&buf).unwrap());
+                }
+            }
+            last = i + 1;
         }
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
     }
     out.push('"');
 }
@@ -427,10 +563,10 @@ fn write_json_str(s: &str, out: &mut String) {
 // YAML (clean block + flow subset)
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct YamlLine {
+#[derive(Debug, Clone, Copy)]
+struct YamlLine<'a> {
     indent: usize,
-    text: String,
+    text: &'a str,
     lineno: usize,
 }
 
@@ -497,6 +633,7 @@ fn parse_block_scalar_header(raw: &str) -> Option<BlockScalarHeader> {
 struct YamlStream<'a> {
     raw: Vec<&'a str>,
     pos: usize,
+    cached: Option<(usize, YamlLine<'a>)>,
 }
 
 impl<'a> YamlStream<'a> {
@@ -504,6 +641,7 @@ impl<'a> YamlStream<'a> {
         Self {
             raw: raw_text.lines().collect(),
             pos: 0,
+            cached: None,
         }
     }
 
@@ -519,9 +657,15 @@ impl<'a> YamlStream<'a> {
         }
     }
 
-    fn peek_line(&mut self) -> Result<Option<YamlLine>, String> {
+    fn peek_line(&mut self) -> Result<Option<YamlLine<'a>>, String> {
+        if let Some((cached_pos, line)) = self.cached {
+            if cached_pos == self.pos {
+                return Ok(Some(line));
+            }
+        }
         self.skip_ignored();
         if self.pos >= self.raw.len() {
+            self.cached = None;
             return Ok(None);
         }
         let stripped = strip_yaml_comment(self.raw[self.pos]);
@@ -533,15 +677,18 @@ impl<'a> YamlStream<'a> {
                 self.pos + 1
             ));
         }
-        Ok(Some(YamlLine {
+        let line = YamlLine {
             indent,
-            text: t[indent..].to_string(),
+            text: &t[indent..],
             lineno: self.pos + 1,
-        }))
+        };
+        self.cached = Some((self.pos, line));
+        Ok(Some(line))
     }
 
     fn advance(&mut self) {
         self.pos += 1;
+        self.cached = None;
     }
 
     fn read_block_scalar(
@@ -578,6 +725,7 @@ impl<'a> YamlStream<'a> {
             scan += 1;
         }
         self.pos = scan;
+        self.cached = None;
 
         let last_non_blank = collected.iter().rposition(|&(is_blank, _)| !is_blank);
         let Some(last_idx) = last_non_blank else {
@@ -741,14 +889,14 @@ fn parse_yaml_block(
     };
     if first.text == "-" || first.text.starts_with("- ") {
         parse_yaml_seq(stream, indent, depth)
-    } else if split_yaml_kv(&first.text).is_some() {
+    } else if split_yaml_kv(first.text).is_some() {
         parse_yaml_map(stream, indent, depth)
-    } else if let Some(hdr) = parse_block_scalar_header(&first.text) {
+    } else if let Some(hdr) = parse_block_scalar_header(first.text) {
         stream.advance();
         stream.read_block_scalar(hdr, first.indent)
     } else {
         stream.advance();
-        parse_yaml_scalar(&first.text)
+        parse_yaml_scalar(first.text)
     }
 }
 
@@ -831,7 +979,7 @@ fn parse_yaml_seq(
                 if next_line.text == "-" || next_line.text.starts_with("- ") {
                     break;
                 }
-                let (nk, nv) = split_yaml_kv(&next_line.text).ok_or_else(|| {
+                let (nk, nv) = split_yaml_kv(next_line.text).ok_or_else(|| {
                     format!("YAML line {}: expected key: value", next_line.lineno)
                 })?;
                 stream.advance();
@@ -870,7 +1018,7 @@ fn parse_yaml_map(
             "YAML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
         ));
     }
-    let mut entries = Vec::new();
+    let mut entries = ObjectBuilder::new();
     while let Some(line) = stream.peek_line()? {
         if line.indent < indent {
             break;
@@ -884,7 +1032,7 @@ fn parse_yaml_map(
         if line.text == "-" || line.text.starts_with("- ") {
             break;
         }
-        let (key, rest) = split_yaml_kv(&line.text)
+        let (key, rest) = split_yaml_kv(line.text)
             .ok_or_else(|| format!("YAML line {}: expected 'key: value'", line.lineno))?;
         stream.advance();
         let val = if rest.is_empty() {
@@ -904,9 +1052,9 @@ fn parse_yaml_map(
         } else {
             parse_yaml_inline_value_depth(rest, depth + 1)?
         };
-        set_key(&mut entries, key, val);
+        entries.insert(key, val);
     }
-    Ok(Value::Object(entries))
+    Ok(Value::Object(entries.finish()))
 }
 
 fn split_yaml_kv(text: &str) -> Option<(String, &str)> {
@@ -1011,7 +1159,7 @@ fn parse_yaml_flow_depth(text: &str, depth: usize) -> Result<Value, String> {
             return Ok(Value::Object(Vec::new()));
         }
         let parts = split_top_level(inner, ',');
-        let mut entries = Vec::new();
+        let mut entries = ObjectBuilder::new();
         for (i, part) in parts.iter().enumerate() {
             let p = part.trim();
             if p.is_empty() {
@@ -1027,9 +1175,9 @@ fn parse_yaml_flow_depth(text: &str, depth: usize) -> Result<Value, String> {
             } else {
                 parse_yaml_inline_value_depth(v, depth + 1)?
             };
-            set_key(&mut entries, k, val);
+            entries.insert(k, val);
         }
-        return Ok(Value::Object(entries));
+        return Ok(Value::Object(entries.finish()));
     }
     parse_yaml_scalar(t)
 }
@@ -1047,16 +1195,20 @@ fn parse_yaml_scalar(text: &str) -> Result<Value, String> {
         "true" | "True" | "TRUE" => Ok(Value::Bool(true)),
         "false" | "False" | "FALSE" => Ok(Value::Bool(false)),
         _ => {
-            if let Ok(i) = t.parse::<i64>() {
-                return Ok(Value::Int(i));
-            }
-            if (t.contains('.') || t.contains('e') || t.contains('E'))
-                && !t.starts_with("0x")
-                && !t.starts_with("0X")
-            {
-                if let Ok(f) = t.parse::<f64>() {
-                    if f.is_finite() {
-                        return Ok(Value::Float(f));
+            if let Some(&first) = t.as_bytes().first() {
+                if matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') {
+                    if let Ok(i) = t.parse::<i64>() {
+                        return Ok(Value::Int(i));
+                    }
+                    if (t.contains('.') || t.contains('e') || t.contains('E'))
+                        && !t.starts_with("0x")
+                        && !t.starts_with("0X")
+                    {
+                        if let Ok(f) = t.parse::<f64>() {
+                            if f.is_finite() {
+                                return Ok(Value::Float(f));
+                            }
+                        }
                     }
                 }
             }
@@ -1066,100 +1218,105 @@ fn parse_yaml_scalar(text: &str) -> Result<Value, String> {
 }
 
 pub fn emit_yaml(val: &Value) -> String {
-    let mut out = String::new();
-    write_yaml(val, 0, &mut out);
-    if !out.ends_with('\n') {
-        out.push('\n');
+    let mut out = OutBuf::in_memory();
+    write_yaml_out(val, 0, &mut out);
+    if !out.ends_with_byte(b'\n') {
+        out.buf_mut().push('\n');
     }
-    out
+    out.into_string()
 }
 
-fn write_yaml(val: &Value, indent: usize, out: &mut String) {
+fn write_yaml_out(val: &Value, indent: usize, out: &mut OutBuf<'_>) {
     match val {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Int(i) => out.push_str(&i.to_string()),
+        Value::Null => out.buf_mut().push_str("null"),
+        Value::Bool(b) => out.buf_mut().push_str(if *b { "true" } else { "false" }),
+        Value::Int(i) => push_i64(out.buf_mut(), *i),
         Value::Float(f) => {
             if f.is_finite() {
-                let s = f.to_string();
-                out.push_str(&s);
-                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                    out.push_str(".0");
-                }
+                push_f64_with_decimal(out.buf_mut(), *f);
             } else {
-                out.push_str("null");
+                out.buf_mut().push_str("null");
             }
         }
-        Value::Str(s) => write_yaml_str(s, out),
+        Value::Str(s) => write_yaml_str(s, out.buf_mut()),
         Value::Array(items) => {
             if items.is_empty() {
-                out.push_str("[]");
+                out.buf_mut().push_str("[]");
                 return;
             }
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
-                    out.push('\n');
-                    push_spaces(out, indent);
+                    out.buf_mut().push('\n');
+                    push_spaces(out.buf_mut(), indent);
                 }
                 match item {
                     Value::Object(entries) if !entries.is_empty() => {
-                        out.push_str("- ");
-                        write_yaml_map(entries, indent + 2, true, out);
+                        out.buf_mut().push_str("- ");
+                        write_yaml_map_out(entries, indent + 2, true, out);
                     }
                     Value::Array(sub) if !sub.is_empty() => {
-                        out.push_str("-\n");
-                        push_spaces(out, indent + 2);
-                        write_yaml(item, indent + 2, out);
+                        out.buf_mut().push_str("-\n");
+                        push_spaces(out.buf_mut(), indent + 2);
+                        write_yaml_out(item, indent + 2, out);
                     }
                     _ => {
-                        out.push_str("- ");
-                        write_yaml(item, indent + 2, out);
+                        out.buf_mut().push_str("- ");
+                        write_yaml_out(item, indent + 2, out);
                     }
                 }
+                out.maybe_flush();
             }
         }
         Value::Object(entries) => {
             if entries.is_empty() {
-                out.push_str("{}");
+                out.buf_mut().push_str("{}");
                 return;
             }
-            write_yaml_map(entries, indent, false, out);
+            write_yaml_map_out(entries, indent, false, out);
         }
     }
 }
 
-fn write_yaml_map(
+fn write_yaml_map_out(
     entries: &[(String, Value)],
     indent: usize,
     inline_first: bool,
-    out: &mut String,
+    out: &mut OutBuf<'_>,
 ) {
     for (idx, (k, v)) in entries.iter().enumerate() {
         if idx > 0 {
-            out.push('\n');
-            push_spaces(out, indent);
+            out.buf_mut().push('\n');
+            push_spaces(out.buf_mut(), indent);
         } else if !inline_first {
             // caller already indented
         }
-        write_yaml_key(k, out);
-        out.push(':');
+        write_yaml_key(k, out.buf_mut());
+        out.buf_mut().push(':');
         match v {
             Value::Array(items) if !items.is_empty() => {
-                out.push('\n');
-                push_spaces(out, indent + 2);
-                write_yaml(v, indent + 2, out);
+                out.buf_mut().push('\n');
+                push_spaces(out.buf_mut(), indent + 2);
+                write_yaml_out(v, indent + 2, out);
             }
             Value::Object(sub) if !sub.is_empty() => {
-                out.push('\n');
-                push_spaces(out, indent + 2);
-                write_yaml(v, indent + 2, out);
+                out.buf_mut().push('\n');
+                push_spaces(out.buf_mut(), indent + 2);
+                write_yaml_out(v, indent + 2, out);
             }
             _ => {
-                out.push(' ');
-                write_yaml(v, indent + 2, out);
+                out.buf_mut().push(' ');
+                write_yaml_out(v, indent + 2, out);
             }
         }
+        out.maybe_flush();
     }
+}
+
+fn might_parse_as_number(s: &str) -> bool {
+    matches!(
+        s.as_bytes().first(),
+        Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'i' | b'I' | b'n' | b'N')
+    )
 }
 
 fn write_yaml_key(k: &str, out: &mut String) {
@@ -1170,7 +1327,7 @@ fn write_yaml_key(k: &str, out: &mut String) {
             k,
             "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "True" | "False" | "Null"
         )
-        && k.parse::<f64>().is_err()
+        && (!might_parse_as_number(k) || k.parse::<f64>().is_err())
     {
         out.push_str(k);
     } else {
@@ -1225,8 +1382,7 @@ fn write_yaml_str(s: &str, out: &mut String) {
                 | "off"
                 | "..."
         )
-        || s.parse::<i64>().is_ok()
-        || s.parse::<f64>().is_ok();
+        || (might_parse_as_number(s) && (s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok()));
     if needs_quote {
         write_json_str(s, out);
     } else {
@@ -2018,23 +2174,50 @@ fn insert_dotted(
 }
 
 pub fn emit_toml(val: &Value) -> Result<String, String> {
-    let entries = match val {
-        Value::Object(entries) => entries.clone(),
-        Value::Array(_) => vec![("items".to_string(), val.clone())],
-        _ => return Err("TOML requires an object/table root (or array of tables)".to_string()),
-    };
-    let mut out = String::new();
-    write_toml_table(&[], &entries, &mut out)?;
-    if !out.ends_with('\n') {
-        out.push('\n');
+    let mut out = OutBuf::in_memory();
+    write_toml_root(val, &mut out)?;
+    if !out.ends_with_byte(b'\n') {
+        out.buf_mut().push('\n');
     }
-    Ok(out)
+    Ok(out.into_string())
 }
 
-fn write_toml_table(
-    prefix: &[String],
-    entries: &[(String, Value)],
-    out: &mut String,
+fn write_toml_root(val: &Value, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let mut path: Vec<&str> = Vec::new();
+    match val {
+        Value::Object(entries) => write_toml_table(&mut path, entries, out),
+        Value::Array(items) => {
+            if !items.is_empty() && items.iter().all(|x| matches!(x, Value::Object(_))) {
+                path.push("items");
+                for item in items {
+                    if let Value::Object(sub) = item {
+                        if !out.is_empty() && !out.ends_with_double_newline() {
+                            out.buf_mut().push('\n');
+                        }
+                        out.buf_mut().push_str("[[");
+                        write_toml_path(&path, out.buf_mut());
+                        out.buf_mut().push_str("]]\n");
+                        write_toml_table(&mut path, sub, out)?;
+                        out.maybe_flush();
+                    }
+                }
+                path.pop();
+                Ok(())
+            } else {
+                out.buf_mut().push_str("items = ");
+                write_toml_inline_val(val, out.buf_mut())?;
+                out.buf_mut().push('\n');
+                Ok(())
+            }
+        }
+        _ => Err("TOML requires an object/table root (or array of tables)".to_string()),
+    }
+}
+
+fn write_toml_table<'a>(
+    path: &mut Vec<&'a str>,
+    entries: &'a [(String, Value)],
+    out: &mut OutBuf<'_>,
 ) -> Result<(), String> {
     // Pass 1: scalar & non-table-array fields first.
     for (k, v) in entries {
@@ -2047,41 +2230,46 @@ fn write_toml_table(
             }
             Value::Null => continue,
             _ => {
-                write_toml_key(k, out);
-                out.push_str(" = ");
-                write_toml_inline_val(v, out)?;
-                out.push('\n');
+                write_toml_key(k, out.buf_mut());
+                out.buf_mut().push_str(" = ");
+                write_toml_inline_val(v, out.buf_mut())?;
+                out.buf_mut().push('\n');
+                out.maybe_flush();
             }
         }
     }
     // Pass 2: nested tables and arrays of tables.
     for (k, v) in entries {
-        let mut path = prefix.to_vec();
-        path.push(k.clone());
         match v {
             Value::Object(sub) => {
-                if !out.is_empty() && !out.ends_with("\n\n") {
-                    out.push('\n');
+                path.push(k.as_str());
+                if !out.is_empty() && !out.ends_with_double_newline() {
+                    out.buf_mut().push('\n');
                 }
-                out.push('[');
-                write_toml_path(&path, out);
-                out.push_str("]\n");
-                write_toml_table(&path, sub, out)?;
+                out.buf_mut().push('[');
+                write_toml_path(path, out.buf_mut());
+                out.buf_mut().push_str("]\n");
+                write_toml_table(path, sub, out)?;
+                path.pop();
+                out.maybe_flush();
             }
             Value::Array(items)
                 if !items.is_empty() && items.iter().all(|x| matches!(x, Value::Object(_))) =>
             {
+                path.push(k.as_str());
                 for item in items {
                     if let Value::Object(sub) = item {
-                        if !out.is_empty() && !out.ends_with("\n\n") {
-                            out.push('\n');
+                        if !out.is_empty() && !out.ends_with_double_newline() {
+                            out.buf_mut().push('\n');
                         }
-                        out.push_str("[[");
-                        write_toml_path(&path, out);
-                        out.push_str("]]\n");
-                        write_toml_table(&path, sub, out)?;
+                        out.buf_mut().push_str("[[");
+                        write_toml_path(path, out.buf_mut());
+                        out.buf_mut().push_str("]]\n");
+                        write_toml_table(path, sub, out)?;
+                        out.maybe_flush();
                     }
                 }
+                path.pop();
             }
             _ => {}
         }
@@ -2089,7 +2277,7 @@ fn write_toml_table(
     Ok(())
 }
 
-fn write_toml_path(path: &[String], out: &mut String) {
+fn write_toml_path(path: &[&str], out: &mut String) {
     for (i, seg) in path.iter().enumerate() {
         if i > 0 {
             out.push('.');
@@ -2113,16 +2301,12 @@ fn write_toml_inline_val(val: &Value, out: &mut String) -> Result<(), String> {
     match val {
         Value::Null => return Err("TOML does not support null values inside arrays".to_string()),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Int(i) => out.push_str(&i.to_string()),
+        Value::Int(i) => push_i64(out, *i),
         Value::Float(f) => {
             if !f.is_finite() {
                 return Err("TOML does not support non-finite float values".to_string());
             }
-            let s = f.to_string();
-            out.push_str(&s);
-            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                out.push_str(".0");
-            }
+            push_f64_with_decimal(out, *f);
         }
         Value::Str(s) => write_json_str(s, out),
         Value::Array(items) => {
@@ -2160,88 +2344,251 @@ fn write_toml_inline_val(val: &Value, out: &mut String) -> Result<(), String> {
 // CSV / TSV (RFC 4180)
 // ============================================================================
 
-pub fn parse_delimited(input: &str, delim: char) -> Result<Value, String> {
+/// Visit every parsed RFC 4180 CSV/TSV row in order without retaining all rows in memory.
+fn for_each_delimited_row<F>(input: &str, delim: char, mut on_row: F) -> Result<(), String>
+where
+    F: FnMut(Vec<String>),
+{
     let text = input.trim_start_matches('\u{feff}');
-    let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut row_had_quotes = false;
-    let mut chars = text.chars().peekable();
 
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
+    if delim.is_ascii() {
+        let delim_b = delim as u8;
+        let bytes = text.as_bytes();
+        let mut pos = 0usize;
+        let mut row_had_quotes = false;
+        let mut in_quotes = false;
+        let mut field = String::new();
+        let mut field_started = false;
+        let mut chunk_start = 0usize;
+
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if in_quotes {
+                if b == b'"' {
+                    if pos > chunk_start {
+                        field.push_str(&text[chunk_start..pos]);
+                    }
+                    if bytes.get(pos + 1) == Some(&b'"') {
+                        field.push('"');
+                        pos += 2;
+                        chunk_start = pos;
+                    } else {
+                        in_quotes = false;
+                        pos += 1;
+                        chunk_start = pos;
+                    }
                 } else {
-                    in_quotes = false;
+                    pos += 1;
                 }
+            } else if b == b'"' && !field_started && pos == chunk_start {
+                in_quotes = true;
+                row_had_quotes = true;
+                field_started = true;
+                pos += 1;
+                chunk_start = pos;
+            } else if b == delim_b {
+                let cell = if field.is_empty() {
+                    text[chunk_start..pos].to_string()
+                } else {
+                    if pos > chunk_start {
+                        field.push_str(&text[chunk_start..pos]);
+                    }
+                    std::mem::take(&mut field)
+                };
+                row.push(cell);
+                field_started = false;
+                pos += 1;
+                chunk_start = pos;
+            } else if b == b'\r' || b == b'\n' {
+                let cell = if field.is_empty() {
+                    text[chunk_start..pos].to_string()
+                } else {
+                    if pos > chunk_start {
+                        field.push_str(&text[chunk_start..pos]);
+                    }
+                    std::mem::take(&mut field)
+                };
+                row.push(cell);
+                if b == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+                if row_had_quotes || !(row.len() == 1 && row[0].is_empty()) {
+                    let next_cap = row.len();
+                    on_row(std::mem::replace(&mut row, Vec::with_capacity(next_cap)));
+                } else {
+                    row.clear();
+                }
+                row_had_quotes = false;
+                field_started = false;
+                chunk_start = pos;
+            } else {
+                field_started = true;
+                pos += 1;
+            }
+        }
+        if in_quotes {
+            return Err("CSV/TSV: unterminated quoted field".to_string());
+        }
+        if row_had_quotes || !field.is_empty() || chunk_start < pos || !row.is_empty() {
+            let cell = if field.is_empty() {
+                text[chunk_start..pos].to_string()
+            } else {
+                if pos > chunk_start {
+                    field.push_str(&text[chunk_start..pos]);
+                }
+                field
+            };
+            row.push(cell);
+            on_row(row);
+        }
+    } else {
+        let mut field = String::new();
+        let mut in_quotes = false;
+        let mut row_had_quotes = false;
+        let mut chars = text.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    field.push(ch);
+                }
+            } else if ch == '"' && field.is_empty() {
+                in_quotes = true;
+                row_had_quotes = true;
+            } else if ch == delim {
+                row.push(std::mem::take(&mut field));
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                if row_had_quotes || !(row.len() == 1 && row[0].is_empty()) {
+                    on_row(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+                row_had_quotes = false;
+            } else if ch == '\n' {
+                row.push(std::mem::take(&mut field));
+                if row_had_quotes || !(row.len() == 1 && row[0].is_empty()) {
+                    on_row(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+                row_had_quotes = false;
             } else {
                 field.push(ch);
             }
-        } else if ch == '"' && field.is_empty() {
-            in_quotes = true;
-            row_had_quotes = true;
-        } else if ch == delim {
-            row.push(std::mem::take(&mut field));
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+        }
+        if in_quotes {
+            return Err("CSV/TSV: unterminated quoted field".to_string());
+        }
+        if row_had_quotes || !field.is_empty() || !row.is_empty() {
+            row.push(field);
+            on_row(row);
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_delimited(input: &str, delim: char) -> Result<Value, String> {
+    let mut headers: Option<Vec<String>> = None;
+    let mut out: Vec<Value> = Vec::new();
+    for_each_delimited_row(input, delim, |r| {
+        if let Some(ref hdrs) = headers {
+            let mut cell_iter = r.into_iter();
+            let mut obj = Vec::with_capacity(hdrs.len());
+            for h in hdrs {
+                let cell = cell_iter.next().unwrap_or_default();
+                obj.push((h.clone(), Value::Str(cell)));
             }
-            row.push(std::mem::take(&mut field));
-            if row_had_quotes || !(row.len() == 1 && row[0].is_empty()) {
-                rows.push(std::mem::take(&mut row));
-            } else {
-                row.clear();
-            }
-            row_had_quotes = false;
-        } else if ch == '\n' {
-            row.push(std::mem::take(&mut field));
-            if row_had_quotes || !(row.len() == 1 && row[0].is_empty()) {
-                rows.push(std::mem::take(&mut row));
-            } else {
-                row.clear();
-            }
-            row_had_quotes = false;
+            out.push(Value::Object(obj));
         } else {
-            field.push(ch);
+            headers = Some(r);
         }
-    }
-    if in_quotes {
-        return Err("CSV/TSV: unterminated quoted field".to_string());
-    }
-    if row_had_quotes || !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
-    }
-    if rows.is_empty() {
-        return Ok(Value::Array(Vec::new()));
-    }
-    let headers = rows[0].clone();
-    let mut out = Vec::with_capacity(rows.len().saturating_sub(1));
-    for r in rows.into_iter().skip(1) {
-        let mut obj = Vec::with_capacity(headers.len());
-        for (i, h) in headers.iter().enumerate() {
-            let cell = r.get(i).cloned().unwrap_or_default();
-            obj.push((h.clone(), Value::Str(cell)));
-        }
-        out.push(Value::Object(obj));
-    }
+    })?;
     Ok(Value::Array(out))
 }
 
+/// Stream CSV/TSV directly to pretty JSON without constructing an intermediate `Value` AST,
+/// producing byte-for-byte identical output to `emit_json(&parse_delimited(input, delim)?)`.
+fn stream_delimited_to_json(input: &str, delim: char, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let mut encoded_headers: Option<Vec<String>> = None;
+    let mut row_count = 0usize;
+
+    for_each_delimited_row(input, delim, |r| {
+        if let Some(ref hdrs) = encoded_headers {
+            let buf = out.buf_mut();
+            if row_count == 0 {
+                buf.push_str("[\n  ");
+            } else {
+                buf.push_str(",\n  ");
+            }
+            if hdrs.is_empty() {
+                buf.push_str("{}");
+            } else {
+                buf.push('{');
+                for (i, h_json) in hdrs.iter().enumerate() {
+                    if i > 0 {
+                        buf.push(',');
+                    }
+                    buf.push_str("\n    ");
+                    buf.push_str(h_json);
+                    buf.push_str(": ");
+                    let cell = r.get(i).map(String::as_str).unwrap_or("");
+                    write_json_str(cell, buf);
+                }
+                buf.push_str("\n  }");
+            }
+            row_count += 1;
+            out.maybe_flush();
+        } else {
+            let pre_encoded: Vec<String> = r
+                .iter()
+                .map(|h| {
+                    let mut s = String::with_capacity(h.len() + 2);
+                    write_json_str(h, &mut s);
+                    s
+                })
+                .collect();
+            encoded_headers = Some(pre_encoded);
+        }
+    })?;
+
+    if row_count == 0 {
+        out.buf_mut().push_str("[]\n");
+    } else {
+        out.buf_mut().push_str("\n]\n");
+    }
+    Ok(())
+}
+
 pub fn emit_delimited(val: &Value, delim: char) -> Result<String, String> {
-    let rows: Vec<Vec<(String, Value)>> = match val {
+    let mut out = OutBuf::in_memory();
+    write_delimited_out(val, delim, &mut out)?;
+    Ok(out.into_string())
+}
+
+fn write_delimited_out(val: &Value, delim: char, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let rows: Vec<&[(String, Value)]> = match val {
         Value::Array(items) => {
             if items.is_empty() {
-                return Ok(String::new());
+                return Ok(());
             }
             let mut objs = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    Value::Object(map) => objs.push(map.clone()),
+                    Value::Object(map) => objs.push(map.as_slice()),
                     _ => {
                         return Err(
                             "CSV/TSV output requires an array of objects or a single object"
@@ -2257,89 +2604,280 @@ pub fn emit_delimited(val: &Value, delim: char) -> Result<String, String> {
             if map.len() == 1 {
                 if let Value::Array(items) = &map[0].1 {
                     if !items.is_empty() && items.iter().all(|x| matches!(x, Value::Object(_))) {
-                        return emit_delimited(&map[0].1, delim);
+                        return write_delimited_out(&map[0].1, delim, out);
                     }
                 }
             }
-            vec![map.clone()]
+            vec![map.as_slice()]
         }
         _ => return Err("CSV/TSV output requires an object or array of objects".to_string()),
     };
 
-    let mut headers: Vec<String> = Vec::new();
+    let mut headers: Vec<&str> = Vec::new();
+    let mut seen_headers: HashSet<&str> = HashSet::new();
     for obj in &rows {
-        for (k, _) in obj {
-            if !headers.contains(k) {
-                headers.push(k.clone());
+        for (k, _) in *obj {
+            if seen_headers.insert(k.as_str()) {
+                headers.push(k.as_str());
             }
         }
     }
 
     let single_col = headers.len() == 1;
-    let mut out = String::new();
-    write_delim_row(
-        headers.iter().map(|s| s.as_str()),
-        delim,
-        single_col,
-        &mut out,
-    );
-    for obj in &rows {
-        let cells: Vec<String> = headers
-            .iter()
-            .map(|h| match obj.iter().find(|(k, _)| k == h).map(|(_, v)| v) {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::Str(s)) => s.clone(),
-                Some(Value::Bool(b)) => b.to_string(),
-                Some(Value::Int(i)) => i.to_string(),
-                Some(Value::Float(f)) => f.to_string(),
-                Some(other) => emit_json_compact(other),
-            })
-            .collect();
-        write_delim_row(
-            cells.iter().map(|s| s.as_str()),
-            delim,
-            single_col,
-            &mut out,
-        );
-    }
-    Ok(out)
-}
 
-fn write_delim_row<'a>(
-    cells: impl Iterator<Item = &'a str>,
-    delim: char,
-    single_col: bool,
-    out: &mut String,
-) {
-    for (i, cell) in cells.enumerate() {
+    for (i, &h) in headers.iter().enumerate() {
         if i > 0 {
-            out.push(delim);
+            out.buf_mut().push(delim);
         }
-        if (single_col && cell.is_empty())
-            || cell.contains(delim)
-            || cell.contains('"')
-            || cell.contains('\n')
-            || cell.contains('\r')
-        {
-            out.push('"');
-            for ch in cell.chars() {
-                if ch == '"' {
-                    out.push_str("\"\"");
-                } else {
-                    out.push(ch);
+        write_delim_cell(h, delim, single_col, out.buf_mut());
+    }
+    out.buf_mut().push('\n');
+
+    for obj in &rows {
+        let buf = out.buf_mut();
+        for (col_idx, &h) in headers.iter().enumerate() {
+            if col_idx > 0 {
+                buf.push(delim);
+            }
+            // Fast path: rows in tabular datasets almost always match header column order.
+            let val_opt = match obj.get(col_idx) {
+                Some((k, v)) if k == h => Some(v),
+                _ => obj.iter().find(|(k, _)| k == h).map(|(_, v)| v),
+            };
+            match val_opt {
+                None | Some(Value::Null) => {
+                    if single_col {
+                        buf.push_str("\"\"");
+                    }
+                }
+                Some(Value::Str(s)) => write_delim_cell(s, delim, single_col, buf),
+                Some(Value::Bool(b)) => buf.push_str(if *b { "true" } else { "false" }),
+                Some(Value::Int(i)) => push_i64(buf, *i),
+                Some(Value::Float(f)) => {
+                    let _ = write!(buf, "{f}");
+                }
+                Some(other) => {
+                    let compact = emit_json_compact(other);
+                    write_delim_cell(&compact, delim, single_col, buf);
                 }
             }
-            out.push('"');
-        } else {
-            out.push_str(cell);
         }
+        buf.push('\n');
+        out.maybe_flush();
     }
-    out.push('\n');
+    Ok(())
+}
+
+fn write_delim_cell(cell: &str, delim: char, single_col: bool, out: &mut String) {
+    let needs_quote = if single_col && cell.is_empty() {
+        true
+    } else if delim.is_ascii() {
+        let db = delim as u8;
+        cell.bytes()
+            .any(|b| b == db || b == b'"' || b == b'\n' || b == b'\r')
+    } else {
+        cell.contains(delim) || cell.contains('"') || cell.contains('\n') || cell.contains('\r')
+    };
+
+    if needs_quote {
+        out.push('"');
+        let bytes = cell.as_bytes();
+        let mut last = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                if i > last {
+                    out.push_str(&cell[last..i]);
+                }
+                out.push_str("\"\"");
+                last = i + 1;
+            }
+        }
+        if last < cell.len() {
+            out.push_str(&cell[last..]);
+        }
+        out.push('"');
+    } else {
+        out.push_str(cell);
+    }
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
+
+const FLUSH_THRESHOLD: usize = 64 * 1024;
+
+struct OutBuf<'a> {
+    buf: String,
+    writer: Option<&'a mut dyn io::Write>,
+    written_any: bool,
+    last_two: [u8; 2],
+    io_err: Option<String>,
+}
+
+impl<'a> OutBuf<'a> {
+    fn in_memory() -> Self {
+        Self {
+            buf: String::new(),
+            writer: None,
+            written_any: false,
+            last_two: [0, 0],
+            io_err: None,
+        }
+    }
+
+    fn streaming(writer: &'a mut dyn io::Write) -> Self {
+        Self {
+            buf: String::with_capacity(FLUSH_THRESHOLD + 1024),
+            writer: Some(writer),
+            written_any: false,
+            last_two: [0, 0],
+            io_err: None,
+        }
+    }
+
+    #[inline]
+    fn buf_mut(&mut self) -> &mut String {
+        &mut self.buf
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.written_any && self.buf.is_empty()
+    }
+
+    #[inline]
+    fn ends_with_byte(&self, b: u8) -> bool {
+        if let Some(&last) = self.buf.as_bytes().last() {
+            last == b
+        } else {
+            self.written_any && self.last_two[1] == b
+        }
+    }
+
+    #[inline]
+    fn ends_with_double_newline(&self) -> bool {
+        let bs = self.buf.as_bytes();
+        match bs.len() {
+            0 => self.written_any && self.last_two == *b"\n\n",
+            1 => self.written_any && self.last_two[1] == b'\n' && bs[0] == b'\n',
+            n => bs[n - 2] == b'\n' && bs[n - 1] == b'\n',
+        }
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) {
+        if self.writer.is_some() && self.buf.len() >= FLUSH_THRESHOLD {
+            self.flush_now();
+        }
+    }
+
+    fn flush_now(&mut self) {
+        if self.io_err.is_some() || self.buf.is_empty() {
+            return;
+        }
+        if let Some(ref mut w) = self.writer {
+            let bs = self.buf.as_bytes();
+            let n = bs.len();
+            if n >= 2 {
+                self.last_two = [bs[n - 2], bs[n - 1]];
+            } else if n == 1 {
+                self.last_two = [self.last_two[1], bs[0]];
+            }
+            self.written_any = true;
+            if let Err(e) = w.write_all(bs) {
+                self.io_err = Some(format!("Failed to write converted data: {e}"));
+            }
+            self.buf.clear();
+        }
+    }
+
+    fn finish_writer(mut self) -> Result<(), String> {
+        self.flush_now();
+        if let Some(err) = self.io_err {
+            return Err(err);
+        }
+        if let Some(w) = self.writer {
+            w.flush()
+                .map_err(|e| format!("Failed to flush converted data: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn into_string(self) -> String {
+        self.buf
+    }
+}
+
+struct ObjectBuilder {
+    entries: Vec<(String, Value)>,
+    index: Option<HashMap<String, usize>>,
+}
+
+impl ObjectBuilder {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: None,
+        }
+    }
+
+    fn insert(&mut self, key: String, val: Value) {
+        if let Some(ref mut map) = self.index {
+            if let Some(&idx) = map.get(&key) {
+                self.entries[idx].1 = val;
+            } else {
+                let idx = self.entries.len();
+                map.insert(key.clone(), idx);
+                self.entries.push((key, val));
+            }
+            return;
+        }
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
+            *existing = val;
+            return;
+        }
+        self.entries.push((key, val));
+        if self.entries.len() == 16 {
+            let mut map = HashMap::with_capacity(32);
+            for (idx, (k, _)) in self.entries.iter().enumerate() {
+                map.insert(k.clone(), idx);
+            }
+            self.index = Some(map);
+        }
+    }
+
+    fn finish(self) -> Vec<(String, Value)> {
+        self.entries
+    }
+}
+
+fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    let mut v = n.unsigned_abs();
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[i..]).unwrap());
+}
+
+fn push_f64_with_decimal(out: &mut String, f: f64) {
+    let start = out.len();
+    let _ = write!(out, "{f}");
+    let written = &out.as_bytes()[start..];
+    if !written.iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+        out.push_str(".0");
+    }
+}
 
 fn set_key(entries: &mut Vec<(String, Value)>, key: String, val: Value) {
     if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
@@ -2349,9 +2887,12 @@ fn set_key(entries: &mut Vec<(String, Value)>, key: String, val: Value) {
     }
 }
 
-fn push_spaces(out: &mut String, count: usize) {
-    for _ in 0..count {
-        out.push(' ');
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                                                ";
+    while count > 0 {
+        let take = count.min(SPACES.len());
+        out.push_str(&SPACES[..take]);
+        count -= take;
     }
 }
 
@@ -3198,6 +3739,99 @@ items:
                 ("a", Value::Str("|".into())),
                 ("b", Value::Str(">".into())),
             ])
+        );
+    }
+
+    #[test]
+    fn optimized_byte_slice_parsers_and_streaming_writers_handle_utf8_escapes_and_large_objects() {
+        // Multi-byte UTF-8 interleaved with escapes, control chars, and surrogate pairs.
+        let tricky_json = r#"{"plain":"café 日本語 🚀","escaped":"é\"\\/\b\f\n\r\t\u001f\uD83D\uDE80日本語","min":-9223372036854775808,"max":9223372036854775807}"#;
+        let parsed = parse_json(tricky_json).unwrap();
+        let emitted = emit_json(&parsed);
+        assert_eq!(parse_json(&emitted).unwrap(), parsed);
+
+        // Invalid escape followed by multi-byte UTF-8 returns Err cleanly without panicking.
+        assert!(parse_json("\"\\é\"").is_err());
+
+        // push_i64 matches std Display across boundary values.
+        for n in [i64::MIN, i64::MIN + 1, -1, 0, 1, 42, i64::MAX - 1, i64::MAX] {
+            let mut s = String::new();
+            push_i64(&mut s, n);
+            assert_eq!(s, n.to_string());
+        }
+
+        // Large object (> 16 keys crossing ObjectBuilder HashMap threshold) preserves insertion
+        // order and last-value-wins duplicate overwrite semantics in both JSON and YAML.
+        let mut json_obj = String::from("{");
+        let mut yaml_obj = String::new();
+        for i in 0..40 {
+            if i > 0 {
+                json_obj.push(',');
+            }
+            json_obj.push_str(&format!("\"k{i:02}\":{i}"));
+            yaml_obj.push_str(&format!("k{i:02}: {i}\n"));
+        }
+        // Overwrite early and late duplicate keys.
+        json_obj.push_str(",\"k00\":999,\"k25\":888}");
+        yaml_obj.push_str("k00: 999\nk25: 888\n");
+
+        let Value::Object(j_entries) = parse_json(&json_obj).unwrap() else {
+            panic!("expected JSON object");
+        };
+        let Value::Object(y_entries) = parse_yaml(&yaml_obj).unwrap() else {
+            panic!("expected YAML object");
+        };
+        assert_eq!(j_entries.len(), 40);
+        assert_eq!(j_entries, y_entries);
+        assert_eq!(j_entries[0], ("k00".to_string(), Value::Int(999)));
+        assert_eq!(j_entries[25], ("k25".to_string(), Value::Int(888)));
+        assert_eq!(j_entries[39], ("k39".to_string(), Value::Int(39)));
+
+        // Streaming convert_data_to_writer across >64 KiB output (crossing FLUSH_THRESHOLD)
+        // matches in-memory convert_data byte-for-byte for JSON/YAML/TOML/CSV/TSV.
+        let mut big_csv = String::from("\u{feff}id,label,notes\r\n");
+        for i in 0..1200 {
+            big_csv.push_str(&format!(
+                "{i:04},\"café 日本語 🚀 #{i}\",\"line1\nwith \"\"quotes\"\" & comma, {i}\"\r\n"
+            ));
+        }
+        let expected_json = emit_json(&parse_delimited(&big_csv, ',').unwrap());
+        assert!(expected_json.len() > FLUSH_THRESHOLD);
+        let fast_json = convert_data(&big_csv, Format::Csv, Format::Json).unwrap();
+        assert_eq!(fast_json, expected_json);
+
+        let mut streamed_json = Vec::new();
+        convert_data_to_writer(
+            big_csv.clone(),
+            Format::Csv,
+            Format::Json,
+            &mut streamed_json,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(streamed_json).unwrap(), expected_json);
+
+        // Streamed JSON -> YAML, JSON -> TOML, and JSON -> CSV match convert_data byte-for-byte.
+        for target in [Format::Yaml, Format::Toml, Format::Csv, Format::Tsv] {
+            let mem = convert_data(&expected_json, Format::Json, target).unwrap();
+            let mut streamed = Vec::new();
+            convert_data_to_writer(expected_json.clone(), Format::Json, target, &mut streamed)
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(streamed).unwrap(),
+                mem,
+                "streaming mismatch for JSON -> {target}"
+            );
+        }
+
+        // Single-column quoted empty cell and header-only CSV stream cleanly to JSON.
+        let one_col = "col\n\"\"\nval\n";
+        assert_eq!(
+            convert_data(one_col, Format::Csv, Format::Json).unwrap(),
+            emit_json(&parse_delimited(one_col, ',').unwrap())
+        );
+        assert_eq!(
+            convert_data("only_header\n", Format::Csv, Format::Json).unwrap(),
+            "[]\n"
         );
     }
 }
