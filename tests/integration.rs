@@ -1523,3 +1523,188 @@ fn cli_parallel_same_stem_into_flat_out_dir_never_clobbers() {
         "expected 4 unique reserved destinations, got: {dests:?}"
     );
 }
+
+#[test]
+fn cli_info_probe_and_shell_completions() {
+    let dir = TempWorkDir::new("cli_info_completions");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Craft minimal valid binary headers for PNG, GIF, BMP (top-down), and misnamed WebP (.jpg).
+    let mut png_bytes = Vec::new();
+    png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_bytes.extend_from_slice(&13u32.to_be_bytes());
+    png_bytes.extend_from_slice(b"IHDR");
+    png_bytes.extend_from_slice(&1920u32.to_be_bytes());
+    png_bytes.extend_from_slice(&1080u32.to_be_bytes());
+    png_bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let png_path = dir.path().join("hero.png");
+    fs::write(&png_path, &png_bytes).unwrap();
+
+    let mut gif_bytes = Vec::new();
+    gif_bytes.extend_from_slice(b"GIF89a");
+    gif_bytes.extend_from_slice(&320u16.to_le_bytes());
+    gif_bytes.extend_from_slice(&240u16.to_le_bytes());
+    gif_bytes.extend_from_slice(&[0x80, 0x00, 0x00]);
+    let gif_path = dir.path().join("loop.gif");
+    fs::write(&gif_path, &gif_bytes).unwrap();
+
+    let mut bmp_bytes = vec![0u8; 54];
+    bmp_bytes[0..2].copy_from_slice(b"BM");
+    bmp_bytes[2..6].copy_from_slice(&54u32.to_le_bytes());
+    bmp_bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp_bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp_bytes[18..22].copy_from_slice(&640i32.to_le_bytes());
+    bmp_bytes[22..26].copy_from_slice(&(-480i32).to_le_bytes());
+    let bmp_path = dir.path().join("topdown.bmp");
+    fs::write(&bmp_path, &bmp_bytes).unwrap();
+
+    let mut webp_bytes = vec![0u8; 25];
+    webp_bytes[0..4].copy_from_slice(b"RIFF");
+    webp_bytes[4..8].copy_from_slice(&17u32.to_le_bytes());
+    webp_bytes[8..12].copy_from_slice(b"WEBP");
+    webp_bytes[12..16].copy_from_slice(b"VP8L");
+    webp_bytes[16..20].copy_from_slice(&5u32.to_le_bytes());
+    webp_bytes[20] = 0x2f;
+    let packed = (512u32 - 1) | ((256u32 - 1) << 14);
+    webp_bytes[21..25].copy_from_slice(&packed.to_le_bytes());
+    let misnamed_jpg = dir.path().join("actually_webp.jpg");
+    fs::write(&misnamed_jpg, &webp_bytes).unwrap();
+
+    // 2. `convto info --json` inspects all 4 files with exact dimensions and misnamed flag.
+    let info_json = Command::new(bin)
+        .args(["info", "--json"])
+        .arg(&png_path)
+        .arg(&gif_path)
+        .arg(&bmp_path)
+        .arg(&misnamed_jpg)
+        .output()
+        .unwrap();
+    assert!(
+        info_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&info_json.stderr)
+    );
+    let stdout = String::from_utf8(info_json.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout: {stdout}");
+
+    let parse_obj = |line: &str| -> Vec<(String, convto::data::Value)> {
+        match convto::data::parse_json(line).unwrap() {
+            convto::data::Value::Object(entries) => entries,
+            other => panic!("expected object, got {other:?}"),
+        }
+    };
+    let field = |entries: &[(String, convto::data::Value)], key: &str| -> convto::data::Value {
+        entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("missing key '{key}' in {entries:?}"))
+    };
+
+    let r_png = parse_obj(lines[0]);
+    assert_eq!(
+        field(&r_png, "detected_format"),
+        convto::data::Value::Str("png".into())
+    );
+    assert_eq!(field(&r_png, "width"), convto::data::Value::Int(1920));
+    assert_eq!(field(&r_png, "height"), convto::data::Value::Int(1080));
+    assert_eq!(field(&r_png, "misnamed"), convto::data::Value::Bool(false));
+    assert_eq!(field(&r_png, "shrinkable"), convto::data::Value::Bool(true));
+
+    let r_gif = parse_obj(lines[1]);
+    assert_eq!(
+        field(&r_gif, "detected_format"),
+        convto::data::Value::Str("gif".into())
+    );
+    assert_eq!(field(&r_gif, "width"), convto::data::Value::Int(320));
+    assert_eq!(field(&r_gif, "height"), convto::data::Value::Int(240));
+    assert_eq!(field(&r_gif, "misnamed"), convto::data::Value::Bool(false));
+
+    let r_bmp = parse_obj(lines[2]);
+    assert_eq!(
+        field(&r_bmp, "detected_format"),
+        convto::data::Value::Str("bmp".into())
+    );
+    assert_eq!(field(&r_bmp, "width"), convto::data::Value::Int(640));
+    assert_eq!(field(&r_bmp, "height"), convto::data::Value::Int(480));
+
+    let r_mis = parse_obj(lines[3]);
+    assert_eq!(
+        field(&r_mis, "extension_format"),
+        convto::data::Value::Str("jpg".into())
+    );
+    assert_eq!(
+        field(&r_mis, "sniffed_format"),
+        convto::data::Value::Str("webp".into())
+    );
+    assert_eq!(
+        field(&r_mis, "detected_format"),
+        convto::data::Value::Str("webp".into())
+    );
+    assert_eq!(field(&r_mis, "misnamed"), convto::data::Value::Bool(true));
+    assert_eq!(field(&r_mis, "width"), convto::data::Value::Int(512));
+    assert_eq!(field(&r_mis, "height"), convto::data::Value::Int(256));
+
+    // 3. Human output via `probe` alias reports dimensions and misnamed warning.
+    let probe_human = Command::new(bin)
+        .arg("probe")
+        .arg(&misnamed_jpg)
+        .output()
+        .unwrap();
+    assert!(probe_human.status.success());
+    let probe_out = String::from_utf8(probe_human.stdout).unwrap();
+    assert!(probe_out.contains("misnamed"), "{probe_out}");
+    assert!(probe_out.contains("512x256"), "{probe_out}");
+
+    // 4. Missing file in `info --json` exits 1 with structured error record.
+    let missing = dir.path().join("nope.png");
+    let info_err = Command::new(bin)
+        .args(["info", "--json"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_eq!(info_err.status.code(), Some(1));
+    let err_obj = parse_obj(String::from_utf8(info_err.stdout).unwrap().trim());
+    assert_eq!(
+        field(&err_obj, "status"),
+        convto::data::Value::Str("error".into())
+    );
+
+    // 5. `convto completions <bash|zsh|fish>` prints valid scripts; unknown shell exits 2.
+    for (shell, marker, profile_flag, recursive_flag) in [
+        ("bash", "_convto_completions", "--profile", "--recursive"),
+        ("zsh", "#compdef convto", "--profile", "--recursive"),
+        ("fish", "complete -c convto", "-l profile", "-l recursive"),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(
+            comp.status.success(),
+            "completions {shell} failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let script = String::from_utf8(comp.stdout).unwrap();
+        assert!(script.contains(marker), "{shell} missing {marker}");
+        assert!(
+            script.contains(profile_flag),
+            "{shell} missing {profile_flag}"
+        );
+        assert!(
+            script.contains(recursive_flag),
+            "{shell} missing {recursive_flag}"
+        );
+        assert!(
+            script.contains("discord-nitro"),
+            "{shell} missing discord-nitro"
+        );
+    }
+
+    let bad_shell = Command::new(bin)
+        .args(["completions", "tcsh"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_shell.status.code(), Some(2));
+}

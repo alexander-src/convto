@@ -1,0 +1,445 @@
+/// Target shell for generating tab-completion scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Shell {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bash" => Some(Self::Bash),
+            "zsh" => Some(Self::Zsh),
+            "fish" => Some(Self::Fish),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+}
+
+const SUBCOMMANDS: &str = "convert to shrink optimize info probe targets formats doctor install uninstall completions help";
+const HELP_TOPICS: &str = "convert shrink info targets formats doctor install completions";
+const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
+const SHELLS: &str = "bash zsh fish";
+const PROFILES: &str = "discord discord-nitro email web thumbnail";
+const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
+const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json yaml toml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --ext -q --quality -j --jobs --delete-source --dry-run --json -s --target-size --size -p --percent --lossless --profile --to --hevc --max-dim --preset --no-two-pass --keep-metadata --strip --in-place --gui --desktop --all-menus --bin";
+
+/// Generate a self-contained tab-completion script for `bash`, `zsh`, or `fish`.
+pub fn generate_completions(shell: Shell) -> String {
+    match shell {
+        Shell::Bash => generate_bash(),
+        Shell::Zsh => generate_zsh(),
+        Shell::Fish => generate_fish(),
+    }
+}
+
+fn generate_bash() -> String {
+    format!(
+        r#"# Bash completion for convto
+# Load with: eval "$(convto completions bash)"
+
+_convto_completions() {{
+    local cur prev words cword
+    cur="${{COMP_WORDS[COMP_CWORD]}}"
+    prev=""
+    if [[ ${{COMP_CWORD}} -gt 0 ]]; then
+        prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+    fi
+
+    local subcommands="{SUBCOMMANDS}"
+    local formats="{ALL_FORMATS}"
+    local desktops="{DESKTOPS}"
+    local shells="{SHELLS}"
+    local profiles="{PROFILES}"
+    local presets="{PRESETS}"
+    local help_topics="{HELP_TOPICS}"
+    local all_flags="{GLOBAL_FLAGS}"
+
+    case "${{prev}}" in
+        -o|--out-dir)
+            COMPREPLY=( $(compgen -d -- "${{cur}}") )
+            return 0
+            ;;
+        --bin)
+            COMPREPLY=( $(compgen -f -- "${{cur}}") )
+            return 0
+            ;;
+        --to)
+            COMPREPLY=( $(compgen -W "${{formats}}" -- "${{cur}}") )
+            return 0
+            ;;
+        --profile)
+            COMPREPLY=( $(compgen -W "${{profiles}}" -- "${{cur}}") )
+            return 0
+            ;;
+        --preset)
+            COMPREPLY=( $(compgen -W "${{presets}}" -- "${{cur}}") )
+            return 0
+            ;;
+        --desktop)
+            COMPREPLY=( $(compgen -W "${{desktops}}" -- "${{cur}}") )
+            return 0
+            ;;
+        --ext)
+            COMPREPLY=( $(compgen -W "${{formats}}" -- "${{cur}}") )
+            return 0
+            ;;
+        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim)
+            return 0
+            ;;
+    esac
+
+    # Identify first positional command word (ignoring leading flags).
+    local cmd=""
+    local i=1
+    while [[ $i -lt ${{COMP_CWORD}} ]]; do
+        local w="${{COMP_WORDS[$i]}}"
+        case "${{w}}" in
+            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--preset|--desktop|--bin|--ext)
+                ((i+=2))
+                continue
+                ;;
+            -*)
+                ((i+=1))
+                continue
+                ;;
+            *)
+                cmd="${{w}}"
+                break
+                ;;
+        esac
+    done
+
+    if [[ "${{cur}}" == -* ]]; then
+        COMPREPLY=( $(compgen -W "${{all_flags}}" -- "${{cur}}") )
+        return 0
+    fi
+
+    if [[ -z "${{cmd}}" ]]; then
+        COMPREPLY=( $(compgen -W "${{subcommands}} ${{formats}}" -- "${{cur}}") )
+        return 0
+    fi
+
+    case "${{cmd}}" in
+        to|convert)
+            if [[ "${{prev}}" == "to" || "${{prev}}" == "convert" ]]; then
+                COMPREPLY=( $(compgen -W "${{formats}}" -- "${{cur}}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${{cur}}") )
+            fi
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "${{shells}}" -- "${{cur}}") )
+            ;;
+        help)
+            COMPREPLY=( $(compgen -W "${{help_topics}}" -- "${{cur}}") )
+            ;;
+        formats|doctor|install|uninstall)
+            COMPREPLY=( $(compgen -W "${{all_flags}}" -- "${{cur}}") )
+            ;;
+        *)
+            COMPREPLY=( $(compgen -f -- "${{cur}}") )
+            ;;
+    esac
+}}
+
+complete -o default -F _convto_completions convto
+"#
+    )
+}
+
+fn generate_zsh() -> String {
+    format!(
+        r#"#compdef convto
+# Zsh completion for convto
+# Save to a directory in $fpath as _convto, or load with: eval "$(convto completions zsh)"
+
+_convto() {{
+    local -a subcommands formats desktops shells profiles presets help_topics
+    subcommands=(
+        'convert:Convert files to a target format'
+        'to:Convert files to a target format'
+        'shrink:Shrink and optimize media or PDF files'
+        'optimize:Alias for shrink'
+        'info:Inspect file format, dimensions, and targets'
+        'probe:Alias for info'
+        'targets:List valid conversion targets for a file'
+        'formats:List supported format families and targets'
+        'doctor:Check installed external backends and GUI support'
+        'install:Install right-click file manager integrations'
+        'uninstall:Remove right-click file manager integrations'
+        'completions:Generate shell completion script'
+        'help:Show help for a command'
+    )
+    formats=({ALL_FORMATS})
+    desktops=({DESKTOPS})
+    shells=({SHELLS})
+    profiles=({PROFILES})
+    presets=({PRESETS})
+    help_topics=({HELP_TOPICS})
+
+    _arguments -s -S \
+        '(-h --help)'{{-h,--help}}'[Show help message]' \
+        '(-V --version)'{{-V,--version}}'[Print version]' \
+        '(-n --notify)'{{-n,--notify}}'[Send desktop notification on completion]' \
+        '(-f --overwrite)'{{-f,--overwrite}}'[Overwrite existing destination files]' \
+        '--force[Force re-encoding or keep output when not smaller]' \
+        '(-o --out-dir)'{{-o,--out-dir}}'[Output directory]:directory:_files -/' \
+        '(-r --recursive)'{{-r,--recursive}}'[Recursively process directory inputs]' \
+        '*--ext[Filter files by extension (comma-separated or repeatable)]:extensions:->formats' \
+        '(-q --quality)'{{-q,--quality}}'[Quality level 1-100]:quality:(60 75 80 82 85 90 95)' \
+        '(-j --jobs)'{{-j,--jobs}}'[Parallel worker threads (1-128)]:jobs:(1 2 4 8)' \
+        '--delete-source[Delete source file after conversion]' \
+        '--dry-run[Preview planned operations without modifying files]' \
+        '--json[Print machine-readable JSON output]' \
+        '(-s --target-size --size)'{{-s,--target-size,--size}}'[Target byte ceiling (e.g. 10MB, 500KB)]:size:' \
+        '(-p --percent)'{{-p,--percent}}'[Target percentage of original size (1-99)]:percent:(25 50 75)' \
+        '--lossless[Lossless metadata strip and recompression only]' \
+        '--profile[Named shrink profile]:profile:->profiles' \
+        '--to[Change output format while shrinking]:format:->formats' \
+        '--hevc[Use H.265/HEVC for MP4/MKV video shrinking]' \
+        '--max-dim[Cap longest dimension in pixels]:pixels:(640 854 1280 1920 2160)' \
+        '--preset[Video encoder speed or shrink profile]:preset:->presets' \
+        '--no-two-pass[Use single-pass video bitrate encoding]' \
+        '--keep-metadata[Keep media metadata]' \
+        '--strip[Strip media metadata]' \
+        '--in-place[Replace original file in-place]' \
+        '--gui[Launch interactive Shrink & Optimize dialog]' \
+        '--desktop[Desktop file manager target]:desktop:->desktops' \
+        '--all-menus[Install menus even for missing backends]' \
+        '--bin[Custom convto binary path for desktop menus]:binary:_files' \
+        '1:command or format:->first' \
+        '*::args:->rest'
+
+    case "$state" in
+        first)
+            _describe -t subcommands 'convto command' subcommands
+            _describe -t formats 'target format' formats
+            ;;
+        formats)
+            _describe -t formats 'format' formats
+            ;;
+        profiles)
+            _describe -t profiles 'shrink profile' profiles
+            ;;
+        presets)
+            _describe -t presets 'encoder speed or profile' presets
+            ;;
+        desktops)
+            _describe -t desktops 'desktop target' desktops
+            ;;
+        rest)
+            case "$words[1]" in
+                to|convert)
+                    if (( CURRENT == 2 )); then
+                        _describe -t formats 'target format' formats
+                    else
+                        _files
+                    fi
+                    ;;
+                completions)
+                    _describe -t shells 'shell' shells
+                    ;;
+                help)
+                    _describe -t help_topics 'help topic' help_topics
+                    ;;
+                *)
+                    _files
+                    ;;
+            esac
+            ;;
+    esac
+}}
+
+compdef _convto convto
+"#
+    )
+}
+
+fn generate_fish() -> String {
+    format!(
+        r#"# Fish completion for convto
+# Load with: convto completions fish | source
+
+set -l __convto_subcommands {SUBCOMMANDS}
+set -l __convto_formats {ALL_FORMATS}
+set -l __convto_desktops {DESKTOPS}
+set -l __convto_shells {SHELLS}
+set -l __convto_profiles {PROFILES}
+set -l __convto_presets {PRESETS}
+set -l __convto_help_topics {HELP_TOPICS}
+
+# Subcommands and direct format targets when no subcommand has been chosen yet.
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "convert to" -d "Convert files to a target format"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "shrink optimize" -d "Shrink and optimize media or PDF files"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "info probe" -d "Inspect file format, dimensions, and targets"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "targets" -d "List valid conversion targets for a file"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "formats" -d "List supported format families and targets"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "doctor" -d "Check installed backends and GUI support"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "install" -d "Install right-click file manager menus"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "uninstall" -d "Remove right-click file manager menus"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "completions" -d "Generate shell completion script"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "help" -d "Show help for a command"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "$__convto_formats" -d "Target format"
+
+# Subcommand positional completions.
+complete -c convto -n "__fish_seen_subcommand_from to convert" -a "$__convto_formats" -d "Target format"
+complete -c convto -n "__fish_seen_subcommand_from completions" -f -a "$__convto_shells" -d "Shell"
+complete -c convto -n "__fish_seen_subcommand_from help" -f -a "$__convto_help_topics" -d "Help topic"
+
+# Common and convert flags.
+complete -c convto -s h -l help -d "Show help message"
+complete -c convto -s V -l version -d "Print version"
+complete -c convto -s n -l notify -d "Send desktop notification on completion"
+complete -c convto -s f -l overwrite -d "Overwrite existing destination files"
+complete -c convto -l force -d "Force re-encoding or keep output when not smaller"
+complete -c convto -s o -l out-dir -r -a "(__fish_complete_directories)" -d "Output directory"
+complete -c convto -s r -l recursive -d "Recursively process directory inputs"
+complete -c convto -l ext -r -a "$__convto_formats" -d "Filter files by extension"
+complete -c convto -s q -l quality -r -d "Quality level (1-100)"
+complete -c convto -s j -l jobs -r -d "Parallel worker threads (1-128)"
+complete -c convto -l delete-source -d "Delete source file after conversion"
+complete -c convto -l dry-run -d "Preview planned operations without modifying files"
+complete -c convto -l json -d "Print machine-readable JSON output"
+
+# Shrink flags.
+complete -c convto -s s -l target-size -r -d "Target byte ceiling (e.g. 10MB, 500KB)"
+complete -c convto -l size -r -d "Alias for --target-size"
+complete -c convto -s p -l percent -r -d "Target percentage of original size (1-99)"
+complete -c convto -l lossless -d "Lossless metadata strip and recompression only"
+complete -c convto -l profile -r -f -a "$__convto_profiles" -d "Named shrink profile"
+complete -c convto -l to -r -f -a "$__convto_formats" -d "Change output format while shrinking"
+complete -c convto -l hevc -d "Use H.265/HEVC for MP4/MKV video shrinking"
+complete -c convto -l max-dim -r -d "Cap longest image edge or video resolution"
+complete -c convto -l preset -r -f -a "$__convto_presets" -d "Video encoder speed or shrink profile"
+complete -c convto -l no-two-pass -d "Use single-pass video bitrate encoding"
+complete -c convto -l keep-metadata -d "Keep EXIF/GPS/media metadata"
+complete -c convto -l strip -d "Strip media metadata"
+complete -c convto -l in-place -d "Replace original file in-place"
+complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
+
+# Install/uninstall flags.
+complete -c convto -l desktop -r -f -a "$__convto_desktops" -d "Desktop file manager target"
+complete -c convto -l all-menus -d "Install menus even for missing backends"
+complete -c convto -l bin -r -F -d "Custom convto binary path for desktop menus"
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_shell_names_case_insensitively() {
+        assert_eq!(Shell::parse("bash"), Some(Shell::Bash));
+        assert_eq!(Shell::parse("BASH"), Some(Shell::Bash));
+        assert_eq!(Shell::parse(" zsh "), Some(Shell::Zsh));
+        assert_eq!(Shell::parse("Fish"), Some(Shell::Fish));
+        assert_eq!(Shell::parse("powershell"), None);
+        assert_eq!(Shell::parse(""), None);
+    }
+
+    #[test]
+    fn generates_completions_with_all_subcommands_flags_and_profiles() {
+        let common_tokens = [
+            "convert",
+            "to",
+            "shrink",
+            "optimize",
+            "info",
+            "probe",
+            "targets",
+            "formats",
+            "doctor",
+            "install",
+            "uninstall",
+            "completions",
+            "discord",
+            "discord-nitro",
+            "email",
+            "web",
+            "thumbnail",
+            "dolphin",
+            "nautilus",
+            "nemo",
+            "thunar",
+            "webp",
+            "tar.zst",
+        ];
+        let flag_names = [
+            "recursive",
+            "ext",
+            "profile",
+            "preset",
+            "json",
+            "dry-run",
+            "jobs",
+            "target-size",
+            "max-dim",
+            "lossless",
+            "in-place",
+            "desktop",
+        ];
+
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let script = generate_completions(shell);
+            assert!(!script.is_empty(), "empty script for {}", shell.as_str());
+            for token in common_tokens {
+                assert!(
+                    script.contains(token),
+                    "{} completion missing token '{token}'",
+                    shell.as_str()
+                );
+            }
+            for flag in flag_names {
+                let needle = match shell {
+                    Shell::Bash | Shell::Zsh => format!("--{flag}"),
+                    Shell::Fish => format!("-l {flag}"),
+                };
+                assert!(
+                    script.contains(&needle),
+                    "{} completion missing flag '{needle}'",
+                    shell.as_str()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_completion_script_passes_bash_syntax_check() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let Ok(mut child) = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let script = generate_completions(Shell::Bash);
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "bash -n failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
