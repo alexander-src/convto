@@ -32,7 +32,7 @@ const SHELLS: &str = "bash zsh fish";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
 const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json yaml toml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --ext -q --quality -j --jobs --delete-source --dry-run --json -s --target-size --size -p --percent --lossless --profile --to --hevc --max-dim --preset --no-two-pass --keep-metadata --strip --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --ext -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata -j --jobs --delete-source --dry-run --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, or `fish`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -94,7 +94,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "${{formats}}" -- "${{cur}}") )
             return 0
             ;;
-        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim)
+        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate)
             return 0
             ;;
     esac
@@ -105,7 +105,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--preset|--desktop|--bin|--ext)
+            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--preset|--desktop|--bin|--ext)
                 ((i+=2))
                 continue
                 ;;
@@ -208,11 +208,13 @@ _convto() {{
         '--profile[Named shrink profile]:profile:->profiles' \
         '--to[Change output format while shrinking]:format:->formats' \
         '--hevc[Use H.265/HEVC for MP4/MKV video shrinking]' \
-        '--max-dim[Cap longest dimension in pixels]:pixels:(640 854 1280 1920 2160)' \
+        '(--resize --max-dim)'{{--resize,--max-dim}}'[Cap longest dimension in pixels (>= 32)]:pixels:(640 854 1280 1920 2160)' \
+        '--fps[Set target frame rate for video/GIF (0.1-240)]:fps:(12 15 24 30 60)' \
+        '--audio-bitrate[Set audio bitrate for media conversions]:bitrate:(96k 128k 192k 256k 320k 1M)' \
         '--preset[Video encoder speed or shrink profile]:preset:->presets' \
         '--no-two-pass[Use single-pass video bitrate encoding]' \
         '--keep-metadata[Keep media metadata]' \
-        '--strip[Strip media metadata]' \
+        '(--strip --strip-metadata)'{{--strip,--strip-metadata}}'[Strip media metadata]' \
         '--in-place[Replace original file in-place]' \
         '--gui[Launch interactive Shrink & Optimize dialog]' \
         '--desktop[Desktop file manager target]:desktop:->desktops' \
@@ -321,10 +323,14 @@ complete -c convto -l profile -r -f -a "$__convto_profiles" -d "Named shrink pro
 complete -c convto -l to -r -f -a "$__convto_formats" -d "Change output format while shrinking"
 complete -c convto -l hevc -d "Use H.265/HEVC for MP4/MKV video shrinking"
 complete -c convto -l max-dim -r -d "Cap longest image edge or video resolution"
+complete -c convto -l resize -r -d "Cap longest image/video dimension or GIF width"
+complete -c convto -l fps -r -a "12 15 24 30 60" -d "Set target frame rate for video/GIF"
+complete -c convto -l audio-bitrate -r -a "96k 128k 192k 256k 320k 1M" -d "Set audio bitrate for media conversions"
 complete -c convto -l preset -r -f -a "$__convto_presets" -d "Video encoder speed or shrink profile"
 complete -c convto -l no-two-pass -d "Use single-pass video bitrate encoding"
 complete -c convto -l keep-metadata -d "Keep EXIF/GPS/media metadata"
 complete -c convto -l strip -d "Strip media metadata"
+complete -c convto -l strip-metadata -d "Strip EXIF/GPS/media metadata"
 complete -c convto -l in-place -d "Replace original file in-place"
 complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
 
@@ -387,6 +393,10 @@ mod tests {
             "jobs",
             "target-size",
             "max-dim",
+            "resize",
+            "fps",
+            "audio-bitrate",
+            "strip-metadata",
             "lossless",
             "in-place",
             "desktop",
