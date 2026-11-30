@@ -69,7 +69,8 @@ pub fn sort_value_keys(val: &mut Value) {
     }
 }
 
-fn parse_data(input: &str, from: Format) -> Result<Value, String> {
+/// Parse structured data text in any `Family::Data` format (`json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`).
+pub fn parse_data(input: &str, from: Format) -> Result<Value, String> {
     match from {
         Format::Json => parse_json(input),
         Format::Jsonl => parse_jsonl(input),

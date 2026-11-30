@@ -24,9 +24,12 @@ use convto::desktop::{
     dolphin_menu_dir, install_menus, uninstall_menus, DesktopTarget, MENU_GROUPS,
 };
 use convto::detect::{find_in_path, Backends};
+use convto::diff::{
+    diff_files, format_diff_json, format_diff_text, parse_max_changes, DiffOutputFormat,
+};
 use convto::format::{detect_format, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
-use convto::info::{inspect_file, FileInfo};
+use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
@@ -45,6 +48,7 @@ enum HelpTopic {
     Global,
     Convert,
     Shrink,
+    Diff,
     Info,
     Install,
     Targets,
@@ -67,6 +71,12 @@ enum CliAction {
     Targets {
         path: PathBuf,
         json_output: bool,
+    },
+    Diff {
+        left: PathBuf,
+        right: PathBuf,
+        format: DiffOutputFormat,
+        max_changes: Option<usize>,
     },
     Info {
         files: Vec<String>,
@@ -128,6 +138,7 @@ USAGE:\n\
   convto [OPTIONS] <target> <file>...\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
+  convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
   convto info [--json] <file>...\n\
   convto targets <file>\n\
   convto formats\n\
@@ -136,7 +147,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -252,14 +263,37 @@ OTHER OPTIONS:\n\
       --gui              Launch interactive Shrink & Optimize dialog\n\
       --json             Print newline-delimited JSON status records"
         ),
+        HelpTopic::Diff => println!(
+            "USAGE:\n\
+  convto diff [--format text|json] [--max-changes <N>] [--] <file_a> <file_b>\n\
+\n\
+Semantically compare any two structured data files (json, jsonl/ndjson, yaml,\n\
+toml, csv, tsv), including cross-format pairs. Ignores object key ordering and\n\
+whitespace/formatting, reporting exact added, removed, changed, and type_changed\n\
+paths (e.g. $.server.port, $.items[2].name).\n\
+\n\
+OPTIONS:\n\
+      --format <fmt>       Output format: text (default) or json (alias --json)\n\
+      --max-changes <N>    Cap displayed changes while still reporting total count (>= 1)\n\
+\n\
+EXIT STATUS:\n\
+  0  Files are semantically equal\n\
+  1  Semantic differences were found\n\
+  2  Usage, parse, unsupported format, or I/O error\n\
+\n\
+EXAMPLES:\n\
+  convto diff config.yaml config.json\n\
+  convto diff --format json --max-changes 20 a.toml b.json"
+        ),
         HelpTopic::Info => println!(
             "USAGE:\n\
   convto info [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
   convto probe [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
 \n\
 Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
-image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL headers,\n\
-media duration/bitrate/audio, shrinkability, and valid conversion targets."
+image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL/ZIP/GZIP/\n\
+MP4/MOV/font headers, media duration/bitrate/audio, shrinkability, and valid\n\
+conversion targets."
         ),
         HelpTopic::Install => println!(
             "USAGE:\n\
@@ -312,6 +346,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
     match raw.to_ascii_lowercase().as_str() {
         "convert" | "to" => Some(HelpTopic::Convert),
         "shrink" | "optimize" => Some(HelpTopic::Shrink),
+        "diff" => Some(HelpTopic::Diff),
         "info" | "probe" => Some(HelpTopic::Info),
         "install" | "uninstall" => Some(HelpTopic::Install),
         "targets" => Some(HelpTopic::Targets),
@@ -383,6 +418,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut manifest: Option<PathBuf> = None;
     let mut launch_gui = false;
     let mut json_output = false;
+    let mut diff_format: Option<DiffOutputFormat> = None;
+    let mut max_changes: Option<usize> = None;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
     let mut all_menus = false;
@@ -690,6 +727,31 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 opts.data_format.indent = Some(width);
             }
+            "--format" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--format",
+                    "--format requires 'text' or 'json'",
+                )?;
+                let Some(f) = DiffOutputFormat::parse(v) else {
+                    return Err(format!(
+                        "invalid --format '{v}' (expected 'text' or 'json')"
+                    ));
+                };
+                diff_format = Some(f);
+            }
+            "--max-changes" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--max-changes",
+                    "--max-changes requires a positive integer",
+                )?;
+                max_changes = Some(parse_max_changes(v)?);
+            }
             "--profile" => {
                 let v = take_opt_value(
                     args,
@@ -827,10 +889,38 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
+        "diff" => {
+            if positional.len() < 3 {
+                return Err(
+                    "'convto diff' requires two file paths: convto diff <file_a> <file_b>"
+                        .to_string(),
+                );
+            }
+            if positional.len() > 3 {
+                return Err(
+                    "'convto diff' accepts exactly two file paths: convto diff <file_a> <file_b>"
+                        .to_string(),
+                );
+            }
+            if json_output && diff_format == Some(DiffOutputFormat::Text) {
+                return Err("conflicting options '--json' and '--format text'".to_string());
+            }
+            let format = diff_format.unwrap_or(if json_output {
+                DiffOutputFormat::Json
+            } else {
+                DiffOutputFormat::Text
+            });
+            Ok(CliAction::Diff {
+                left: PathBuf::from(&positional[1]),
+                right: PathBuf::from(&positional[2]),
+                format,
+                max_changes,
+            })
+        }
         "formats" => Ok(CliAction::Formats { json_output }),
         "doctor" => Ok(CliAction::Doctor { json_output }),
         "targets" => {
@@ -992,6 +1082,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Targets { path, json_output } => cmd_targets(&path, json_output),
+        CliAction::Diff {
+            left,
+            right,
+            format,
+            max_changes,
+        } => cmd_diff(&left, &right, format, max_changes),
         CliAction::Info {
             files,
             recursive,
@@ -1203,6 +1299,35 @@ fn cmd_targets(path: &Path, json_output: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_diff(
+    left: &Path,
+    right: &Path,
+    format: DiffOutputFormat,
+    max_changes: Option<usize>,
+) -> ExitCode {
+    match diff_files(left, right, max_changes) {
+        Ok(result) => {
+            match format {
+                DiffOutputFormat::Text => print!("{}", format_diff_text(&result)),
+                DiffOutputFormat::Json => print!("{}", format_diff_json(&result)),
+            }
+            if result.report.equal {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(e) => {
+            if format == DiffOutputFormat::Json {
+                println!("{{\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn write_info_json(info: &FileInfo, out: &mut String) {
     let push_opt_str = |v: Option<&str>, out: &mut String| match v {
         Some(s) => write_json_quoted(s, out),
@@ -1267,6 +1392,8 @@ fn write_info_json(info: &FileInfo, out: &mut String) {
         }
         _ => out.push_str("null"),
     }
+    out.push_str(",\"timescale\":");
+    push_opt_u32(info.timescale, out);
     out.push_str(",\"bit_rate\":");
     push_opt_u64(info.bit_rate, out);
     out.push_str(",\"has_audio\":");
@@ -1310,6 +1437,50 @@ fn write_info_json(info: &FileInfo, out: &mut String) {
         }
         None => out.push_str("null"),
     }
+    out.push_str(",\"zip_entries\":");
+    push_opt_u64(info.zip_entries, out);
+    out.push_str(",\"zip_compressed_bytes\":");
+    push_opt_u64(info.zip_compressed_bytes, out);
+    out.push_str(",\"zip_uncompressed_bytes\":");
+    push_opt_u64(info.zip_uncompressed_bytes, out);
+    out.push_str(",\"zip_compression_ratio\":");
+    match info.zip_compression_ratio {
+        Some(r) if r.is_finite() => {
+            let _ = write!(out, "{r:.4}");
+        }
+        _ => out.push_str("null"),
+    }
+    out.push_str(",\"gzip_flags\":");
+    match info.gzip_flags {
+        Some(f) => {
+            let _ = write!(out, "{f}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"gzip_flag_names\":");
+    match info.gzip_flags {
+        Some(f) => {
+            out.push('[');
+            for (idx, name) in decode_gzip_flag_names(f).iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_quoted(name, out);
+            }
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"gzip_filename\":");
+    push_opt_str(info.gzip_filename.as_deref(), out);
+    out.push_str(",\"gzip_mtime\":");
+    push_opt_u32(info.gzip_mtime, out);
+    out.push_str(",\"gzip_uncompressed_size_mod32\":");
+    push_opt_u32(info.gzip_uncompressed_size_mod32, out);
+    out.push_str(",\"font_format\":");
+    push_opt_str(info.font_format.as_deref(), out);
+    out.push_str(",\"font_tables\":");
+    push_opt_u16(info.font_tables, out);
     let _ = write!(out, ",\"shrinkable\":{},\"targets\":[", info.shrinkable);
     for (idx, t) in info.valid_targets.iter().enumerate() {
         if idx > 0 {
@@ -1438,6 +1609,9 @@ fn cmd_info(
                     if let Some(dur) = info.duration_secs {
                         let _ = writeln!(out, "duration:   {dur:.2}s");
                     }
+                    if let Some(ts) = info.timescale {
+                        let _ = writeln!(out, "timescale:  {ts}");
+                    }
                     if let Some(br) = info.bit_rate {
                         let _ = writeln!(out, "bitrate:    {} kbps", br / 1000);
                     }
@@ -1489,6 +1663,55 @@ fn cmd_info(
                         if !keys.is_empty() {
                             let _ = writeln!(out, "keys:       {}", keys.join(", "));
                         }
+                    }
+                    if let Some(entries) = info.zip_entries {
+                        let noun = if entries == 1 { "entry" } else { "entries" };
+                        let comp = info.zip_compressed_bytes.unwrap_or(0);
+                        let uncomp = info.zip_uncompressed_bytes.unwrap_or(0);
+                        match info.zip_compression_ratio {
+                            Some(ratio) => {
+                                let _ = writeln!(
+                                    out,
+                                    "zip:        {entries} {noun} ({} compressed / {} uncompressed, ratio {ratio:.3})",
+                                    format_bytes(comp),
+                                    format_bytes(uncomp)
+                                );
+                            }
+                            None => {
+                                let _ = writeln!(
+                                    out,
+                                    "zip:        {entries} {noun} ({} compressed / {} uncompressed)",
+                                    format_bytes(comp),
+                                    format_bytes(uncomp)
+                                );
+                            }
+                        }
+                    }
+                    if let Some(flags) = info.gzip_flags {
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(ref name) = info.gzip_filename {
+                            parts.push(format!("name={name}"));
+                        }
+                        if let Some(mtime) = info.gzip_mtime {
+                            parts.push(format!("mtime={mtime}"));
+                        }
+                        if let Some(isize) = info.gzip_uncompressed_size_mod32 {
+                            parts.push(format!(
+                                "isize={} ({isize} B mod 2^32)",
+                                format_bytes(isize as u64)
+                            ));
+                        }
+                        let names = decode_gzip_flag_names(flags);
+                        if !names.is_empty() {
+                            parts.push(format!("flags={}", names.join(",")));
+                        } else {
+                            parts.push(format!("flags=0x{flags:02x}"));
+                        }
+                        let _ = writeln!(out, "gzip:       {}", parts.join(", "));
+                    }
+                    if let (Some(ref fmt), Some(tables)) = (&info.font_format, info.font_tables) {
+                        let noun = if tables == 1 { "table" } else { "tables" };
+                        let _ = writeln!(out, "font:       {fmt} ({tables} {noun})");
                     }
                     let _ = writeln!(
                         out,
@@ -3242,6 +3465,79 @@ mod tests {
             vec!["--indent=abc", "json", "a.yaml"],
             vec!["--indent=", "json", "a.yaml"],
             vec!["--indent"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_diff_subcommand_flags_and_rejects_invalid_invocations() {
+        let d1 = parse_args(&svec(&["diff", "a.yaml", "b.json"])).unwrap();
+        let CliAction::Diff {
+            left,
+            right,
+            format,
+            max_changes,
+        } = d1
+        else {
+            panic!("expected Diff action");
+        };
+        assert_eq!(left, PathBuf::from("a.yaml"));
+        assert_eq!(right, PathBuf::from("b.json"));
+        assert_eq!(format, DiffOutputFormat::Text);
+        assert_eq!(max_changes, None);
+
+        let d2 = parse_args(&svec(&[
+            "diff",
+            "--format=json",
+            "--max-changes",
+            "15",
+            "--",
+            "-left.toml",
+            "-right.json",
+        ]))
+        .unwrap();
+        let CliAction::Diff {
+            left,
+            right,
+            format,
+            max_changes,
+        } = d2
+        else {
+            panic!("expected Diff action");
+        };
+        assert_eq!(left, PathBuf::from("-left.toml"));
+        assert_eq!(right, PathBuf::from("-right.json"));
+        assert_eq!(format, DiffOutputFormat::Json);
+        assert_eq!(max_changes, Some(15));
+
+        let d3 = parse_args(&svec(&["diff", "--json", "a.csv", "b.tsv"])).unwrap();
+        let CliAction::Diff { format, .. } = d3 else {
+            panic!("expected Diff action");
+        };
+        assert_eq!(format, DiffOutputFormat::Json);
+
+        assert!(matches!(
+            parse_args(&svec(&["diff", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Diff)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "diff"])).unwrap(),
+            CliAction::Help(HelpTopic::Diff)
+        ));
+
+        for bad in [
+            vec!["diff"],
+            vec!["diff", "only_one.json"],
+            vec!["diff", "a.json", "b.json", "c.json"],
+            vec!["diff", "--format=xml", "a.json", "b.json"],
+            vec!["diff", "--format=", "a.json", "b.json"],
+            vec!["diff", "--max-changes=0", "a.json", "b.json"],
+            vec!["diff", "--max-changes=abc", "a.json", "b.json"],
+            vec!["diff", "--json", "--format=text", "a.json", "b.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

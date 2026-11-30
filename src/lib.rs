@@ -44,6 +44,7 @@ pub mod convert;
 pub mod data;
 pub mod desktop;
 pub mod detect;
+pub mod diff;
 pub mod format;
 pub mod gui;
 pub mod info;

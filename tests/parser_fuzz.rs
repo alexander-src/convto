@@ -4,9 +4,11 @@ use convto::data::{
     emit_yaml_with_options, parse_delimited, parse_json, parse_jsonl, parse_toml, parse_yaml,
     sort_value_keys, DataFormatOptions, Value,
 };
+use convto::diff::diff_values;
 use convto::format::{sniff_magic, Format};
 use convto::info::{
-    probe_audio_header, probe_image_dimensions, probe_jpeg_exif, probe_jsonl_info, probe_pdf_info,
+    probe_audio_header, probe_font_info, probe_gzip_info, probe_image_dimensions, probe_jpeg_exif,
+    probe_jsonl_info, probe_mp4_info, probe_pdf_info, probe_zip_info,
 };
 
 struct Xorshift64(u64);
@@ -246,6 +248,14 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x04\x00\x10\x00data\x00\x00\x00\x00".to_vec(),
         b"fLaC\x80\x00\x00\x22\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0a\xc4\x42\xf0\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
         b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\xb0\x00".to_vec(),
+        // Empty ZIP EOCD + GZIP header/trailer + MP4 ftyp/moov + TrueType/OpenType/WOFF/WOFF2.
+        b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+        b"\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\x03a.txt\x00\x03\x00\x00\x00\x00\x00\x05\x00\x00\x00".to_vec(),
+        b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00isom\x00\x00\x00\x24moov\x00\x00\x00\x1cmvhd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\xe8\x00\x00\x07\xd0".to_vec(),
+        b"\x00\x01\x00\x00\x00\x09\x00\x80\x00\x03\x00\x10".to_vec(),
+        b"OTTO\x00\x08\x00\x80\x00\x03\x00\x00".to_vec(),
+        b"wOFF\x00\x01\x00\x00\x00\x00\x00\x2c\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+        b"wOF2\x00\x01\x00\x00\x00\x00\x00\x30\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
     ];
 
     // 1. 2,000 pure random byte buffers of lengths 0..=128.
@@ -257,6 +267,10 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_audio_header(&buf, buf.len() as u64, None);
         let _ = probe_pdf_info(&buf);
         let _ = probe_jsonl_info(&buf);
+        let _ = probe_zip_info(&buf);
+        let _ = probe_gzip_info(&buf);
+        let _ = probe_mp4_info(&buf);
+        let _ = probe_font_info(&buf);
     }
 
     // 2. 2,000 mutated / truncated / extended variants of real binary headers.
@@ -292,6 +306,10 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_audio_header(&buf, buf.len() as u64, Some(Format::Mp3));
         let _ = probe_pdf_info(&buf);
         let _ = probe_jsonl_info(&buf);
+        let _ = probe_zip_info(&buf);
+        let _ = probe_gzip_info(&buf);
+        let _ = probe_mp4_info(&buf);
+        let _ = probe_font_info(&buf);
     }
 }
 
@@ -515,4 +533,17 @@ fn fuzz_structured_roundtrip_invariants() {
     let mut sorted_sample = sample.clone();
     sort_value_keys(&mut sorted_sample);
     assert_eq!(parse_toml(&toml_compact).unwrap(), sorted_sample);
+
+    // 4. Semantic diff reflexivity (key-order invariant) and symmetry over 100 random trees.
+    for _ in 0..100 {
+        let a = gen_value(&mut rng, 0, true);
+        let b = gen_value(&mut rng, 0, true);
+        let mut a_sorted = a.clone();
+        sort_value_keys(&mut a_sorted);
+        assert!(diff_values(&a, &a_sorted, None).equal);
+        let ab = diff_values(&a, &b, None);
+        let ba = diff_values(&b, &a, None);
+        assert_eq!(ab.equal, ba.equal);
+        assert_eq!(ab.total_changes, ba.total_changes);
+    }
 }

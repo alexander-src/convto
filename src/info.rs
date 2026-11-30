@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::data::Value;
@@ -12,6 +12,11 @@ const MAX_HEADER_PROBE_BYTES: usize = 256 * 1024;
 const MAX_PDF_STREAM_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JSONL_STREAM_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_JSONL_FIRST_KEYS: usize = 64;
+const MAX_ZIP_EOCD_TAIL_BYTES: usize = 65_557;
+const MAX_ZIP_CD_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ZIP_CD_ENTRIES: usize = 1_000_000;
+const MAX_MP4_TOP_LEVEL_BOXES: usize = 256;
+const MAX_MP4_MOOV_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Structured metadata returned by `inspect_file` (`convto info` / `convto probe`).
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +36,7 @@ pub struct FileInfo {
     pub channels: Option<u16>,
     pub bits_per_sample: Option<u16>,
     pub duration_secs: Option<f64>,
+    pub timescale: Option<u32>,
     pub bit_rate: Option<u64>,
     pub has_audio: Option<bool>,
     pub pdf_version: Option<String>,
@@ -39,6 +45,16 @@ pub struct FileInfo {
     pub jsonl_invalid_lines: Option<u64>,
     pub jsonl_types: Option<Vec<String>>,
     pub jsonl_keys: Option<Vec<String>>,
+    pub zip_entries: Option<u64>,
+    pub zip_compressed_bytes: Option<u64>,
+    pub zip_uncompressed_bytes: Option<u64>,
+    pub zip_compression_ratio: Option<f64>,
+    pub gzip_flags: Option<u8>,
+    pub gzip_filename: Option<String>,
+    pub gzip_mtime: Option<u32>,
+    pub gzip_uncompressed_size_mod32: Option<u32>,
+    pub font_format: Option<String>,
+    pub font_tables: Option<u16>,
     pub valid_targets: Vec<Format>,
     pub shrinkable: bool,
 }
@@ -73,6 +89,41 @@ pub struct JsonlInfo {
     pub invalid_lines: u64,
     pub record_types: Vec<String>,
     pub first_record_keys: Vec<String>,
+}
+
+/// ZIP container metadata extracted from the End of Central Directory and Central Directory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZipInfo {
+    pub entry_count: u64,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub compression_ratio: Option<f64>,
+}
+
+/// GZIP header and trailer metadata extracted per RFC 1952.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GzipInfo {
+    pub flags: u8,
+    pub flag_names: Vec<String>,
+    pub filename: Option<String>,
+    pub mtime: u32,
+    pub uncompressed_size_mod32: Option<u32>,
+}
+
+/// ISO BMFF (MP4 / MOV / M4A / M4V / 3GP) metadata extracted from `moov` -> `mvhd` and `tkhd`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mp4Info {
+    pub timescale: Option<u32>,
+    pub duration_secs: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// Font container metadata extracted from SFNT (TrueType / OpenType) or WOFF / WOFF2 headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontInfo {
+    pub format: &'static str,
+    pub table_count: u16,
 }
 
 /// Pure-Rust binary and text header dimension parser for PNG, JPEG (SOF0/SOF1/SOF2+),
@@ -1690,6 +1741,762 @@ fn stream_probe_jsonl(path: &Path) -> Option<JsonlInfo> {
     Some(state.finish())
 }
 
+// ============================================================================
+// Pure-Rust ZIP, GZIP, ISO BMFF (MP4/MOV/M4A), and Font Header Probes
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct ZipEocd {
+    eocd_pos_in_tail: usize,
+    entry_count: u64,
+    cd_size: u64,
+    cd_offset: u64,
+}
+
+fn find_zip_eocd(tail: &[u8]) -> Option<ZipEocd> {
+    if tail.len() < 22 {
+        return None;
+    }
+    let max_start = tail.len() - 22;
+    let mut pos = max_start;
+    loop {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                let entry_count = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u64;
+                let cd_size = u32::from_le_bytes([
+                    tail[pos + 12],
+                    tail[pos + 13],
+                    tail[pos + 14],
+                    tail[pos + 15],
+                ]) as u64;
+                let cd_offset = u32::from_le_bytes([
+                    tail[pos + 16],
+                    tail[pos + 17],
+                    tail[pos + 18],
+                    tail[pos + 19],
+                ]) as u64;
+                return Some(ZipEocd {
+                    eocd_pos_in_tail: pos,
+                    entry_count,
+                    cd_size,
+                    cd_offset,
+                });
+            }
+        }
+        if pos == 0 {
+            break;
+        }
+        pos -= 1;
+    }
+    None
+}
+
+fn parse_zip64_extra_sizes(
+    extra: &[u8],
+    need_uncomp: bool,
+    need_comp: bool,
+) -> (Option<u64>, Option<u64>) {
+    let mut pos = 0usize;
+    for _ in 0..64 {
+        if pos + 4 > extra.len() {
+            break;
+        }
+        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let data_len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        let data_start = pos + 4;
+        let Some(data_end) = data_start.checked_add(data_len) else {
+            break;
+        };
+        if data_end > extra.len() {
+            break;
+        }
+        if header_id == 0x0001 {
+            let data = &extra[data_start..data_end];
+            let mut cur = 0usize;
+            let uncomp = if need_uncomp && cur + 8 <= data.len() {
+                let v = u64::from_le_bytes([
+                    data[cur],
+                    data[cur + 1],
+                    data[cur + 2],
+                    data[cur + 3],
+                    data[cur + 4],
+                    data[cur + 5],
+                    data[cur + 6],
+                    data[cur + 7],
+                ]);
+                cur += 8;
+                Some(v)
+            } else {
+                None
+            };
+            let comp = if need_comp && cur + 8 <= data.len() {
+                Some(u64::from_le_bytes([
+                    data[cur],
+                    data[cur + 1],
+                    data[cur + 2],
+                    data[cur + 3],
+                    data[cur + 4],
+                    data[cur + 5],
+                    data[cur + 6],
+                    data[cur + 7],
+                ]))
+            } else {
+                None
+            };
+            return (uncomp, comp);
+        }
+        pos = data_end;
+    }
+    (None, None)
+}
+
+fn sum_zip_central_directory(cd: &[u8], expected_entries: u64) -> Option<(u64, u64, u64)> {
+    let limit = (expected_entries as usize).min(MAX_ZIP_CD_ENTRIES);
+    let mut pos = 0usize;
+    let mut parsed = 0u64;
+    let mut total_compressed = 0u64;
+    let mut total_uncompressed = 0u64;
+
+    for _ in 0..limit {
+        if pos.checked_add(46)? > cd.len() {
+            return None;
+        }
+        if &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return None;
+        }
+        let comp32 = u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]);
+        let uncomp32 = u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]);
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+
+        let extra_start = pos.checked_add(46)?.checked_add(name_len)?;
+        let extra_end = extra_start.checked_add(extra_len)?;
+        let next_pos = extra_end.checked_add(comment_len)?;
+        if next_pos > cd.len() {
+            return None;
+        }
+
+        let mut comp = comp32 as u64;
+        let mut uncomp = uncomp32 as u64;
+        if comp32 == u32::MAX || uncomp32 == u32::MAX {
+            let (u64_uncomp, u64_comp) = parse_zip64_extra_sizes(
+                &cd[extra_start..extra_end],
+                uncomp32 == u32::MAX,
+                comp32 == u32::MAX,
+            );
+            if let Some(u) = u64_uncomp {
+                uncomp = u;
+            }
+            if let Some(c) = u64_comp {
+                comp = c;
+            }
+        }
+
+        total_compressed = total_compressed.saturating_add(comp);
+        total_uncompressed = total_uncompressed.saturating_add(uncomp);
+        parsed += 1;
+        pos = next_pos;
+    }
+
+    Some((parsed, total_compressed, total_uncompressed))
+}
+
+fn finalize_zip_info(entry_count: u64, compressed_bytes: u64, uncompressed_bytes: u64) -> ZipInfo {
+    let compression_ratio = if uncompressed_bytes > 0 {
+        let r = compressed_bytes as f64 / uncompressed_bytes as f64;
+        if r.is_finite() {
+            Some(r)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    ZipInfo {
+        entry_count,
+        compressed_bytes,
+        uncompressed_bytes,
+        compression_ratio,
+    }
+}
+
+fn parse_zip64_eocd_record(buf: &[u8]) -> Option<(u64, u64, u64)> {
+    if buf.len() < 56 || &buf[0..4] != b"PK\x06\x06" {
+        return None;
+    }
+    let entries = u64::from_le_bytes([
+        buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
+    ]);
+    let cd_size = u64::from_le_bytes([
+        buf[40], buf[41], buf[42], buf[43], buf[44], buf[45], buf[46], buf[47],
+    ]);
+    let cd_offset = u64::from_le_bytes([
+        buf[48], buf[49], buf[50], buf[51], buf[52], buf[53], buf[54], buf[55],
+    ]);
+    Some((entries, cd_size, cd_offset))
+}
+
+/// Pure-Rust ZIP archive probe parsing EOCD (with ZIP64 support) and Central Directory entries
+/// from an in-memory buffer. Returns `None` cleanly on non-ZIP or truncated inputs.
+pub fn probe_zip_info(bytes: &[u8]) -> Option<ZipInfo> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    if !matches!(&bytes[0..4], b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08") {
+        return None;
+    }
+    let tail_start = bytes.len().saturating_sub(MAX_ZIP_EOCD_TAIL_BYTES);
+    let tail = &bytes[tail_start..];
+    let mut eocd = find_zip_eocd(tail)?;
+
+    let needs_zip64 = eocd.entry_count == u16::MAX as u64
+        || eocd.cd_size == u32::MAX as u64
+        || eocd.cd_offset == u32::MAX as u64;
+    if needs_zip64 && eocd.eocd_pos_in_tail >= 20 {
+        let loc = &tail[eocd.eocd_pos_in_tail - 20..eocd.eocd_pos_in_tail];
+        if &loc[0..4] == b"PK\x06\x07" {
+            let z64_off = u64::from_le_bytes([
+                loc[8], loc[9], loc[10], loc[11], loc[12], loc[13], loc[14], loc[15],
+            ]) as usize;
+            if let Some(slice) = bytes.get(z64_off..z64_off.checked_add(56)?) {
+                if let Some((entries, cd_size, cd_offset)) = parse_zip64_eocd_record(slice) {
+                    eocd.entry_count = entries;
+                    eocd.cd_size = cd_size;
+                    eocd.cd_offset = cd_offset;
+                }
+            }
+        }
+    }
+
+    if eocd.entry_count == 0 {
+        return Some(finalize_zip_info(0, 0, 0));
+    }
+    let cd_start = usize::try_from(eocd.cd_offset).ok()?;
+    let cd_len = usize::try_from(eocd.cd_size).ok()?;
+    let cd_end = cd_start.checked_add(cd_len)?;
+    let cd = bytes.get(cd_start..cd_end)?;
+    let (parsed, comp, uncomp) = sum_zip_central_directory(cd, eocd.entry_count)?;
+    Some(finalize_zip_info(parsed, comp, uncomp))
+}
+
+fn read_exact_at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len];
+    let mut total = 0usize;
+    while total < len {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if total < len {
+        return None;
+    }
+    Some(buf)
+}
+
+fn probe_zip_file(path: &Path, size_bytes: u64, prefix: &[u8]) -> Option<ZipInfo> {
+    if size_bytes < 22 || prefix.len() < 4 {
+        return None;
+    }
+    if !matches!(&prefix[0..4], b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08") {
+        return None;
+    }
+    if size_bytes <= prefix.len() as u64 {
+        return probe_zip_info(prefix);
+    }
+
+    let mut file = File::open(path).ok()?;
+    let tail_len = (size_bytes as usize).min(MAX_ZIP_EOCD_TAIL_BYTES);
+    let tail_start = size_bytes - tail_len as u64;
+    let tail = read_exact_at(&mut file, tail_start, tail_len)?;
+    let mut eocd = find_zip_eocd(&tail)?;
+
+    let needs_zip64 = eocd.entry_count == u16::MAX as u64
+        || eocd.cd_size == u32::MAX as u64
+        || eocd.cd_offset == u32::MAX as u64;
+    if needs_zip64 && eocd.eocd_pos_in_tail >= 20 {
+        let loc = &tail[eocd.eocd_pos_in_tail - 20..eocd.eocd_pos_in_tail];
+        if &loc[0..4] == b"PK\x06\x07" {
+            let z64_off = u64::from_le_bytes([
+                loc[8], loc[9], loc[10], loc[11], loc[12], loc[13], loc[14], loc[15],
+            ]);
+            if z64_off.checked_add(56)? <= size_bytes {
+                let z64_buf = read_exact_at(&mut file, z64_off, 56)?;
+                if let Some((entries, cd_size, cd_offset)) = parse_zip64_eocd_record(&z64_buf) {
+                    eocd.entry_count = entries;
+                    eocd.cd_size = cd_size;
+                    eocd.cd_offset = cd_offset;
+                }
+            }
+        }
+    }
+
+    if eocd.entry_count == 0 {
+        return Some(finalize_zip_info(0, 0, 0));
+    }
+    let cd_end = eocd.cd_offset.checked_add(eocd.cd_size)?;
+    if cd_end > size_bytes || eocd.cd_size > MAX_ZIP_CD_SCAN_BYTES {
+        return None;
+    }
+
+    // Reuse the tail buffer directly when the Central Directory already sits inside it.
+    if eocd.cd_offset >= tail_start {
+        let rel_start = (eocd.cd_offset - tail_start) as usize;
+        let rel_end = rel_start.checked_add(eocd.cd_size as usize)?;
+        let cd = tail.get(rel_start..rel_end)?;
+        let (parsed, comp, uncomp) = sum_zip_central_directory(cd, eocd.entry_count)?;
+        return Some(finalize_zip_info(parsed, comp, uncomp));
+    }
+
+    let cd_buf = read_exact_at(&mut file, eocd.cd_offset, eocd.cd_size as usize)?;
+    let (parsed, comp, uncomp) = sum_zip_central_directory(&cd_buf, eocd.entry_count)?;
+    Some(finalize_zip_info(parsed, comp, uncomp))
+}
+
+/// Decode RFC 1952 GZIP header flag bits into symbolic flag names.
+pub fn decode_gzip_flag_names(flags: u8) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    if (flags & 0x01) != 0 {
+        names.push("FTEXT");
+    }
+    if (flags & 0x02) != 0 {
+        names.push("FHCRC");
+    }
+    if (flags & 0x04) != 0 {
+        names.push("FEXTRA");
+    }
+    if (flags & 0x08) != 0 {
+        names.push("FNAME");
+    }
+    if (flags & 0x10) != 0 {
+        names.push("FCOMMENT");
+    }
+    names
+}
+
+fn parse_gzip_header(bytes: &[u8]) -> Option<GzipInfo> {
+    if bytes.len() < 10 || &bytes[0..3] != b"\x1f\x8b\x08" {
+        return None;
+    }
+    let flags = bytes[3];
+    // Bits 5..7 are reserved and must be zero per RFC 1952.
+    if (flags & 0xe0) != 0 {
+        return None;
+    }
+    let mtime = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let mut pos = 10usize;
+
+    if (flags & 0x04) != 0 {
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        pos = pos.checked_add(2)?.checked_add(xlen)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+
+    let filename = if (flags & 0x08) != 0 {
+        let search_end = pos.saturating_add(4096).min(bytes.len());
+        let nul_rel = bytes[pos..search_end].iter().position(|&b| b == 0)?;
+        let raw_name = &bytes[pos..pos + nul_rel];
+        let decoded = String::from_utf8_lossy(raw_name).into_owned();
+        if decoded.is_empty() {
+            None
+        } else {
+            Some(decoded)
+        }
+    } else {
+        None
+    };
+
+    Some(GzipInfo {
+        flags,
+        flag_names: decode_gzip_flag_names(flags)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        filename,
+        mtime,
+        uncompressed_size_mod32: None,
+    })
+}
+
+/// Pure-Rust GZIP (RFC 1952) header and trailer probe extracting flags, `FNAME`, `MTIME`,
+/// and `ISIZE` (uncompressed size modulo 2^32 from the final 4 bytes).
+pub fn probe_gzip_info(bytes: &[u8]) -> Option<GzipInfo> {
+    let mut info = parse_gzip_header(bytes)?;
+    if bytes.len() >= 18 {
+        let n = bytes.len();
+        info.uncompressed_size_mod32 = Some(u32::from_le_bytes([
+            bytes[n - 4],
+            bytes[n - 3],
+            bytes[n - 2],
+            bytes[n - 1],
+        ]));
+    }
+    Some(info)
+}
+
+fn probe_gzip_file(path: &Path, size_bytes: u64, prefix: &[u8]) -> Option<GzipInfo> {
+    if size_bytes <= prefix.len() as u64 {
+        return probe_gzip_info(prefix);
+    }
+    let mut info = parse_gzip_header(prefix)?;
+    if size_bytes >= 18 {
+        if let Ok(mut file) = File::open(path) {
+            if let Some(tail4) = read_exact_at(&mut file, size_bytes - 4, 4) {
+                info.uncompressed_size_mod32 =
+                    Some(u32::from_le_bytes([tail4[0], tail4[1], tail4[2], tail4[3]]));
+            }
+        }
+    }
+    Some(info)
+}
+
+fn parse_mp4_mvhd(payload: &[u8]) -> Option<(u32, Option<f64>)> {
+    let &version = payload.first()?;
+    let (timescale, duration, unknown_dur) = match version {
+        0 => {
+            if payload.len() < 20 {
+                return None;
+            }
+            let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+            let dur =
+                u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]) as u64;
+            (ts, dur, dur == u32::MAX as u64)
+        }
+        1 => {
+            if payload.len() < 32 {
+                return None;
+            }
+            let ts = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+            let dur = u64::from_be_bytes([
+                payload[24],
+                payload[25],
+                payload[26],
+                payload[27],
+                payload[28],
+                payload[29],
+                payload[30],
+                payload[31],
+            ]);
+            (ts, dur, dur == u64::MAX)
+        }
+        _ => return None,
+    };
+    if timescale == 0 {
+        return None;
+    }
+    let duration_secs = if duration > 0 && !unknown_dur {
+        let secs = duration as f64 / timescale as f64;
+        if secs.is_finite() && secs > 0.0 {
+            Some(secs)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((timescale, duration_secs))
+}
+
+fn parse_mp4_tkhd_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+    let &version = payload.first()?;
+    let off = match version {
+        0 => {
+            if payload.len() < 84 {
+                return None;
+            }
+            76usize
+        }
+        1 => {
+            if payload.len() < 96 {
+                return None;
+            }
+            88usize
+        }
+        _ => return None,
+    };
+    let w_fixed = u32::from_be_bytes([
+        payload[off],
+        payload[off + 1],
+        payload[off + 2],
+        payload[off + 3],
+    ]);
+    let h_fixed = u32::from_be_bytes([
+        payload[off + 4],
+        payload[off + 5],
+        payload[off + 6],
+        payload[off + 7],
+    ]);
+    let w = ((w_fixed as u64 + 32_768) >> 16) as u32;
+    let h = ((h_fixed as u64 + 32_768) >> 16) as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn parse_mp4_moov(moov_payload: &[u8]) -> Option<Mp4Info> {
+    let mut timescale: Option<u32> = None;
+    let mut duration_secs: Option<f64> = None;
+    let mut best_dim: Option<(u32, u32)> = None;
+    let mut best_area: u64 = 0;
+
+    let mut pos = 0usize;
+    for _ in 0..128 {
+        let Some((kind, payload, consumed)) = next_isobmff_box(&moov_payload[pos..]) else {
+            break;
+        };
+        if consumed == 0 {
+            break;
+        }
+        if &kind == b"mvhd" && timescale.is_none() {
+            if let Some((ts, dur)) = parse_mp4_mvhd(payload) {
+                timescale = Some(ts);
+                duration_secs = dur;
+            }
+        } else if &kind == b"trak" {
+            let mut tpos = 0usize;
+            for _ in 0..64 {
+                let Some((tkind, tpayload, tconsumed)) = next_isobmff_box(&payload[tpos..]) else {
+                    break;
+                };
+                if tconsumed == 0 {
+                    break;
+                }
+                if &tkind == b"tkhd" {
+                    if let Some((w, h)) = parse_mp4_tkhd_dimensions(tpayload) {
+                        let area = (w as u64) * (h as u64);
+                        if area > best_area {
+                            best_area = area;
+                            best_dim = Some((w, h));
+                        }
+                    }
+                    break;
+                }
+                tpos = match tpos.checked_add(tconsumed) {
+                    Some(n) if n < payload.len() => n,
+                    _ => break,
+                };
+            }
+        }
+        pos = match pos.checked_add(consumed) {
+            Some(n) if n < moov_payload.len() => n,
+            _ => break,
+        };
+    }
+
+    if timescale.is_none() && duration_secs.is_none() && best_dim.is_none() {
+        return None;
+    }
+    Some(Mp4Info {
+        timescale,
+        duration_secs,
+        width: best_dim.map(|(w, _)| w),
+        height: best_dim.map(|(_, h)| h),
+    })
+}
+
+/// Pure-Rust ISO BMFF (MP4 / MOV / M4A / M4V / 3GP) probe parsing `moov` -> `mvhd`
+/// (timescale and duration) and `trak` -> `tkhd` (width x height) from an in-memory buffer.
+pub fn probe_mp4_info(bytes: &[u8]) -> Option<Mp4Info> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    if !matches!(
+        sniff_magic(bytes),
+        Some(Format::Mp4 | Format::Mov | Format::M4a | Format::ThreeGp)
+    ) {
+        return None;
+    }
+    let mut pos = 0usize;
+    for _ in 0..MAX_MP4_TOP_LEVEL_BOXES {
+        let Some((kind, payload, consumed)) = next_isobmff_box(&bytes[pos..]) else {
+            break;
+        };
+        if consumed == 0 {
+            break;
+        }
+        if &kind == b"moov" {
+            return parse_mp4_moov(payload);
+        }
+        pos = match pos.checked_add(consumed) {
+            Some(n) if n < bytes.len() => n,
+            _ => break,
+        };
+    }
+    None
+}
+
+fn probe_mp4_file(path: &Path, size_bytes: u64, prefix: &[u8]) -> Option<Mp4Info> {
+    if size_bytes < 12 || prefix.len() < 12 || &prefix[4..8] != b"ftyp" {
+        return None;
+    }
+    if !matches!(
+        sniff_magic(prefix),
+        Some(Format::Mp4 | Format::Mov | Format::M4a | Format::ThreeGp)
+    ) {
+        return None;
+    }
+    if size_bytes <= prefix.len() as u64 {
+        return probe_mp4_info(prefix);
+    }
+    if let Some(info) = probe_mp4_info(prefix) {
+        return Some(info);
+    }
+
+    // Walk top-level ISO BMFF boxes by seeking past `mdat` so tail-located `moov` atoms
+    // are probed cleanly without loading video payloads into memory.
+    let mut file = File::open(path).ok()?;
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 16];
+    for _ in 0..MAX_MP4_TOP_LEVEL_BOXES {
+        if pos.checked_add(8)? > size_bytes {
+            break;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let to_read = (size_bytes - pos).min(16) as usize;
+        let mut got = 0usize;
+        while got < to_read {
+            match file.read(&mut hdr[got..to_read]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if got < 8 {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (header_len, box_size) = match size32 {
+            0 => (8u64, size_bytes - pos),
+            1 => {
+                if got < 16 {
+                    break;
+                }
+                let size64 = u64::from_be_bytes([
+                    hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+                ]);
+                if size64 < 16 {
+                    break;
+                }
+                (16u64, size64)
+            }
+            2..=7 => break,
+            n => (8u64, n as u64),
+        };
+        let remaining = size_bytes - pos;
+        let clamped_size = box_size.min(remaining);
+        if clamped_size < header_len {
+            break;
+        }
+        if &kind == b"moov" {
+            let payload_len = clamped_size - header_len;
+            if payload_len == 0 || payload_len > MAX_MP4_MOOV_BYTES {
+                return None;
+            }
+            let moov_buf = read_exact_at(&mut file, pos + header_len, payload_len as usize)?;
+            return parse_mp4_moov(&moov_buf);
+        }
+        let next_pos = pos.checked_add(box_size)?;
+        if next_pos <= pos || next_pos >= size_bytes {
+            break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+fn sfnt_header_valid(
+    num_tables: u16,
+    search_range: u16,
+    entry_selector: u16,
+    range_shift: u16,
+) -> bool {
+    if num_tables == 0 || num_tables > 512 {
+        return false;
+    }
+    let max_pow2 = 1u32 << (15 - num_tables.leading_zeros());
+    let exp_search_range = (max_pow2 * 16) as u16;
+    let exp_entry_selector = max_pow2.trailing_zeros() as u16;
+    let exp_range_shift = (num_tables as u32 * 16 - exp_search_range as u32) as u16;
+    search_range == exp_search_range
+        && entry_selector == exp_entry_selector
+        && range_shift == exp_range_shift
+}
+
+/// Pure-Rust font container probe recognizing TrueType (`00 01 00 00` / `true`),
+/// OpenType (`OTTO`), WOFF (`wOFF`), and WOFF2 (`wOF2`) headers and reporting table count.
+pub fn probe_font_info(bytes: &[u8]) -> Option<FontInfo> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    match &bytes[0..4] {
+        b"wOF2" => {
+            if bytes.len() < 48 {
+                return None;
+            }
+            let table_count = u16::from_be_bytes([bytes[12], bytes[13]]);
+            let reserved = u16::from_be_bytes([bytes[14], bytes[15]]);
+            if table_count == 0 || reserved != 0 {
+                return None;
+            }
+            Some(FontInfo {
+                format: "woff2",
+                table_count,
+            })
+        }
+        b"wOFF" => {
+            if bytes.len() < 44 {
+                return None;
+            }
+            let table_count = u16::from_be_bytes([bytes[12], bytes[13]]);
+            let reserved = u16::from_be_bytes([bytes[14], bytes[15]]);
+            if table_count == 0 || reserved != 0 {
+                return None;
+            }
+            Some(FontInfo {
+                format: "woff",
+                table_count,
+            })
+        }
+        b"OTTO" => {
+            let table_count = u16::from_be_bytes([bytes[4], bytes[5]]);
+            if table_count == 0 || table_count > 512 {
+                return None;
+            }
+            Some(FontInfo {
+                format: "opentype",
+                table_count,
+            })
+        }
+        b"\x00\x01\x00\x00" | b"true" => {
+            let table_count = u16::from_be_bytes([bytes[4], bytes[5]]);
+            let search_range = u16::from_be_bytes([bytes[6], bytes[7]]);
+            let entry_selector = u16::from_be_bytes([bytes[8], bytes[9]]);
+            let range_shift = u16::from_be_bytes([bytes[10], bytes[11]]);
+            if !sfnt_header_valid(table_count, search_range, entry_selector, range_shift) {
+                return None;
+            }
+            Some(FontInfo {
+                format: "truetype",
+                table_count,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Return true when a file's extension format disagrees with its binary magic bytes,
 /// while treating legitimate container overlaps (ZIP-based Office/EPUB documents,
 /// Ogg/Opus, MP4/M4A/MOV/3GP, and MKV/WebM/MKA) as matching.
@@ -1922,6 +2729,7 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
     let mut channels = None;
     let mut bits_per_sample = None;
     let mut duration_secs = None;
+    let mut timescale = None;
     let mut bit_rate = None;
     let mut has_audio = None;
 
@@ -1933,6 +2741,27 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
             duration_secs = audio.duration_secs;
             bit_rate = audio.bit_rate;
             has_audio = Some(true);
+        }
+    }
+
+    if matches!(
+        detected_format,
+        Some(Format::Mp4 | Format::Mov | Format::M4a | Format::ThreeGp)
+    ) || matches!(
+        sniffed_format,
+        Some(Format::Mp4 | Format::Mov | Format::M4a | Format::ThreeGp)
+    ) {
+        if let Some(mp4) = probe_mp4_file(path, size_bytes, prefix) {
+            timescale = mp4.timescale;
+            if duration_secs.is_none() {
+                duration_secs = mp4.duration_secs;
+            }
+            if width.is_none() {
+                width = mp4.width;
+            }
+            if height.is_none() {
+                height = mp4.height;
+            }
         }
     }
 
@@ -2005,6 +2834,45 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
             (None, None, None, None)
         };
 
+    let (zip_entries, zip_compressed_bytes, zip_uncompressed_bytes, zip_compression_ratio) =
+        if detected_format == Some(Format::Zip) || sniffed_format == Some(Format::Zip) {
+            match probe_zip_file(path, size_bytes, prefix) {
+                Some(z) => (
+                    Some(z.entry_count),
+                    Some(z.compressed_bytes),
+                    Some(z.uncompressed_bytes),
+                    z.compression_ratio,
+                ),
+                None => (None, None, None, None),
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+    let (gzip_flags, gzip_filename, gzip_mtime, gzip_uncompressed_size_mod32) =
+        if prefix.len() >= 10 && &prefix[0..3] == b"\x1f\x8b\x08" {
+            match probe_gzip_file(path, size_bytes, prefix) {
+                Some(g) => (
+                    Some(g.flags),
+                    g.filename,
+                    Some(g.mtime),
+                    g.uncompressed_size_mod32,
+                ),
+                None => (None, None, None, None),
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+    let (font_format, font_tables) = if sniffed_format.is_none() {
+        match probe_font_info(prefix) {
+            Some(f) => (Some(f.format.to_string()), Some(f.table_count)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
     let valid_targets = match detected_format {
         Some(fmt) => fmt
             .valid_targets()
@@ -2042,6 +2910,7 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         channels,
         bits_per_sample,
         duration_secs,
+        timescale,
         bit_rate,
         has_audio,
         pdf_version,
@@ -2050,6 +2919,16 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         jsonl_invalid_lines,
         jsonl_types,
         jsonl_keys,
+        zip_entries,
+        zip_compressed_bytes,
+        zip_uncompressed_bytes,
+        zip_compression_ratio,
+        gzip_flags,
+        gzip_filename,
+        gzip_mtime,
+        gzip_uncompressed_size_mod32,
+        font_format,
+        font_tables,
         valid_targets,
         shrinkable,
     })
@@ -2745,6 +3624,27 @@ mod tests {
             probe_audio_header(b"ID3\x03\x00\x00\x80\x00\x00\x00", 10, Some(Format::Mp3)),
             None
         );
+
+        // Byte-by-byte truncation across ZIP, GZIP, MP4, and Font fixtures must never panic.
+        let container_fixtures: Vec<Vec<u8>> = vec![
+            make_zip_fixture(&[("a.txt", 100, 400), ("b.txt", 250, 600)], b"comment"),
+            make_gzip_fixture(Some("payload.tar"), 1_700_000_000, 12_345, Some(b"EX"), 32),
+            make_mp4_fixture(b"isom", 90_000, 225_000, Some((1920, 1080)), false, 0),
+            make_mp4_fixture(b"qt  ", 600, 3_000, Some((1280, 720)), true, 0),
+            make_sfnt_font_fixture(b"\x00\x01\x00\x00", 12),
+            make_sfnt_font_fixture(b"OTTO", 9),
+            make_woff_fixture(b"wOFF", 14),
+            make_woff_fixture(b"wOF2", 18),
+        ];
+        for sample in &container_fixtures {
+            for cut in 0..sample.len() {
+                let slice = &sample[..cut];
+                let _ = probe_zip_info(slice);
+                let _ = probe_gzip_info(slice);
+                let _ = probe_mp4_info(slice);
+                let _ = probe_font_info(slice);
+            }
+        }
     }
 
     #[test]
@@ -2978,5 +3878,342 @@ mod tests {
         assert!(fake_info.misnamed);
         assert_eq!((fake_info.width, fake_info.height), (Some(64), Some(32)));
         assert_eq!(fake_info.jsonl_records, None);
+    }
+
+    fn make_zip_fixture(entries: &[(&str, u32, u32)], comment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, comp, uncomp) in entries {
+            let local_off = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            // Minimal Local File Header + dummy compressed payload.
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&8u16.to_le_bytes()); // method deflate
+            out.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            out.extend_from_slice(&comp.to_le_bytes());
+            out.extend_from_slice(&uncomp.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.resize(out.len() + (comp as usize).min(16), 0xaa);
+
+            // Central Directory File Header.
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&comp.to_le_bytes());
+            cd.extend_from_slice(&uncomp.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // End of Central Directory record.
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(comment);
+        out
+    }
+
+    fn make_gzip_fixture(
+        filename: Option<&str>,
+        mtime: u32,
+        isize: u32,
+        extra: Option<&[u8]>,
+        payload_len: usize,
+    ) -> Vec<u8> {
+        let mut flags = 0u8;
+        if extra.is_some() {
+            flags |= 0x04;
+        }
+        if filename.is_some() {
+            flags |= 0x08;
+        }
+        let mut out = vec![0x1f, 0x8b, 0x08, flags];
+        out.extend_from_slice(&mtime.to_le_bytes());
+        out.push(0); // XFL
+        out.push(3); // OS = Unix
+        if let Some(ex) = extra {
+            out.extend_from_slice(&(ex.len() as u16).to_le_bytes());
+            out.extend_from_slice(ex);
+        }
+        if let Some(name) = filename {
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+        out.resize(out.len() + payload_len.max(2), 0x03);
+        out.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // CRC32
+        out.extend_from_slice(&isize.to_le_bytes());
+        out
+    }
+
+    fn wrap_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(8 + payload.len());
+        b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        b.extend_from_slice(kind);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    fn make_mp4_fixture(
+        brand: &[u8; 4],
+        timescale: u32,
+        duration: u64,
+        dims: Option<(u32, u32)>,
+        v1: bool,
+        leading_mdat_bytes: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(brand);
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(brand);
+        out.extend_from_slice(&wrap_box(b"ftyp", &ftyp_payload));
+
+        if leading_mdat_bytes > 0 {
+            let mdat_payload = vec![0x55u8; leading_mdat_bytes];
+            out.extend_from_slice(&wrap_box(b"mdat", &mdat_payload));
+        }
+
+        let mvhd_payload = if v1 {
+            let mut p = vec![0u8; 32];
+            p[0] = 1; // version 1
+            p[20..24].copy_from_slice(&timescale.to_be_bytes());
+            p[24..32].copy_from_slice(&duration.to_be_bytes());
+            p
+        } else {
+            let mut p = vec![0u8; 20];
+            p[0] = 0; // version 0
+            p[12..16].copy_from_slice(&timescale.to_be_bytes());
+            p[16..20].copy_from_slice(&(duration as u32).to_be_bytes());
+            p
+        };
+
+        let mut moov_children = Vec::new();
+        moov_children.extend_from_slice(&wrap_box(b"mvhd", &mvhd_payload));
+
+        if let Some((w, h)) = dims {
+            let tkhd_payload = if v1 {
+                let mut p = vec![0u8; 96];
+                p[0] = 1;
+                p[88..92].copy_from_slice(&(w << 16).to_be_bytes());
+                p[92..96].copy_from_slice(&(h << 16).to_be_bytes());
+                p
+            } else {
+                let mut p = vec![0u8; 84];
+                p[0] = 0;
+                p[76..80].copy_from_slice(&(w << 16).to_be_bytes());
+                p[80..84].copy_from_slice(&(h << 16).to_be_bytes());
+                p
+            };
+            let trak = wrap_box(b"trak", &wrap_box(b"tkhd", &tkhd_payload));
+            moov_children.extend_from_slice(&trak);
+        }
+
+        out.extend_from_slice(&wrap_box(b"moov", &moov_children));
+        out
+    }
+
+    fn make_sfnt_font_fixture(magic: &[u8; 4], num_tables: u16) -> Vec<u8> {
+        let max_pow2 = 1u32 << (15 - num_tables.leading_zeros());
+        let search_range = (max_pow2 * 16) as u16;
+        let entry_selector = max_pow2.trailing_zeros() as u16;
+        let range_shift = (num_tables as u32 * 16 - search_range as u32) as u16;
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        out
+    }
+
+    fn make_woff_fixture(magic: &[u8; 4], num_tables: u16) -> Vec<u8> {
+        let len = if magic == b"wOF2" { 48 } else { 44 };
+        let mut out = vec![0u8; len];
+        out[0..4].copy_from_slice(magic);
+        out[4..8].copy_from_slice(b"\x00\x01\x00\x00"); // flavor
+        out[8..12].copy_from_slice(&(len as u32).to_be_bytes());
+        out[12..14].copy_from_slice(&num_tables.to_be_bytes());
+        out[14..16].copy_from_slice(&0u16.to_be_bytes()); // reserved = 0
+        out
+    }
+
+    #[test]
+    fn probes_zip_gzip_mp4_and_font_headers_including_tail_seeking() {
+        let dir = TempDir::new("container_font_probes");
+
+        // 1. ZIP (small + > 8 KiB tail-seek + empty ZIP + .whl/.epub).
+        let zip_small =
+            make_zip_fixture(&[("alpha.txt", 200, 1000), ("beta.txt", 300, 1000)], b"hi");
+        let zp = probe_zip_info(&zip_small).unwrap();
+        assert_eq!(zp.entry_count, 2);
+        assert_eq!(zp.compressed_bytes, 500);
+        assert_eq!(zp.uncompressed_bytes, 2000);
+        assert!((zp.compression_ratio.unwrap() - 0.25).abs() < 1e-6);
+
+        // Large ZIP (> 8 KiB) with big local payload so EOCD lies past initial 4 KiB prefix.
+        let mut big_zip = Vec::new();
+        let big_payload = vec![0x77u8; 10_000];
+        let name = b"big.bin";
+        big_zip.extend_from_slice(b"PK\x03\x04");
+        big_zip.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        big_zip.extend_from_slice(&10_000u32.to_le_bytes());
+        big_zip.extend_from_slice(&40_000u32.to_le_bytes());
+        big_zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        big_zip.extend_from_slice(&0u16.to_le_bytes());
+        big_zip.extend_from_slice(name);
+        big_zip.extend_from_slice(&big_payload);
+        let cd_off = big_zip.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        cd.extend_from_slice(&10_000u32.to_le_bytes());
+        cd.extend_from_slice(&40_000u32.to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&[0u8; 16]);
+        cd.extend_from_slice(name);
+        let cd_size = cd.len() as u32;
+        big_zip.extend_from_slice(&cd);
+        big_zip.extend_from_slice(b"PK\x05\x06");
+        big_zip.extend_from_slice(&0u32.to_le_bytes());
+        big_zip.extend_from_slice(&1u16.to_le_bytes());
+        big_zip.extend_from_slice(&1u16.to_le_bytes());
+        big_zip.extend_from_slice(&cd_size.to_le_bytes());
+        big_zip.extend_from_slice(&cd_off.to_le_bytes());
+        big_zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let whl_path = dir.path.join("pkg-1.0.whl");
+        fs::write(&whl_path, &big_zip).unwrap();
+        let whl_info = inspect_file(&whl_path, &Backends::default()).unwrap();
+        assert_eq!(whl_info.detected_format, Some(Format::Zip));
+        assert!(!whl_info.misnamed);
+        assert_eq!(whl_info.zip_entries, Some(1));
+        assert_eq!(whl_info.zip_compressed_bytes, Some(10_000));
+        assert_eq!(whl_info.zip_uncompressed_bytes, Some(40_000));
+        assert!((whl_info.zip_compression_ratio.unwrap() - 0.25).abs() < 1e-6);
+
+        let empty_zip = make_zip_fixture(&[], b"");
+        let empty_zp = probe_zip_info(&empty_zip).unwrap();
+        assert_eq!(empty_zp.entry_count, 0);
+        assert_eq!(empty_zp.compression_ratio, None);
+
+        // 2. GZIP (small + > 8 KiB tail-seek for ISIZE).
+        let gz_big = make_gzip_fixture(
+            Some("backup.tar"),
+            1_700_000_000,
+            987_654,
+            Some(b"AB"),
+            8192,
+        );
+        let gz_path = dir.path.join("backup.tar.gz");
+        fs::write(&gz_path, &gz_big).unwrap();
+        let gz_info = inspect_file(&gz_path, &Backends::default()).unwrap();
+        assert_eq!(gz_info.gzip_flags, Some(0x0c));
+        assert_eq!(gz_info.gzip_filename.as_deref(), Some("backup.tar"));
+        assert_eq!(gz_info.gzip_mtime, Some(1_700_000_000));
+        assert_eq!(gz_info.gzip_uncompressed_size_mod32, Some(987_654));
+        assert_eq!(decode_gzip_flag_names(0x0c), vec!["FEXTRA", "FNAME"]);
+        // Reserved GZIP flags (bits 5..7) must be rejected.
+        assert_eq!(
+            probe_gzip_info(b"\x1f\x8b\x08\x80\x00\x00\x00\x00\x00\x03"),
+            None
+        );
+
+        // 3. MP4/MOV/M4A (v0, v1, audio-only M4A, and tail-located moov after 12 KiB mdat).
+        let mp4_tail =
+            make_mp4_fixture(b"isom", 90_000, 225_000, Some((1920, 1080)), false, 12_000);
+        let mp4_path = dir.path.join("tail_moov.mp4");
+        fs::write(&mp4_path, &mp4_tail).unwrap();
+        let mp4_info = inspect_file(&mp4_path, &Backends::default()).unwrap();
+        assert_eq!(mp4_info.detected_format, Some(Format::Mp4));
+        assert_eq!(mp4_info.timescale, Some(90_000));
+        assert!((mp4_info.duration_secs.unwrap() - 2.5).abs() < 1e-6);
+        assert_eq!((mp4_info.width, mp4_info.height), (Some(1920), Some(1080)));
+
+        let mov_v1 = make_mp4_fixture(b"qt  ", 600, 3_600, Some((1280, 720)), true, 0);
+        let mov_p = probe_mp4_info(&mov_v1).unwrap();
+        assert_eq!(mov_p.timescale, Some(600));
+        assert!((mov_p.duration_secs.unwrap() - 6.0).abs() < 1e-6);
+        assert_eq!((mov_p.width, mov_p.height), (Some(1280), Some(720)));
+
+        let m4a_buf = make_mp4_fixture(b"M4A ", 44_100, 88_200, None, false, 0);
+        let m4a_p = probe_mp4_info(&m4a_buf).unwrap();
+        assert_eq!(m4a_p.timescale, Some(44_100));
+        assert!((m4a_p.duration_secs.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!((m4a_p.width, m4a_p.height), (None, None));
+
+        // Malformed cyclic/undersized MP4 box sizes return None without looping or panicking.
+        let bad_mp4 = b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00\x00\x00\x00\x04moov";
+        assert_eq!(probe_mp4_info(bad_mp4), None);
+        let bad_mp4_64 =
+            b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00\x00\x00\x00\x01moov\x00\x00\x00\x00\x00\x00\x00\x08";
+        assert_eq!(probe_mp4_info(bad_mp4_64), None);
+
+        // 4. Font containers (TrueType, OpenType, WOFF, WOFF2) + false-positive guard.
+        let ttf = make_sfnt_font_fixture(b"\x00\x01\x00\x00", 12);
+        let otf = make_sfnt_font_fixture(b"OTTO", 9);
+        let woff = make_woff_fixture(b"wOFF", 14);
+        let woff2 = make_woff_fixture(b"wOF2", 18);
+
+        assert_eq!(
+            probe_font_info(&ttf),
+            Some(FontInfo {
+                format: "truetype",
+                table_count: 12
+            })
+        );
+        assert_eq!(
+            probe_font_info(&otf),
+            Some(FontInfo {
+                format: "opentype",
+                table_count: 9
+            })
+        );
+        assert_eq!(
+            probe_font_info(&woff),
+            Some(FontInfo {
+                format: "woff",
+                table_count: 14
+            })
+        );
+        assert_eq!(
+            probe_font_info(&woff2),
+            Some(FontInfo {
+                format: "woff2",
+                table_count: 18
+            })
+        );
+        // Zero-filled garbage starting with 00 01 00 00 fails SFNT searchRange check cleanly.
+        assert_eq!(
+            probe_font_info(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0, 0, 0, 0, 0, 0]),
+            None
+        );
+
+        let woff2_path = dir.path.join("sans.woff2");
+        fs::write(&woff2_path, &woff2).unwrap();
+        let font_info = inspect_file(&woff2_path, &Backends::default()).unwrap();
+        assert_eq!(font_info.font_format.as_deref(), Some("woff2"));
+        assert_eq!(font_info.font_tables, Some(18));
     }
 }

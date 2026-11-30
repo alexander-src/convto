@@ -2728,3 +2728,344 @@ fn cli_jsonl_ndjson_formatting_flags_info_and_powershell_completions() {
         }
     }
 }
+
+#[test]
+fn cli_semantic_diff_and_container_font_info_probes() {
+    let dir = TempWorkDir::new("cli_diff_and_containers");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Cross-format equal diff (YAML vs JSON with different key ordering/formatting) -> exit 0.
+    let yaml_a = dir.path().join("cfg.yaml");
+    let json_b = dir.path().join("cfg.json");
+    fs::write(
+        &yaml_a,
+        "server:\n  port: 8080\n  host: 127.0.0.1\nitems:\n  - name: alpha\n  - name: beta\n",
+    )
+    .unwrap();
+    fs::write(
+        &json_b,
+        r#"{"items":[{"name":"alpha"},{"name":"beta"}],"server":{"host":"127.0.0.1","port":8080}}"#,
+    )
+    .unwrap();
+
+    let eq_text = Command::new(bin)
+        .args(["diff"])
+        .arg(&yaml_a)
+        .arg(&json_b)
+        .output()
+        .unwrap();
+    assert_eq!(
+        eq_text.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&eq_text.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&eq_text.stdout).starts_with("No differences ("),
+        "{}",
+        String::from_utf8_lossy(&eq_text.stdout)
+    );
+
+    let eq_json = Command::new(bin)
+        .args(["diff", "--format=json"])
+        .arg(&yaml_a)
+        .arg(&json_b)
+        .output()
+        .unwrap();
+    assert_eq!(eq_json.status.code(), Some(0));
+    let eq_parsed = convto::data::parse_json(&String::from_utf8(eq_json.stdout).unwrap()).unwrap();
+    let convto::data::Value::Object(eq_fields) = eq_parsed else {
+        panic!("expected JSON diff object");
+    };
+    assert!(eq_fields
+        .iter()
+        .any(|(k, v)| k == "equal" && *v == convto::data::Value::Bool(true)));
+
+    // Also test CSV vs TSV equality -> exit 0.
+    let csv_path = dir.path().join("rows.csv");
+    let tsv_path = dir.path().join("rows.tsv");
+    fs::write(&csv_path, "id,name\n1,Alice\n2,Bob\n").unwrap();
+    fs::write(&tsv_path, "id\tname\n1\tAlice\n2\tBob\n").unwrap();
+    let csv_tsv = Command::new(bin)
+        .args(["diff"])
+        .arg(&csv_path)
+        .arg(&tsv_path)
+        .output()
+        .unwrap();
+    assert_eq!(csv_tsv.status.code(), Some(0));
+
+    // 2. Cross-format unequal diff (TOML vs JSON with added, removed, changed, type_changed) -> exit 1.
+    let toml_a = dir.path().join("a.toml");
+    let json_c = dir.path().join("b.json");
+    fs::write(
+        &toml_a,
+        "legacy = true\n\n[server]\nhost = \"localhost\"\nport = 8080\n",
+    )
+    .unwrap();
+    fs::write(
+        &json_c,
+        r#"{"extra":"new","server":{"host":"0.0.0.0","port":"8080"}}"#,
+    )
+    .unwrap();
+
+    let neq_text = Command::new(bin)
+        .args(["diff"])
+        .arg(&toml_a)
+        .arg(&json_c)
+        .output()
+        .unwrap();
+    assert_eq!(neq_text.status.code(), Some(1));
+    let neq_stdout = String::from_utf8(neq_text.stdout).unwrap();
+    assert!(neq_stdout.contains("+ $.extra"), "{neq_stdout}");
+    assert!(neq_stdout.contains("- $.legacy"), "{neq_stdout}");
+    assert!(neq_stdout.contains("~ $.server.host"), "{neq_stdout}");
+    assert!(neq_stdout.contains("! $.server.port"), "{neq_stdout}");
+
+    // `--format json --max-changes 2` caps changes array while reporting total_changes=4.
+    let neq_capped = Command::new(bin)
+        .args(["diff", "--format", "json", "--max-changes", "2"])
+        .arg(&toml_a)
+        .arg(&json_c)
+        .output()
+        .unwrap();
+    assert_eq!(neq_capped.status.code(), Some(1));
+    let convto::data::Value::Object(cap_obj) =
+        convto::data::parse_json(&String::from_utf8(neq_capped.stdout).unwrap()).unwrap()
+    else {
+        panic!("expected JSON diff object");
+    };
+    let get = |obj: &[(String, convto::data::Value)], k: &str| {
+        obj.iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("missing key '{k}' in {obj:?}"))
+    };
+    assert_eq!(get(&cap_obj, "equal"), convto::data::Value::Bool(false));
+    assert_eq!(get(&cap_obj, "total_changes"), convto::data::Value::Int(4));
+    assert_eq!(get(&cap_obj, "truncated"), convto::data::Value::Bool(true));
+    let convto::data::Value::Array(cap_changes) = get(&cap_obj, "changes") else {
+        panic!("expected changes array");
+    };
+    assert_eq!(cap_changes.len(), 2);
+
+    // 3. Usage, parse, and non-data file errors exit with code 2.
+    let bad_json = dir.path().join("broken.json");
+    fs::write(&bad_json, "{not json").unwrap();
+    let png_path = dir.path().join("img.png");
+    fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+    for bad_args in [
+        vec!["diff".to_string()],
+        vec!["diff".to_string(), yaml_a.display().to_string()],
+        vec![
+            "diff".to_string(),
+            "--format=xml".to_string(),
+            yaml_a.display().to_string(),
+            json_b.display().to_string(),
+        ],
+        vec![
+            "diff".to_string(),
+            "--max-changes=0".to_string(),
+            yaml_a.display().to_string(),
+            json_b.display().to_string(),
+        ],
+        vec![
+            "diff".to_string(),
+            "--json".to_string(),
+            "--format=text".to_string(),
+            yaml_a.display().to_string(),
+            json_b.display().to_string(),
+        ],
+        vec![
+            "diff".to_string(),
+            bad_json.display().to_string(),
+            json_b.display().to_string(),
+        ],
+        vec![
+            "diff".to_string(),
+            png_path.display().to_string(),
+            json_b.display().to_string(),
+        ],
+        vec![
+            "diff".to_string(),
+            dir.path().join("missing.json").display().to_string(),
+            json_b.display().to_string(),
+        ],
+    ] {
+        let out = Command::new(bin).args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?}, stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. Pure-Rust `convto info` container, archive, MP4, and font probes (JSON + human).
+    // Build minimal valid ZIP with 1 entry (500 compressed / 2000 uncompressed).
+    let zip_path = dir.path().join("bundle.zip");
+    let mut zip_bytes = Vec::new();
+    let entry_name = b"hello.txt";
+    zip_bytes.extend_from_slice(b"PK\x03\x04");
+    zip_bytes.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    zip_bytes.extend_from_slice(&500u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&2000u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(entry_name);
+    zip_bytes.resize(zip_bytes.len() + 500, 0xab);
+    let cd_off = zip_bytes.len() as u32;
+    let mut cd = Vec::new();
+    cd.extend_from_slice(b"PK\x01\x02");
+    cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    cd.extend_from_slice(&500u32.to_le_bytes());
+    cd.extend_from_slice(&2000u32.to_le_bytes());
+    cd.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&[0u8; 16]);
+    cd.extend_from_slice(entry_name);
+    let cd_size = cd.len() as u32;
+    zip_bytes.extend_from_slice(&cd);
+    zip_bytes.extend_from_slice(b"PK\x05\x06");
+    zip_bytes.extend_from_slice(&0u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_off.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(&zip_path, &zip_bytes).unwrap();
+
+    // Minimal GZIP with FNAME="notes.txt", mtime=1700000000, ISIZE=4096.
+    let gz_path = dir.path().join("notes.txt.gz");
+    let mut gz_bytes = vec![0x1f, 0x8b, 0x08, 0x08];
+    gz_bytes.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+    gz_bytes.extend_from_slice(&[0, 3]);
+    gz_bytes.extend_from_slice(b"notes.txt\0");
+    gz_bytes.extend_from_slice(&[0x03, 0x00, 0, 0, 0, 0]);
+    gz_bytes.extend_from_slice(&4096u32.to_le_bytes());
+    fs::write(&gz_path, &gz_bytes).unwrap();
+
+    // Minimal MP4 with 8 KiB leading `mdat` before `moov` (1280x720, 3.0s, timescale 1000).
+    let mp4_path = dir.path().join("demo.mp4");
+    let wrap_box = |kind: &[u8; 4], payload: &[u8]| {
+        let mut b = Vec::with_capacity(8 + payload.len());
+        b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        b.extend_from_slice(kind);
+        b.extend_from_slice(payload);
+        b
+    };
+    let mut mp4_bytes = Vec::new();
+    mp4_bytes.extend_from_slice(&wrap_box(b"ftyp", b"isom\x00\x00\x00\x00isom"));
+    mp4_bytes.extend_from_slice(&wrap_box(b"mdat", &vec![0u8; 8192]));
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&3000u32.to_be_bytes());
+    let mut tkhd = vec![0u8; 84];
+    tkhd[76..80].copy_from_slice(&(1280u32 << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(720u32 << 16).to_be_bytes());
+    let mut moov = Vec::new();
+    moov.extend_from_slice(&wrap_box(b"mvhd", &mvhd));
+    moov.extend_from_slice(&wrap_box(b"trak", &wrap_box(b"tkhd", &tkhd)));
+    mp4_bytes.extend_from_slice(&wrap_box(b"moov", &moov));
+    fs::write(&mp4_path, &mp4_bytes).unwrap();
+
+    // Minimal WOFF2 font with 14 tables.
+    let font_path = dir.path().join("inter.woff2");
+    let mut woff2 = vec![0u8; 48];
+    woff2[0..4].copy_from_slice(b"wOF2");
+    woff2[4..8].copy_from_slice(b"\x00\x01\x00\x00");
+    woff2[8..12].copy_from_slice(&48u32.to_be_bytes());
+    woff2[12..14].copy_from_slice(&14u16.to_be_bytes());
+    fs::write(&font_path, &woff2).unwrap();
+
+    let info_json = Command::new(bin)
+        .args(["info", "--json"])
+        .args([&zip_path, &gz_path, &mp4_path, &font_path])
+        .output()
+        .unwrap();
+    assert!(info_json.status.success());
+    let info_stdout = String::from_utf8(info_json.stdout).unwrap();
+    let lines: Vec<&str> = info_stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{info_stdout}");
+
+    let parse_obj = |line: &str| match convto::data::parse_json(line).unwrap() {
+        convto::data::Value::Object(entries) => entries,
+        other => panic!("expected JSON object, got {other:?}"),
+    };
+
+    let r_zip = parse_obj(lines[0]);
+    assert_eq!(get(&r_zip, "zip_entries"), convto::data::Value::Int(1));
+    assert_eq!(
+        get(&r_zip, "zip_compressed_bytes"),
+        convto::data::Value::Int(500)
+    );
+    assert_eq!(
+        get(&r_zip, "zip_uncompressed_bytes"),
+        convto::data::Value::Int(2000)
+    );
+    assert_eq!(
+        get(&r_zip, "zip_compression_ratio"),
+        convto::data::Value::Float(0.25)
+    );
+
+    let r_gz = parse_obj(lines[1]);
+    assert_eq!(get(&r_gz, "gzip_flags"), convto::data::Value::Int(8));
+    assert_eq!(
+        get(&r_gz, "gzip_filename"),
+        convto::data::Value::Str("notes.txt".into())
+    );
+    assert_eq!(
+        get(&r_gz, "gzip_mtime"),
+        convto::data::Value::Int(1_700_000_000)
+    );
+    assert_eq!(
+        get(&r_gz, "gzip_uncompressed_size_mod32"),
+        convto::data::Value::Int(4096)
+    );
+
+    let r_mp4 = parse_obj(lines[2]);
+    assert_eq!(get(&r_mp4, "timescale"), convto::data::Value::Int(1000));
+    assert_eq!(
+        get(&r_mp4, "duration_secs"),
+        convto::data::Value::Float(3.0)
+    );
+    assert_eq!(get(&r_mp4, "width"), convto::data::Value::Int(1280));
+    assert_eq!(get(&r_mp4, "height"), convto::data::Value::Int(720));
+
+    let r_font = parse_obj(lines[3]);
+    assert_eq!(
+        get(&r_font, "font_format"),
+        convto::data::Value::Str("woff2".into())
+    );
+    assert_eq!(get(&r_font, "font_tables"), convto::data::Value::Int(14));
+
+    let info_human = Command::new(bin)
+        .args(["info"])
+        .args([&zip_path, &gz_path, &mp4_path, &font_path])
+        .output()
+        .unwrap();
+    assert!(info_human.status.success());
+    let human = String::from_utf8(info_human.stdout).unwrap();
+    assert!(human.contains("zip:        1 entry"), "{human}");
+    assert!(human.contains("gzip:       name=notes.txt"), "{human}");
+    assert!(human.contains("timescale:  1000"), "{human}");
+    assert!(human.contains("dimensions: 1280x720"), "{human}");
+    assert!(human.contains("font:       woff2 (14 tables)"), "{human}");
+
+    // 5. All 4 shells expose `diff`, `--format`, and `--max-changes`.
+    for (shell, expected) in [
+        ("bash", ["diff", "--format", "--max-changes"]),
+        ("zsh", ["diff", "--format", "--max-changes"]),
+        ("fish", ["diff", "-l format", "-l max-changes"]),
+        ("powershell", ["diff", "--format", "--max-changes"]),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}
