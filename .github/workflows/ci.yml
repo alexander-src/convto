@@ -31,17 +31,23 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Check Python GUI syntax
+        run: python3 -m py_compile src/gui.py
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run clippy with warnings as errors
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run unit and live backend integration tests
-        run: cargo test --all-targets
+        run: cargo test --all-targets --locked
+
+      - name: Run documentation tests
+        run: cargo test --doc --locked
 
       - name: Build release binary and run smoke check
         run: |
-          cargo build --release
+          cargo build --release --locked
           ./target/release/convto doctor
           ./target/release/convto formats
