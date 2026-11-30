@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use convto::completions::{generate_completions, Shell};
 use convto::convert::{convert_file_with_reservations, ConvertOptions, Outcome};
 use convto::desktop::{
     dolphin_menu_dir, install_menus, uninstall_menus, DesktopTarget, MENU_GROUPS,
@@ -15,6 +16,7 @@ use convto::desktop::{
 use convto::detect::Backends;
 use convto::format::{detect_format, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
+use convto::info::{inspect_file, FileInfo};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
@@ -29,10 +31,12 @@ enum HelpTopic {
     Global,
     Convert,
     Shrink,
+    Info,
     Install,
     Targets,
     Formats,
     Doctor,
+    Completions,
 }
 
 #[derive(Debug)]
@@ -48,6 +52,13 @@ enum CliAction {
     Targets {
         path: PathBuf,
         json_output: bool,
+    },
+    Info {
+        files: Vec<String>,
+        json_output: bool,
+    },
+    Completions {
+        shell: Shell,
     },
     Install {
         desktop: DesktopTarget,
@@ -92,12 +103,14 @@ USAGE:\n\
   convto [OPTIONS] <target> <file>...\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
+  convto info [--json] <file>...\n\
   convto targets <file>\n\
   convto formats\n\
   convto doctor\n\
+  convto completions <bash|zsh|fish>\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|targets|formats|doctor|install]\n\
+  convto help [convert|shrink|info|targets|formats|doctor|install|completions]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -110,7 +123,7 @@ CONVERT OPTIONS:\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
       --delete-source    Delete source file after a successful conversion\n\
       --dry-run          Show planned operations without modifying files\n\
-      --json             Print machine-readable JSON output (convert, shrink, targets, formats, doctor)\n\
+      --json             Print machine-readable JSON output (convert, shrink, info, targets, formats, doctor)\n\
 \n\
 SHRINK OPTIONS:\n\
   -s, --target-size <sz> Fit under size at highest quality (e.g. 10MB, 500KB, 2.5MiB)\n\
@@ -188,6 +201,15 @@ OTHER OPTIONS:\n\
       --gui              Launch interactive Shrink & Optimize dialog\n\
       --json             Print newline-delimited JSON status records"
         ),
+        HelpTopic::Info => println!(
+            "USAGE:\n\
+  convto info [--json] [--] <file>...\n\
+  convto probe [--json] [--] <file>...\n\
+\n\
+Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
+image dimensions, media duration/bitrate/audio (when ffprobe is installed),\n\
+shrinkability, and valid conversion targets."
+        ),
         HelpTopic::Install => println!(
             "USAGE:\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
@@ -211,6 +233,17 @@ List all supported format families and conversion targets."
 \n\
 Check available external backends, built-in data converters, GUI support, and desktop menus."
         ),
+        HelpTopic::Completions => println!(
+            "USAGE:\n\
+  convto completions <bash|zsh|fish>\n\
+\n\
+Print a shell tab-completion script to stdout.\n\
+\n\
+EXAMPLES:\n\
+  eval \"$(convto completions bash)\"\n\
+  eval \"$(convto completions zsh)\"\n\
+  convto completions fish | source"
+        ),
     }
 }
 
@@ -218,10 +251,12 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
     match raw.to_ascii_lowercase().as_str() {
         "convert" | "to" => Some(HelpTopic::Convert),
         "shrink" | "optimize" => Some(HelpTopic::Shrink),
+        "info" | "probe" => Some(HelpTopic::Info),
         "install" | "uninstall" => Some(HelpTopic::Install),
         "targets" => Some(HelpTopic::Targets),
         "formats" => Some(HelpTopic::Formats),
         "doctor" => Some(HelpTopic::Doctor),
+        "completions" | "completion" => Some(HelpTopic::Completions),
         _ => None,
     }
 }
@@ -648,7 +683,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, targets, formats, doctor, install)"
+                    "unknown help topic '{t}' (try: convert, shrink, info, targets, formats, doctor, install, completions)"
                 )
             }),
         },
@@ -662,6 +697,32 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 path: PathBuf::from(path),
                 json_output,
             })
+        }
+        "info" | "probe" => {
+            let files = positional[1..].to_vec();
+            if files.is_empty() {
+                return Err("'convto info' requires at least one file".to_string());
+            }
+            Ok(CliAction::Info { files, json_output })
+        }
+        "completions" => {
+            let Some(raw) = positional.get(1) else {
+                return Err(
+                    "'convto completions' requires a shell (bash, zsh, or fish)".to_string()
+                );
+            };
+            if positional.len() > 2 {
+                return Err(
+                    "'convto completions' accepts only one shell argument (bash, zsh, or fish)"
+                        .to_string(),
+                );
+            }
+            let Some(shell) = Shell::parse(raw) else {
+                return Err(format!(
+                    "unknown shell '{raw}' (expected bash, zsh, or fish)"
+                ));
+            };
+            Ok(CliAction::Completions { shell })
         }
         "install" => Ok(CliAction::Install {
             desktop,
@@ -693,7 +754,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 json_output,
             })
         }
-        "to" => {
+        "to" | "convert" => {
             if positional.len() < 3 {
                 return Err(
                     "'convto to <target> <file>...' requires a target format and at least one file"
@@ -765,6 +826,14 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Targets { path, json_output } => cmd_targets(&path, json_output),
+        CliAction::Info { files, json_output } => {
+            let backends = Backends::probe();
+            cmd_info(&files, &backends, json_output)
+        }
+        CliAction::Completions { shell } => {
+            cmd_completions(shell);
+            ExitCode::SUCCESS
+        }
         CliAction::Install {
             desktop,
             all_menus,
@@ -918,6 +987,134 @@ fn cmd_targets(path: &Path, json_output: bool) -> ExitCode {
         println!("targets: {}", targets.join(", "));
     }
     ExitCode::SUCCESS
+}
+
+fn format_info_json(info: &FileInfo) -> String {
+    let opt_str = |v: Option<&str>| match v {
+        Some(s) => json_quote(s),
+        None => "null".to_string(),
+    };
+    let opt_u32 = |v: Option<u32>| match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let opt_u64 = |v: Option<u64>| match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let opt_f64 = |v: Option<f64>| match v {
+        Some(f) if f.is_finite() => format!("{f:.3}"),
+        _ => "null".to_string(),
+    };
+    let opt_bool = |v: Option<bool>| match v {
+        Some(b) => b.to_string(),
+        None => "null".to_string(),
+    };
+    let family_owned = info.family.map(|f| f.to_string());
+    let targets: Vec<String> = info
+        .valid_targets
+        .iter()
+        .map(|t| json_quote(t.ext()))
+        .collect();
+    format!(
+        "{{\"status\":\"ok\",\"file\":{},\"size_bytes\":{},\"extension_format\":{},\"sniffed_format\":{},\"detected_format\":{},\"family\":{},\"misnamed\":{},\"width\":{},\"height\":{},\"duration_secs\":{},\"bit_rate\":{},\"has_audio\":{},\"shrinkable\":{},\"targets\":[{}]}}",
+        json_quote(&info.path.display().to_string()),
+        info.size_bytes,
+        opt_str(info.extension_format.map(Format::ext)),
+        opt_str(info.sniffed_format.map(Format::ext)),
+        opt_str(info.detected_format.map(Format::ext)),
+        opt_str(family_owned.as_deref()),
+        info.misnamed,
+        opt_u32(info.width),
+        opt_u32(info.height),
+        opt_f64(info.duration_secs),
+        opt_u64(info.bit_rate),
+        opt_bool(info.has_audio),
+        info.shrinkable,
+        targets.join(",")
+    )
+}
+
+fn cmd_info(files: &[String], backends: &Backends, json_output: bool) -> ExitCode {
+    let mut had_error = false;
+    for (idx, raw) in files.iter().enumerate() {
+        let path = Path::new(raw);
+        match inspect_file(path, backends) {
+            Ok(info) => {
+                if json_output {
+                    println!("{}", format_info_json(&info));
+                } else {
+                    if idx > 0 {
+                        println!();
+                    }
+                    println!("file:       {}", info.path.display());
+                    println!(
+                        "size:       {} ({} B)",
+                        format_bytes(info.size_bytes),
+                        info.size_bytes
+                    );
+                    match (info.detected_format, info.family) {
+                        (Some(fmt), Some(fam)) => {
+                            if info.misnamed {
+                                let ext_name =
+                                    info.extension_format.map(Format::ext).unwrap_or("unknown");
+                                println!(
+                                    "format:     {fmt} ({fam}) [WARNING: misnamed .{ext_name} extension]"
+                                );
+                            } else {
+                                println!("format:     {fmt} ({fam})");
+                            }
+                        }
+                        _ => println!("format:     unknown"),
+                    }
+                    if let Some(ext) = info.extension_format {
+                        println!("extension:  {}", ext.ext());
+                    }
+                    if let Some(sniff) = info.sniffed_format {
+                        println!("magic:      {}", sniff.ext());
+                    }
+                    if let (Some(w), Some(h)) = (info.width, info.height) {
+                        println!("dimensions: {w}x{h}");
+                    }
+                    if let Some(dur) = info.duration_secs {
+                        println!("duration:   {dur:.2}s");
+                    }
+                    if let Some(br) = info.bit_rate {
+                        println!("bitrate:    {} kbps", br / 1000);
+                    }
+                    if let Some(audio) = info.has_audio {
+                        println!("audio:      {}", if audio { "yes" } else { "no" });
+                    }
+                    println!("shrinkable: {}", if info.shrinkable { "yes" } else { "no" });
+                    if !info.valid_targets.is_empty() {
+                        let names: Vec<&str> = info.valid_targets.iter().map(|t| t.ext()).collect();
+                        println!("targets:    {}", names.join(", "));
+                    }
+                }
+            }
+            Err(e) => {
+                had_error = true;
+                if json_output {
+                    println!(
+                        "{{\"status\":\"error\",\"file\":{},\"error\":{}}}",
+                        json_quote(&path.display().to_string()),
+                        json_quote(&e)
+                    );
+                } else {
+                    eprintln!("error: {e}");
+                }
+            }
+        }
+    }
+    if had_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_completions(shell: Shell) {
+    print!("{}", generate_completions(shell));
 }
 
 fn cmd_doctor(backends: &Backends, json_output: bool) {
@@ -2174,5 +2371,49 @@ mod tests {
         assert!(parse_args(&svec(&["--recursive=true", "yaml", "dir"])).is_err());
         assert!(parse_args(&svec(&["--ext=", "yaml", "dir"])).is_err());
         assert!(parse_args(&svec(&["--ext=json,,yaml", "yaml", "dir"])).is_err());
+    }
+
+    #[test]
+    fn parses_info_probe_and_completions_subcommands() {
+        let info = parse_args(&svec(&["info", "--json", "--", "-dash.png", "a.jpg"])).unwrap();
+        let CliAction::Info { files, json_output } = info else {
+            panic!("expected Info action");
+        };
+        assert_eq!(files, vec!["-dash.png", "a.jpg"]);
+        assert!(json_output);
+
+        let probe = parse_args(&svec(&["probe", "clip.mp4"])).unwrap();
+        let CliAction::Info { files, json_output } = probe else {
+            panic!("expected Info action for probe alias");
+        };
+        assert_eq!(files, vec!["clip.mp4"]);
+        assert!(!json_output);
+
+        assert!(parse_args(&svec(&["info"])).is_err());
+        assert!(parse_args(&svec(&["probe"])).is_err());
+
+        for (raw, expected) in [
+            ("bash", Shell::Bash),
+            ("zsh", Shell::Zsh),
+            ("fish", Shell::Fish),
+        ] {
+            let act = parse_args(&svec(&["completions", raw])).unwrap();
+            let CliAction::Completions { shell } = act else {
+                panic!("expected Completions action");
+            };
+            assert_eq!(shell, expected);
+        }
+        assert!(parse_args(&svec(&["completions"])).is_err());
+        assert!(parse_args(&svec(&["completions", "cmd"])).is_err());
+        assert!(parse_args(&svec(&["completions", "bash", "extra"])).is_err());
+
+        assert!(matches!(
+            parse_args(&svec(&["info", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Info)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["completions", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Completions)
+        ));
     }
 }
