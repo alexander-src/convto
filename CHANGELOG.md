@@ -2,6 +2,21 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.8.0] - 2026-11-30
+
+### Added
+- Pure-Rust JSON Schema (Draft 2020-12) validation in `convto validate --schema <file>` across all 9 structured data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) and stdin (`-`, defaulting to `json` unless `--from <fmt>` is passed), accepting JSON, YAML, or TOML schema files (#33):
+  - Enforces `type` (single string or union array, distinguishing `integer` and `number`), `required`, `properties`, `additionalProperties` (`bool` or subschema), `items`, `enum`, `const` (with numeric `1 == 1.0` and key-order-independent object equality), numeric bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`), string bounds (`minLength`, `maxLength` counted in Unicode scalar values) and `format` (`date-time`, `date`, `uuid`, `uri`, `email`, `ipv4`), array bounds (`minItems`, `maxItems`, `uniqueItems`), object bounds (`minProperties`, `maxProperties`), boolean combinators (`allOf`, `anyOf`, `oneOf`, `not`), boolean schemas (`true`/`false`), upfront schema pre-validation (exit `2` on malformed or missing schemas), and a 128-level nesting depth guard (`MAX_SCHEMA_DEPTH = 128`).
+  - Preserves exact canonical violation paths (such as `$.users[2].email` and `$["weird.key"]`) in indented text output and structured `--json` reports (`schema` plus per-file `violations: [{path, keyword, message}]`), automatically excludes `--schema` when walking directories with `-r`, and round-trips cleanly with schemas inferred by `convto schema --strict` across all 9 formats (including CSV/TSV cell coercion).
+- Composable grouping and numeric aggregations in `convto query --group-by <field>` (#34):
+  - Groups matching array, JSONL, CSV, TSV, or YAML rows by dot-path `<field>` in deterministic first-seen order (collapsing `null`, missing fields, and empty CSV cells into a `null` bucket and unifying integer-equivalent `int`/`float` keys) and emits an array of group objects (`[{"key": ..., "count": ..., ...}]`).
+  - Supports `--sum <field>` and `--avg <field>` via Neumaier/Kahan compensated summation (preserving exact checked `i64` integer sums when all samples are integers) alongside exact `--min <field>` and `--max <field>` comparisons, CSV/TSV string-to-number coercion, and composable `--where`, `--sort-by` (`key|count|sum|avg|min|max`, nulls last), `--desc`, `--offset`, and `--limit` stages.
+  - Adds single-positional root shorthand (`convto query <path|-> --group-by <field>`), stdin (`-`) with `--from <fmt>`, `--format csv|tsv` output alongside `json`, `yaml`, `toml`, `jsonl`, `env`, `xml`, and `raw`, and exit-2 guards when `--sum`/`--avg`/`--min`/`--max` is passed without `--group-by` or when `--group-by` is combined with `--count` or `--select`.
+- Updated bash, zsh, fish, and PowerShell completions, `convto man` manual page, and unit, CLI integration, and fuzz tests covering `--schema`, `--group-by`, `--sum`, `--avg`, `--min`, `--max`, `--format csv|tsv`, and stdin (`-`) (#33, #34).
+
+### Fixed
+- Cleared inferred string `format` masks in `convto schema` when an empty string `""` appears alongside formatted strings, preventing false `"format"` assertions on mixed columns during round-trip validation (#33).
+
 ## [0.7.0] - 2026-11-30
 
 ### Added
