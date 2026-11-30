@@ -434,59 +434,267 @@ struct YamlLine {
     lineno: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockScalarStyle {
+    Literal,
+    Folded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChompMode {
+    Clip,
+    Strip,
+    Keep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockScalarHeader {
+    style: BlockScalarStyle,
+    chomp: ChompMode,
+    explicit_indent: Option<usize>,
+}
+
+fn parse_block_scalar_header(raw: &str) -> Option<BlockScalarHeader> {
+    let t = raw.trim();
+    let mut chars = t.chars();
+    let style = match chars.next()? {
+        '|' => BlockScalarStyle::Literal,
+        '>' => BlockScalarStyle::Folded,
+        _ => return None,
+    };
+    let mut chomp: Option<ChompMode> = None;
+    let mut explicit_indent: Option<usize> = None;
+    for ch in chars {
+        match ch {
+            '-' => {
+                if chomp.is_some() {
+                    return None;
+                }
+                chomp = Some(ChompMode::Strip);
+            }
+            '+' => {
+                if chomp.is_some() {
+                    return None;
+                }
+                chomp = Some(ChompMode::Keep);
+            }
+            '1'..='9' => {
+                if explicit_indent.is_some() {
+                    return None;
+                }
+                explicit_indent = Some((ch as u8 - b'0') as usize);
+            }
+            _ => return None,
+        }
+    }
+    Some(BlockScalarHeader {
+        style,
+        chomp: chomp.unwrap_or(ChompMode::Clip),
+        explicit_indent,
+    })
+}
+
+struct YamlStream<'a> {
+    raw: Vec<&'a str>,
+    pos: usize,
+}
+
+impl<'a> YamlStream<'a> {
+    fn new(raw_text: &'a str) -> Self {
+        Self {
+            raw: raw_text.lines().collect(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ignored(&mut self) {
+        while self.pos < self.raw.len() {
+            let stripped = strip_yaml_comment(self.raw[self.pos]);
+            let trimmed = stripped.trim();
+            if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek_line(&mut self) -> Result<Option<YamlLine>, String> {
+        self.skip_ignored();
+        if self.pos >= self.raw.len() {
+            return Ok(None);
+        }
+        let stripped = strip_yaml_comment(self.raw[self.pos]);
+        let t = stripped.trim_end();
+        let indent = t.bytes().take_while(|&b| b == b' ').count();
+        if t[indent..].starts_with('\t') {
+            return Err(format!(
+                "YAML line {}: tabs are not allowed for indentation",
+                self.pos + 1
+            ));
+        }
+        Ok(Some(YamlLine {
+            indent,
+            text: t[indent..].to_string(),
+            lineno: self.pos + 1,
+        }))
+    }
+
+    fn advance(&mut self) {
+        self.pos += 1;
+    }
+
+    fn read_block_scalar(
+        &mut self,
+        header: BlockScalarHeader,
+        parent_indent: usize,
+    ) -> Result<Value, String> {
+        let mut content_indent = header.explicit_indent.map(|n| parent_indent + n);
+        let mut scan = self.pos;
+        let mut collected: Vec<(bool, &'a str)> = Vec::new();
+
+        while scan < self.raw.len() {
+            let line = self.raw[scan];
+            let lead = line.bytes().take_while(|&b| b == b' ').count();
+            if lead == line.len() {
+                collected.push((true, line));
+                scan += 1;
+                continue;
+            }
+            let ci = match content_indent {
+                Some(ci) => ci,
+                None => {
+                    if lead <= parent_indent {
+                        break;
+                    }
+                    content_indent = Some(lead);
+                    lead
+                }
+            };
+            if lead < ci {
+                break;
+            }
+            collected.push((false, line));
+            scan += 1;
+        }
+        self.pos = scan;
+
+        let last_non_blank = collected.iter().rposition(|&(is_blank, _)| !is_blank);
+        let Some(last_idx) = last_non_blank else {
+            let text = match header.chomp {
+                ChompMode::Keep => "\n".repeat(collected.len()),
+                ChompMode::Clip | ChompMode::Strip => String::new(),
+            };
+            return Ok(Value::Str(text));
+        };
+
+        let trailing_blanks = collected.len() - 1 - last_idx;
+        let ci = content_indent.unwrap_or(parent_indent + 1);
+        let stripped_body: Vec<&str> = collected[..=last_idx]
+            .iter()
+            .map(|&(is_blank, line)| {
+                if is_blank {
+                    if line.len() > ci {
+                        &line[ci..]
+                    } else {
+                        ""
+                    }
+                } else {
+                    &line[ci..]
+                }
+            })
+            .collect();
+
+        let mut result = match header.style {
+            BlockScalarStyle::Literal => stripped_body.join("\n"),
+            BlockScalarStyle::Folded => fold_yaml_block_lines(&stripped_body),
+        };
+
+        match header.chomp {
+            ChompMode::Strip => {}
+            ChompMode::Clip => result.push('\n'),
+            ChompMode::Keep => {
+                result.push('\n');
+                for _ in 0..trailing_blanks {
+                    result.push('\n');
+                }
+            }
+        }
+        Ok(Value::Str(result))
+    }
+}
+
+fn fold_yaml_block_lines(lines: &[&str]) -> String {
+    let mut result = String::new();
+    let is_more_indented = |s: &str| s.starts_with(' ') || s.starts_with('\t');
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx];
+        if line.is_empty() {
+            result.push('\n');
+            idx += 1;
+            continue;
+        }
+        result.push_str(line);
+        let cur_more = is_more_indented(line);
+        idx += 1;
+        if idx >= lines.len() {
+            break;
+        }
+        let mut blanks = 0;
+        while idx < lines.len() && lines[idx].is_empty() {
+            blanks += 1;
+            idx += 1;
+        }
+        if idx >= lines.len() {
+            break;
+        }
+        let next_more = is_more_indented(lines[idx]);
+        if cur_more || next_more {
+            for _ in 0..(blanks + 1) {
+                result.push('\n');
+            }
+        } else if blanks == 0 {
+            result.push(' ');
+        } else {
+            for _ in 0..blanks {
+                result.push('\n');
+            }
+        }
+    }
+    result
+}
+
 pub fn parse_yaml(input: &str) -> Result<Value, String> {
     let raw_text = input.trim_start_matches('\u{feff}');
     if raw_text.trim().is_empty() {
         return Ok(Value::Object(Vec::new()));
     }
 
-    let mut lines = Vec::new();
-    let mut is_flow_root = false;
-    for (idx, raw) in raw_text.lines().enumerate() {
-        let stripped = strip_yaml_comment(raw);
-        let t = stripped.trim_end();
-        let trimmed_line = t.trim();
-        if trimmed_line.is_empty() || trimmed_line == "---" || trimmed_line == "..." {
-            continue;
-        }
-        if lines.is_empty() && (trimmed_line.starts_with('{') || trimmed_line.starts_with('[')) {
-            is_flow_root = true;
-        }
-        if is_flow_root {
-            lines.push(YamlLine {
-                indent: 0,
-                text: trimmed_line.to_string(),
-                lineno: idx + 1,
-            });
-            continue;
-        }
-        let indent = t.bytes().take_while(|&b| b == b' ').count();
-        if t[indent..].starts_with('\t') {
-            return Err(format!(
-                "YAML line {}: tabs are not allowed for indentation",
-                idx + 1
-            ));
-        }
-        lines.push(YamlLine {
-            indent,
-            text: t[indent..].to_string(),
-            lineno: idx + 1,
-        });
-    }
-    if lines.is_empty() {
+    let mut stream = YamlStream::new(raw_text);
+    stream.skip_ignored();
+    if stream.pos >= stream.raw.len() {
         return Ok(Value::Object(Vec::new()));
     }
-    if is_flow_root {
-        let joined = lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+
+    let first_trimmed = strip_yaml_comment(stream.raw[stream.pos]).trim();
+    if first_trimmed.starts_with('{') || first_trimmed.starts_with('[') {
+        let mut flow_lines = Vec::new();
+        for raw in &stream.raw[stream.pos..] {
+            let trimmed = strip_yaml_comment(raw).trim();
+            if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+                continue;
+            }
+            flow_lines.push(trimmed);
+        }
+        let joined = flow_lines.join("\n");
         return parse_yaml_flow(&joined);
     }
-    let mut pos = 0;
-    let base_indent = lines[0].indent;
-    parse_yaml_block(&lines, &mut pos, base_indent)
+
+    let Some(first) = stream.peek_line()? else {
+        return Ok(Value::Object(Vec::new()));
+    };
+    parse_yaml_block(&mut stream, first.indent, 0)
 }
 
 fn strip_yaml_comment(line: &str) -> &str {
@@ -518,25 +726,44 @@ fn strip_yaml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_yaml_block(lines: &[YamlLine], pos: &mut usize, indent: usize) -> Result<Value, String> {
-    if *pos >= lines.len() {
-        return Ok(Value::Null);
+fn parse_yaml_block(
+    stream: &mut YamlStream<'_>,
+    indent: usize,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(format!(
+            "YAML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+        ));
     }
-    let first = &lines[*pos];
+    let Some(first) = stream.peek_line()? else {
+        return Ok(Value::Null);
+    };
     if first.text == "-" || first.text.starts_with("- ") {
-        parse_yaml_seq(lines, pos, indent)
+        parse_yaml_seq(stream, indent, depth)
     } else if split_yaml_kv(&first.text).is_some() {
-        parse_yaml_map(lines, pos, indent)
+        parse_yaml_map(stream, indent, depth)
+    } else if let Some(hdr) = parse_block_scalar_header(&first.text) {
+        stream.advance();
+        stream.read_block_scalar(hdr, first.indent)
     } else {
-        *pos += 1;
+        stream.advance();
         parse_yaml_scalar(&first.text)
     }
 }
 
-fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, indent: usize) -> Result<Value, String> {
+fn parse_yaml_seq(
+    stream: &mut YamlStream<'_>,
+    indent: usize,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(format!(
+            "YAML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+        ));
+    }
     let mut out = Vec::new();
-    while *pos < lines.len() {
-        let line = &lines[*pos];
+    while let Some(line) = stream.peek_line()? {
         if line.indent < indent {
             break;
         }
@@ -557,66 +784,94 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, indent: usize) -> Result<
             let offset = line.text.len() - trimmed_rest.len();
             (trimmed_rest, line.indent + offset)
         };
-        *pos += 1;
+        stream.advance();
         if rest.is_empty() {
-            if *pos < lines.len() && lines[*pos].indent > indent {
-                let child_indent = lines[*pos].indent;
-                out.push(parse_yaml_block(lines, pos, child_indent)?);
-            } else {
-                out.push(Value::Null);
+            if let Some(next) = stream.peek_line()? {
+                if next.indent > indent {
+                    out.push(parse_yaml_block(stream, next.indent, depth + 1)?);
+                    continue;
+                }
             }
+            out.push(Value::Null);
+        } else if let Some(hdr) = parse_block_scalar_header(rest) {
+            out.push(stream.read_block_scalar(hdr, line.indent)?);
         } else if let Some((k, v)) = split_yaml_kv(rest) {
+            if depth + 1 >= MAX_NESTING_DEPTH {
+                return Err(format!(
+                    "YAML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+                ));
+            }
             let mut entries = Vec::new();
             let first_val = if v.is_empty() {
-                if *pos < lines.len() && lines[*pos].indent > item_indent {
-                    let child_indent = lines[*pos].indent;
-                    parse_yaml_block(lines, pos, child_indent)?
-                } else {
-                    Value::Null
-                }
-            } else {
-                parse_yaml_inline_value(v)?
-            };
-            set_key(&mut entries, k, first_val);
-            while *pos < lines.len() && lines[*pos].indent >= item_indent {
-                if lines[*pos].indent > item_indent {
-                    return Err(format!(
-                        "YAML line {}: unexpected indentation in sequence map",
-                        lines[*pos].lineno
-                    ));
-                }
-                if lines[*pos].text == "-" || lines[*pos].text.starts_with("- ") {
-                    break;
-                }
-                let next_line = &lines[*pos];
-                let (nk, nv) = split_yaml_kv(&next_line.text).ok_or_else(|| {
-                    format!("YAML line {}: expected key: value", next_line.lineno)
-                })?;
-                *pos += 1;
-                let nval = if nv.is_empty() {
-                    if *pos < lines.len() && lines[*pos].indent > item_indent {
-                        let child_indent = lines[*pos].indent;
-                        parse_yaml_block(lines, pos, child_indent)?
+                if let Some(next) = stream.peek_line()? {
+                    if next.indent > item_indent {
+                        parse_yaml_block(stream, next.indent, depth + 2)?
                     } else {
                         Value::Null
                     }
                 } else {
-                    parse_yaml_inline_value(nv)?
+                    Value::Null
+                }
+            } else if let Some(hdr) = parse_block_scalar_header(v) {
+                stream.read_block_scalar(hdr, item_indent)?
+            } else {
+                parse_yaml_inline_value_depth(v, depth + 2)?
+            };
+            set_key(&mut entries, k, first_val);
+            while let Some(next_line) = stream.peek_line()? {
+                if next_line.indent < item_indent {
+                    break;
+                }
+                if next_line.indent > item_indent {
+                    return Err(format!(
+                        "YAML line {}: unexpected indentation in sequence map",
+                        next_line.lineno
+                    ));
+                }
+                if next_line.text == "-" || next_line.text.starts_with("- ") {
+                    break;
+                }
+                let (nk, nv) = split_yaml_kv(&next_line.text).ok_or_else(|| {
+                    format!("YAML line {}: expected key: value", next_line.lineno)
+                })?;
+                stream.advance();
+                let nval = if nv.is_empty() {
+                    if let Some(child) = stream.peek_line()? {
+                        if child.indent > item_indent {
+                            parse_yaml_block(stream, child.indent, depth + 2)?
+                        } else {
+                            Value::Null
+                        }
+                    } else {
+                        Value::Null
+                    }
+                } else if let Some(hdr) = parse_block_scalar_header(nv) {
+                    stream.read_block_scalar(hdr, item_indent)?
+                } else {
+                    parse_yaml_inline_value_depth(nv, depth + 2)?
                 };
                 set_key(&mut entries, nk, nval);
             }
             out.push(Value::Object(entries));
         } else {
-            out.push(parse_yaml_inline_value(rest)?);
+            out.push(parse_yaml_inline_value_depth(rest, depth + 1)?);
         }
     }
     Ok(Value::Array(out))
 }
 
-fn parse_yaml_map(lines: &[YamlLine], pos: &mut usize, indent: usize) -> Result<Value, String> {
+fn parse_yaml_map(
+    stream: &mut YamlStream<'_>,
+    indent: usize,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(format!(
+            "YAML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+        ));
+    }
     let mut entries = Vec::new();
-    while *pos < lines.len() {
-        let line = &lines[*pos];
+    while let Some(line) = stream.peek_line()? {
         if line.indent < indent {
             break;
         }
@@ -631,20 +886,23 @@ fn parse_yaml_map(lines: &[YamlLine], pos: &mut usize, indent: usize) -> Result<
         }
         let (key, rest) = split_yaml_kv(&line.text)
             .ok_or_else(|| format!("YAML line {}: expected 'key: value'", line.lineno))?;
-        *pos += 1;
+        stream.advance();
         let val = if rest.is_empty() {
-            if *pos < lines.len()
-                && (lines[*pos].indent > indent
-                    || (lines[*pos].indent == indent
-                        && (lines[*pos].text == "-" || lines[*pos].text.starts_with("- "))))
-            {
-                let child_indent = lines[*pos].indent;
-                parse_yaml_block(lines, pos, child_indent)?
+            if let Some(next) = stream.peek_line()? {
+                if next.indent > indent
+                    || (next.indent == indent && (next.text == "-" || next.text.starts_with("- ")))
+                {
+                    parse_yaml_block(stream, next.indent, depth + 1)?
+                } else {
+                    Value::Null
+                }
             } else {
                 Value::Null
             }
+        } else if let Some(hdr) = parse_block_scalar_header(rest) {
+            stream.read_block_scalar(hdr, line.indent)?
         } else {
-            parse_yaml_inline_value(rest)?
+            parse_yaml_inline_value_depth(rest, depth + 1)?
         };
         set_key(&mut entries, key, val);
     }
@@ -700,10 +958,6 @@ fn unquote_yaml_key(raw: &str) -> Option<String> {
         return Some(raw[1..raw.len() - 1].replace("''", "'"));
     }
     Some(raw.to_string())
-}
-
-fn parse_yaml_inline_value(text: &str) -> Result<Value, String> {
-    parse_yaml_inline_value_depth(text, 0)
 }
 
 fn parse_yaml_inline_value_depth(text: &str, depth: usize) -> Result<Value, String> {
@@ -969,6 +1223,7 @@ fn write_yaml_str(s: &str, out: &mut String) {
                 | "no"
                 | "on"
                 | "off"
+                | "..."
         )
         || s.parse::<i64>().is_ok()
         || s.parse::<f64>().is_ok();
@@ -1494,6 +1749,15 @@ fn parse_toml_multiline_literal(t: &str) -> Result<String, String> {
 }
 
 fn parse_toml_value(raw: &str) -> Result<Value, String> {
+    parse_toml_value_depth(raw, 0)
+}
+
+fn parse_toml_value_depth(raw: &str, depth: usize) -> Result<Value, String> {
+    if depth >= MAX_NESTING_DEPTH {
+        return Err(format!(
+            "TOML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+        ));
+    }
     let t = raw.trim();
     if t.starts_with("\"\"\"") {
         return parse_toml_multiline_basic(t).map(Value::Str);
@@ -1526,7 +1790,7 @@ fn parse_toml_value(raw: &str) -> Result<Value, String> {
                 if p.is_empty() {
                     continue;
                 }
-                items.push(parse_toml_value(p)?);
+                items.push(parse_toml_value_depth(p, depth + 1)?);
             }
         }
         return Ok(Value::Array(items));
@@ -1543,7 +1807,7 @@ fn parse_toml_value(raw: &str) -> Result<Value, String> {
                 let eq =
                     find_toml_eq(p).ok_or_else(|| format!("invalid inline table entry '{p}'"))?;
                 let kp = parse_toml_key_path(&p[..eq])?;
-                let v = parse_toml_value(&p[eq + 1..])?;
+                let v = parse_toml_value_depth(&p[eq + 1..], depth + 1)?;
                 insert_dotted(&mut entries, &kp, v)?;
             }
         }
@@ -1729,6 +1993,11 @@ fn insert_dotted(
     path: &[String],
     val: Value,
 ) -> Result<(), String> {
+    if path.len() > MAX_NESTING_DEPTH {
+        return Err(format!(
+            "TOML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+        ));
+    }
     let (last, parents) = path.split_last().ok_or_else(|| "empty key".to_string())?;
     let mut cur = table;
     for seg in parents {
@@ -1897,6 +2166,7 @@ pub fn parse_delimited(input: &str, delim: char) -> Result<Value, String> {
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut row_had_quotes = false;
     let mut chars = text.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -1913,6 +2183,7 @@ pub fn parse_delimited(input: &str, delim: char) -> Result<Value, String> {
             }
         } else if ch == '"' && field.is_empty() {
             in_quotes = true;
+            row_had_quotes = true;
         } else if ch == delim {
             row.push(std::mem::take(&mut field));
         } else if ch == '\r' {
@@ -1920,18 +2191,20 @@ pub fn parse_delimited(input: &str, delim: char) -> Result<Value, String> {
                 chars.next();
             }
             row.push(std::mem::take(&mut field));
-            if !(row.len() == 1 && row[0].is_empty()) {
+            if row_had_quotes || !(row.len() == 1 && row[0].is_empty()) {
                 rows.push(std::mem::take(&mut row));
             } else {
                 row.clear();
             }
+            row_had_quotes = false;
         } else if ch == '\n' {
             row.push(std::mem::take(&mut field));
-            if !(row.len() == 1 && row[0].is_empty()) {
+            if row_had_quotes || !(row.len() == 1 && row[0].is_empty()) {
                 rows.push(std::mem::take(&mut row));
             } else {
                 row.clear();
             }
+            row_had_quotes = false;
         } else {
             field.push(ch);
         }
@@ -1939,7 +2212,7 @@ pub fn parse_delimited(input: &str, delim: char) -> Result<Value, String> {
     if in_quotes {
         return Err("CSV/TSV: unterminated quoted field".to_string());
     }
-    if !field.is_empty() || !row.is_empty() {
+    if row_had_quotes || !field.is_empty() || !row.is_empty() {
         row.push(field);
         rows.push(row);
     }
@@ -2002,8 +2275,14 @@ pub fn emit_delimited(val: &Value, delim: char) -> Result<String, String> {
         }
     }
 
+    let single_col = headers.len() == 1;
     let mut out = String::new();
-    write_delim_row(headers.iter().map(|s| s.as_str()), delim, &mut out);
+    write_delim_row(
+        headers.iter().map(|s| s.as_str()),
+        delim,
+        single_col,
+        &mut out,
+    );
     for obj in &rows {
         let cells: Vec<String> = headers
             .iter()
@@ -2016,17 +2295,31 @@ pub fn emit_delimited(val: &Value, delim: char) -> Result<String, String> {
                 Some(other) => emit_json_compact(other),
             })
             .collect();
-        write_delim_row(cells.iter().map(|s| s.as_str()), delim, &mut out);
+        write_delim_row(
+            cells.iter().map(|s| s.as_str()),
+            delim,
+            single_col,
+            &mut out,
+        );
     }
     Ok(out)
 }
 
-fn write_delim_row<'a>(cells: impl Iterator<Item = &'a str>, delim: char, out: &mut String) {
+fn write_delim_row<'a>(
+    cells: impl Iterator<Item = &'a str>,
+    delim: char,
+    single_col: bool,
+    out: &mut String,
+) {
     for (i, cell) in cells.enumerate() {
         if i > 0 {
             out.push(delim);
         }
-        if cell.contains(delim) || cell.contains('"') || cell.contains('\n') || cell.contains('\r')
+        if (single_col && cell.is_empty())
+            || cell.contains(delim)
+            || cell.contains('"')
+            || cell.contains('\n')
+            || cell.contains('\r')
         {
             out.push('"');
             for ch in cell.chars() {
@@ -2718,5 +3011,193 @@ color = "gray"
 
         assert!(emit_delimited(&Value::Array(vec![Value::Int(1)]), ',').is_err());
         assert!(emit_delimited(&Value::Int(1), ',').is_err());
+    }
+
+    #[test]
+    fn yaml_block_and_toml_inline_enforce_nesting_depth_limit() {
+        // Deep YAML block maps must return Err instead of overflowing the stack.
+        let mut deep_yaml_map = String::new();
+        for i in 0..(MAX_NESTING_DEPTH + 10) {
+            for _ in 0..(i * 2) {
+                deep_yaml_map.push(' ');
+            }
+            deep_yaml_map.push_str("a:\n");
+        }
+        let err = parse_yaml(&deep_yaml_map).unwrap_err();
+        assert!(err.contains("depth"), "unexpected YAML map err: {err}");
+
+        // Deep YAML block sequences must return Err cleanly.
+        let mut deep_yaml_seq = String::new();
+        for i in 0..(MAX_NESTING_DEPTH + 10) {
+            for _ in 0..(i * 2) {
+                deep_yaml_seq.push(' ');
+            }
+            deep_yaml_seq.push_str("-\n");
+        }
+        let err = parse_yaml(&deep_yaml_seq).unwrap_err();
+        assert!(err.contains("depth"), "unexpected YAML seq err: {err}");
+
+        // Combined YAML block + flow nesting must share the depth budget.
+        let mut combined_yaml = String::new();
+        for i in 0..70 {
+            for _ in 0..(i * 2) {
+                combined_yaml.push(' ');
+            }
+            combined_yaml.push_str("k:\n");
+        }
+        for _ in 0..(70 * 2) {
+            combined_yaml.push(' ');
+        }
+        combined_yaml.push_str("v: ");
+        combined_yaml.push_str(&"[".repeat(70));
+        combined_yaml.push('1');
+        combined_yaml.push_str(&"]".repeat(70));
+        combined_yaml.push('\n');
+        let err = parse_yaml(&combined_yaml).unwrap_err();
+        assert!(err.contains("depth"), "unexpected YAML combined err: {err}");
+
+        // Deep TOML inline arrays and tables must return Err cleanly.
+        let deep_toml_arr = format!(
+            "a = {}1{}\n",
+            "[".repeat(MAX_NESTING_DEPTH + 1),
+            "]".repeat(MAX_NESTING_DEPTH + 1)
+        );
+        let err = parse_toml(&deep_toml_arr).unwrap_err();
+        assert!(err.contains("depth"), "unexpected TOML array err: {err}");
+
+        let mut deep_toml_tbl = String::from("a = ");
+        for _ in 0..(MAX_NESTING_DEPTH + 1) {
+            deep_toml_tbl.push_str("{k = ");
+        }
+        deep_toml_tbl.push('1');
+        for _ in 0..(MAX_NESTING_DEPTH + 1) {
+            deep_toml_tbl.push('}');
+        }
+        deep_toml_tbl.push('\n');
+        let err = parse_toml(&deep_toml_tbl).unwrap_err();
+        assert!(err.contains("depth"), "unexpected TOML table err: {err}");
+
+        // Deep TOML dotted keys must also be bounded.
+        let deep_dotted = format!("{} = 1\n", vec!["a"; MAX_NESTING_DEPTH + 2].join("."));
+        let err = parse_toml(&deep_dotted).unwrap_err();
+        assert!(err.contains("depth"), "unexpected TOML dotted err: {err}");
+
+        // Valid moderate nesting succeeds cleanly across YAML and TOML.
+        let ok_toml = format!("a = {}1{}\n", "[".repeat(16), "]".repeat(16));
+        assert!(parse_toml(&ok_toml).is_ok());
+    }
+
+    #[test]
+    fn yaml_block_scalars_literal_folded_chomping_and_roundtrip() {
+        let src = "\
+literal_clip: |
+  line 1
+  # not a comment
+  \tindented with tab
+
+  line 2
+
+literal_strip: |-
+  alpha
+  beta
+
+literal_keep: |+
+  keep me
+
+
+folded_clip: >
+  hello
+  world
+
+  second
+  paragraph
+    more indented 1
+    more indented 2
+  back to normal
+folded_strip: >- # inline comment on header
+  one
+  two
+folded_keep: >+
+  end
+  here
+
+explicit_indent: |2
+    two leading spaces
+  flush
+empty_clip: |
+empty_keep: |+
+
+items:
+  - |
+    seq item 1
+    seq item 2
+  - >-
+    folded
+    seq item
+  - run: |-
+      cargo fmt
+      cargo test
+    name: verify
+";
+        let val = parse_yaml(src).unwrap();
+        assert_eq!(
+            val,
+            obj(vec![
+                (
+                    "literal_clip",
+                    Value::Str("line 1\n# not a comment\n\tindented with tab\n\nline 2\n".into())
+                ),
+                ("literal_strip", Value::Str("alpha\nbeta".into())),
+                ("literal_keep", Value::Str("keep me\n\n\n".into())),
+                (
+                    "folded_clip",
+                    Value::Str(
+                        "hello world\nsecond paragraph\n  more indented 1\n  more indented 2\nback to normal\n"
+                            .into()
+                    )
+                ),
+                ("folded_strip", Value::Str("one two".into())),
+                ("folded_keep", Value::Str("end here\n\n".into())),
+                (
+                    "explicit_indent",
+                    Value::Str("  two leading spaces\nflush\n".into())
+                ),
+                ("empty_clip", Value::Str(String::new())),
+                ("empty_keep", Value::Str("\n".into())),
+                (
+                    "items",
+                    Value::Array(vec![
+                        Value::Str("seq item 1\nseq item 2\n".into()),
+                        Value::Str("folded seq item".into()),
+                        obj(vec![
+                            ("run", Value::Str("cargo fmt\ncargo test".into())),
+                            ("name", Value::Str("verify".into())),
+                        ]),
+                    ])
+                ),
+            ])
+        );
+
+        // Round-trip parsed YAML block scalars through JSON and back to YAML without data loss.
+        let as_json = convert_data(src, Format::Yaml, Format::Json).unwrap();
+        assert_eq!(parse_json(&as_json).unwrap(), val);
+        let back_yaml = convert_data(&as_json, Format::Json, Format::Yaml).unwrap();
+        assert_eq!(parse_yaml(&back_yaml).unwrap(), val);
+
+        // Simple object with block scalars round-trips cleanly to TOML and back to JSON.
+        let simple_yaml = "title: convto\nscript: |-\n  echo hi\n  echo bye\nnotes: >-\n  a\n  b\n";
+        let as_toml = convert_data(simple_yaml, Format::Yaml, Format::Toml).unwrap();
+        let from_toml = parse_toml(&as_toml).unwrap();
+        assert_eq!(from_toml, parse_yaml(simple_yaml).unwrap());
+
+        // Quoted "|" or ">" stays a plain string, not a block scalar.
+        let quoted = "a: \"|\"\nb: '>'\n";
+        assert_eq!(
+            parse_yaml(quoted).unwrap(),
+            obj(vec![
+                ("a", Value::Str("|".into())),
+                ("b", Value::Str(">".into())),
+            ])
+        );
     }
 }
