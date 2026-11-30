@@ -1,7 +1,8 @@
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use crate::data::Value;
 use crate::detect::Backends;
 use crate::format::{detect_format_from_prefix, format_from_path, sniff_magic, Family, Format};
 use crate::shrink::{probe_media, validate_shrink_pair};
@@ -9,6 +10,8 @@ use crate::shrink::{probe_media, validate_shrink_pair};
 const INITIAL_HEADER_PROBE_BYTES: usize = 4096;
 const MAX_HEADER_PROBE_BYTES: usize = 256 * 1024;
 const MAX_PDF_STREAM_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_JSONL_STREAM_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_JSONL_FIRST_KEYS: usize = 64;
 
 /// Structured metadata returned by `inspect_file` (`convto info` / `convto probe`).
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +35,10 @@ pub struct FileInfo {
     pub has_audio: Option<bool>,
     pub pdf_version: Option<String>,
     pub pdf_pages: Option<u32>,
+    pub jsonl_records: Option<u64>,
+    pub jsonl_invalid_lines: Option<u64>,
+    pub jsonl_types: Option<Vec<String>>,
+    pub jsonl_keys: Option<Vec<String>>,
     pub valid_targets: Vec<Format>,
     pub shrinkable: bool,
 }
@@ -57,6 +64,15 @@ pub struct AudioHeaderInfo {
 pub struct PdfHeaderInfo {
     pub version: String,
     pub pages: Option<u32>,
+}
+
+/// JSONL / NDJSON stream metadata extracted without external tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonlInfo {
+    pub record_count: u64,
+    pub invalid_lines: u64,
+    pub record_types: Vec<String>,
+    pub first_record_keys: Vec<String>,
 }
 
 /// Pure-Rust binary and text header dimension parser for PNG, JPEG (SOF0/SOF1/SOF2+),
@@ -1560,6 +1576,120 @@ fn stream_count_pdf_pages(path: &Path) -> Option<u32> {
     }
 }
 
+fn json_value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Int(_) | Value::Float(_) => "number",
+        Value::Str(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+struct JsonlProbeState {
+    record_count: u64,
+    invalid_lines: u64,
+    record_types: Vec<String>,
+    first_record_keys: Vec<String>,
+    saw_first_valid: bool,
+}
+
+impl JsonlProbeState {
+    fn new() -> Self {
+        Self {
+            record_count: 0,
+            invalid_lines: 0,
+            record_types: Vec::new(),
+            first_record_keys: Vec::new(),
+            saw_first_valid: false,
+        }
+    }
+
+    fn feed_line(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match crate::data::parse_json(trimmed) {
+            Ok(val) => {
+                self.record_count += 1;
+                let ty = json_value_type_name(&val);
+                if !self.record_types.iter().any(|existing| existing == ty) {
+                    self.record_types.push(ty.to_string());
+                }
+                if !self.saw_first_valid {
+                    self.saw_first_valid = true;
+                    if let Value::Object(entries) = val {
+                        self.first_record_keys = entries
+                            .into_iter()
+                            .take(MAX_JSONL_FIRST_KEYS)
+                            .map(|(k, _)| k)
+                            .collect();
+                    }
+                }
+            }
+            Err(_) => {
+                self.invalid_lines += 1;
+            }
+        }
+    }
+
+    fn finish(self) -> JsonlInfo {
+        JsonlInfo {
+            record_count: self.record_count,
+            invalid_lines: self.invalid_lines,
+            record_types: self.record_types,
+            first_record_keys: self.first_record_keys,
+        }
+    }
+}
+
+/// Pure-Rust JSONL / NDJSON probe counting valid JSON records, invalid non-empty lines,
+/// distinct top-level JSON value types, and first-record object keys.
+///
+/// Returns `None` cleanly on invalid UTF-8 without panicking.
+pub fn probe_jsonl_info(bytes: &[u8]) -> Option<JsonlInfo> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.trim_start_matches('\u{feff}');
+    let mut state = JsonlProbeState::new();
+    for line in text.lines() {
+        state.feed_line(line);
+    }
+    Some(state.finish())
+}
+
+fn probe_jsonl_prefix_only(bytes: &[u8]) -> Option<JsonlInfo> {
+    // Only scan complete lines in a truncated prefix so a split final line is not counted invalid.
+    let end = bytes.iter().rposition(|&b| b == b'\n')?;
+    probe_jsonl_info(&bytes[..end])
+}
+
+fn stream_probe_jsonl(path: &Path) -> Option<JsonlInfo> {
+    let f = File::open(path).ok()?;
+    let mut reader = BufReader::new(f);
+    let mut state = JsonlProbeState::new();
+    let mut line = String::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let slice = if first {
+                    first = false;
+                    line.trim_start_matches('\u{feff}')
+                } else {
+                    line.as_str()
+                };
+                state.feed_line(slice);
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(state.finish())
+}
+
 /// Return true when a file's extension format disagrees with its binary magic bytes,
 /// while treating legitimate container overlaps (ZIP-based Office/EPUB documents,
 /// Ogg/Opus, MP4/M4A/MOV/3GP, and MKV/WebM/MKA) as matching.
@@ -1706,6 +1836,7 @@ fn needs_extended_probe(detected_format: Option<Format>, initial: &[u8], size_by
             size_bytes <= MAX_HEADER_PROBE_BYTES as u64 || probe_ogg_header(initial).is_none()
         }
         Some(Format::Pdf) => size_bytes <= MAX_HEADER_PROBE_BYTES as u64,
+        Some(Format::Jsonl) => size_bytes > MAX_JSONL_STREAM_SCAN_BYTES,
         Some(_) => false,
         None => matches!(
             initial.first(),
@@ -1766,15 +1897,17 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
     drop(open_file);
     let prefix: &[u8] = extended.as_deref().unwrap_or(initial);
 
-    let (mut width, mut height) =
-        if matches!(family, Some(Family::Audio | Family::Pdf | Family::Archive)) {
-            (None, None)
-        } else {
-            match probe_image_dimensions(prefix) {
-                Some((w, h)) => (Some(w), Some(h)),
-                None => (None, None),
-            }
-        };
+    let (mut width, mut height) = if matches!(
+        family,
+        Some(Family::Audio | Family::Pdf | Family::Archive | Family::Data)
+    ) {
+        (None, None)
+    } else {
+        match probe_image_dimensions(prefix) {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        }
+    };
 
     let (has_exif, exif_orientation) = if detected_format == Some(Format::Jpg) {
         match probe_jpeg_exif(prefix) {
@@ -1840,6 +1973,38 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         (None, None)
     };
 
+    let (jsonl_records, jsonl_invalid_lines, jsonl_types, jsonl_keys) =
+        if detected_format == Some(Format::Jsonl) {
+            if size_bytes <= prefix.len() as u64 {
+                match probe_jsonl_info(prefix) {
+                    Some(j) => (
+                        Some(j.record_count),
+                        Some(j.invalid_lines),
+                        Some(j.record_types),
+                        Some(j.first_record_keys),
+                    ),
+                    None => (None, None, None, None),
+                }
+            } else if size_bytes <= MAX_JSONL_STREAM_SCAN_BYTES {
+                match stream_probe_jsonl(path) {
+                    Some(j) => (
+                        Some(j.record_count),
+                        Some(j.invalid_lines),
+                        Some(j.record_types),
+                        Some(j.first_record_keys),
+                    ),
+                    None => (None, None, None, None),
+                }
+            } else {
+                match probe_jsonl_prefix_only(prefix) {
+                    Some(j) => (None, None, Some(j.record_types), Some(j.first_record_keys)),
+                    None => (None, None, None, None),
+                }
+            }
+        } else {
+            (None, None, None, None)
+        };
+
     let valid_targets = match detected_format {
         Some(fmt) => fmt
             .valid_targets()
@@ -1881,6 +2046,10 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         has_audio,
         pdf_version,
         pdf_pages,
+        jsonl_records,
+        jsonl_invalid_lines,
+        jsonl_types,
+        jsonl_keys,
         valid_targets,
         shrinkable,
     })
@@ -2707,5 +2876,107 @@ mod tests {
         fs::write(&png_path, &big_png).unwrap();
         let png_info = inspect_file(&png_path, &Backends::default()).unwrap();
         assert_eq!((png_info.width, png_info.height), (Some(1920), Some(1080)));
+    }
+
+    #[test]
+    fn probes_jsonl_and_ndjson_records_types_keys_and_invalid_lines() {
+        let dir = TempDir::new("jsonl_probe");
+
+        // 1. Small `.jsonl` file (<= 4 KiB fast path) with BOM, blank lines, and CRLF.
+        let small_path = dir.path.join("events.jsonl");
+        fs::write(
+            &small_path,
+            "\u{feff}{\"id\":1,\"user\":\"alice\",\"active\":true}\r\n\r\n{\"id\":2,\"user\":\"bob\"}\n",
+        )
+        .unwrap();
+        let small_info = inspect_file(&small_path, &Backends::default()).unwrap();
+        assert_eq!(small_info.detected_format, Some(Format::Jsonl));
+        assert_eq!(small_info.family, Some(Family::Data));
+        assert!(!small_info.misnamed);
+        assert_eq!(small_info.jsonl_records, Some(2));
+        assert_eq!(small_info.jsonl_invalid_lines, Some(0));
+        assert_eq!(small_info.jsonl_types, Some(vec!["object".to_string()]));
+        assert_eq!(
+            small_info.jsonl_keys,
+            Some(vec![
+                "id".to_string(),
+                "user".to_string(),
+                "active".to_string()
+            ])
+        );
+        assert!(!small_info.shrinkable);
+        assert!(small_info.valid_targets.contains(&Format::Json));
+        assert!(small_info.valid_targets.contains(&Format::Csv));
+        assert!(!small_info.valid_targets.contains(&Format::Jsonl));
+
+        // 2. `.ndjson` with mixed top-level types and 1 invalid line.
+        let mixed_path = dir.path.join("mixed.ndjson");
+        fs::write(
+            &mixed_path,
+            "[1,2]\n\"hello\"\n42\ntrue\nnull\n{broken\n{\"late\":1}\n",
+        )
+        .unwrap();
+        let mixed_info = inspect_file(&mixed_path, &Backends::default()).unwrap();
+        assert_eq!(mixed_info.detected_format, Some(Format::Jsonl));
+        assert_eq!(mixed_info.jsonl_records, Some(6));
+        assert_eq!(mixed_info.jsonl_invalid_lines, Some(1));
+        assert_eq!(
+            mixed_info.jsonl_types,
+            Some(vec![
+                "array".to_string(),
+                "string".to_string(),
+                "number".to_string(),
+                "boolean".to_string(),
+                "null".to_string(),
+                "object".to_string(),
+            ])
+        );
+        // First valid record is an array, so first-record object keys is empty.
+        assert_eq!(mixed_info.jsonl_keys, Some(Vec::new()));
+
+        // 3. Large `.jsonl` (> 4 KiB) exercising the streaming BufReader probe path.
+        let mut big_jsonl = String::new();
+        for i in 0..250 {
+            big_jsonl.push_str(&format!(
+                "{{\"seq\":{i},\"tag\":\"item-{i:03}\",\"payload\":\"padding-for-streaming-probe\"}}\n"
+            ));
+        }
+        assert!(big_jsonl.len() > INITIAL_HEADER_PROBE_BYTES);
+        let big_path = dir.path.join("stream.jsonl");
+        fs::write(&big_path, &big_jsonl).unwrap();
+        let big_info = inspect_file(&big_path, &Backends::default()).unwrap();
+        assert_eq!(big_info.jsonl_records, Some(250));
+        assert_eq!(big_info.jsonl_invalid_lines, Some(0));
+        assert_eq!(big_info.jsonl_types, Some(vec!["object".to_string()]));
+        assert_eq!(
+            big_info.jsonl_keys,
+            Some(vec![
+                "seq".to_string(),
+                "tag".to_string(),
+                "payload".to_string()
+            ])
+        );
+
+        // 4. Empty `.jsonl` file reports 0 records cleanly.
+        let empty_path = dir.path.join("empty.jsonl");
+        fs::write(&empty_path, "").unwrap();
+        let empty_info = inspect_file(&empty_path, &Backends::default()).unwrap();
+        assert_eq!(empty_info.detected_format, Some(Format::Jsonl));
+        assert_eq!(empty_info.jsonl_records, Some(0));
+        assert_eq!(empty_info.jsonl_invalid_lines, Some(0));
+        assert_eq!(empty_info.jsonl_types, Some(Vec::new()));
+        assert_eq!(empty_info.jsonl_keys, Some(Vec::new()));
+
+        // 5. Invalid UTF-8 bytes with `.jsonl` extension return None without panicking.
+        assert_eq!(probe_jsonl_info(&[0xff, 0xfe, 0x00, 0x80]), None);
+
+        // 6. Misnamed PNG saved as `.jsonl` is flagged as PNG, not JSONL.
+        let fake_jsonl = dir.path.join("actually_png.jsonl");
+        fs::write(&fake_jsonl, make_png_header(64, 32)).unwrap();
+        let fake_info = inspect_file(&fake_jsonl, &Backends::default()).unwrap();
+        assert_eq!(fake_info.detected_format, Some(Format::Png));
+        assert!(fake_info.misnamed);
+        assert_eq!((fake_info.width, fake_info.height), (Some(64), Some(32)));
+        assert_eq!(fake_info.jsonl_records, None);
     }
 }

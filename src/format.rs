@@ -82,6 +82,7 @@ pub enum Format {
     Rtf,
     // Structured data
     Json,
+    Jsonl,
     Yaml,
     Toml,
     Csv,
@@ -144,6 +145,7 @@ impl Format {
             "epub" => Some(Self::Epub),
             "rtf" => Some(Self::Rtf),
             "json" => Some(Self::Json),
+            "jsonl" | "ndjson" => Some(Self::Jsonl),
             "yaml" | "yml" => Some(Self::Yaml),
             "toml" => Some(Self::Toml),
             "csv" => Some(Self::Csv),
@@ -205,6 +207,7 @@ impl Format {
             Self::Epub => "epub",
             Self::Rtf => "rtf",
             Self::Json => "json",
+            Self::Jsonl => "jsonl",
             Self::Yaml => "yaml",
             Self::Toml => "toml",
             Self::Csv => "csv",
@@ -257,7 +260,9 @@ impl Format {
             | Self::Mpg
             | Self::ThreeGp => Family::Video,
             Self::Pdf => Family::Pdf,
-            Self::Json | Self::Yaml | Self::Toml | Self::Csv | Self::Tsv => Family::Data,
+            Self::Json | Self::Jsonl | Self::Yaml | Self::Toml | Self::Csv | Self::Tsv => {
+                Family::Data
+            }
             Self::Zip
             | Self::Tar
             | Self::TarGz
@@ -317,7 +322,14 @@ impl Format {
                 Self::Opus,
             ],
             Family::Pdf => &[Self::Png, Self::Jpg, Self::Webp, Self::Txt],
-            Family::Data => &[Self::Json, Self::Yaml, Self::Toml, Self::Csv, Self::Tsv],
+            Family::Data => &[
+                Self::Json,
+                Self::Jsonl,
+                Self::Yaml,
+                Self::Toml,
+                Self::Csv,
+                Self::Tsv,
+            ],
             Family::Archive => &[
                 Self::Zip,
                 Self::TarGz,
@@ -645,6 +657,7 @@ mod tests {
         Format::Epub,
         Format::Rtf,
         Format::Json,
+        Format::Jsonl,
         Format::Yaml,
         Format::Toml,
         Format::Csv,
@@ -711,6 +724,17 @@ mod tests {
         assert_eq!(Format::parse("markdown"), Some(Format::Md));
         assert_eq!(Format::parse("htm"), Some(Format::Html));
         assert_eq!(Format::parse("yml"), Some(Format::Yaml));
+        assert_eq!(Format::parse("jsonl"), Some(Format::Jsonl));
+        assert_eq!(Format::parse("ndjson"), Some(Format::Jsonl));
+        assert_eq!(Format::parse(".NDJSON"), Some(Format::Jsonl));
+        assert_eq!(
+            format_from_path(Path::new("/tmp/events.ndjson")),
+            Some(Format::Jsonl)
+        );
+        assert_eq!(
+            format_from_path(Path::new("/tmp/events.jsonl")),
+            Some(Format::Jsonl)
+        );
         assert_eq!(Format::parse("  .webp  "), Some(Format::Webp));
         assert_eq!(Format::parse("tar.zst"), Some(Format::TarZst));
         assert_eq!(Format::parse("tzst"), Some(Format::TarZst));
@@ -786,6 +810,7 @@ mod tests {
                 | Format::Epub
                 | Format::Rtf
                 | Format::Json
+                | Format::Jsonl
                 | Format::Yaml
                 | Format::Toml
                 | Format::Csv
@@ -840,7 +865,10 @@ mod tests {
         assert!(Format::Mp4.valid_targets().contains(&Format::Gif));
         assert!(Format::ThreeGp.valid_targets().contains(&Format::Mp4));
         assert!(Format::Pdf.valid_targets().contains(&Format::Txt));
+        assert!(Format::Json.valid_targets().contains(&Format::Jsonl));
         assert!(Format::Json.valid_targets().contains(&Format::Toml));
+        assert!(Format::Jsonl.valid_targets().contains(&Format::Json));
+        assert!(Format::Jsonl.valid_targets().contains(&Format::Csv));
         assert!(Format::TarGz.valid_targets().contains(&Format::SevenZ));
         assert!(Format::Docx.valid_targets().contains(&Format::Pdf));
         assert!(Format::Rtf.valid_targets().contains(&Format::Html));

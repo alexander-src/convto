@@ -15,9 +15,64 @@ pub enum Value {
     Object(Vec<(String, Value)>),
 }
 
+pub const DEFAULT_INDENT: u8 = 2;
+pub const MIN_INDENT: u8 = 1;
+pub const MAX_INDENT: u8 = 8;
+
+/// Formatting options for structured data emission (`--compact`, `--sort-keys`, `--indent`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DataFormatOptions {
+    pub compact: bool,
+    pub sort_keys: bool,
+    pub indent: Option<u8>,
+}
+
+impl DataFormatOptions {
+    /// Indentation width in spaces, clamped to `MIN_INDENT..=MAX_INDENT` (defaults to `2`).
+    pub fn effective_indent(self) -> usize {
+        self.indent
+            .unwrap_or(DEFAULT_INDENT)
+            .clamp(MIN_INDENT, MAX_INDENT) as usize
+    }
+
+    /// Returns true when any explicit structured-data formatting flag was requested.
+    pub fn has_explicit_formatting(self) -> bool {
+        self.compact || self.sort_keys || self.indent.is_some()
+    }
+}
+
+/// Validate an `--indent` space width (`1..=8`).
+pub fn parse_indent(raw: &str) -> Result<u8, String> {
+    match raw.trim().parse::<u8>() {
+        Ok(n) if (MIN_INDENT..=MAX_INDENT).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "invalid --indent '{raw}' (expected integer {MIN_INDENT}..={MAX_INDENT})"
+        )),
+    }
+}
+
+/// Recursively sort all object keys lexicographically in place.
+pub fn sort_value_keys(val: &mut Value) {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                sort_value_keys(item);
+            }
+        }
+        Value::Object(entries) => {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, v) in entries {
+                sort_value_keys(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_data(input: &str, from: Format) -> Result<Value, String> {
     match from {
         Format::Json => parse_json(input),
+        Format::Jsonl => parse_jsonl(input),
         Format::Yaml => parse_yaml(input),
         Format::Toml => parse_toml(input),
         Format::Csv => parse_delimited(input, ','),
@@ -27,21 +82,42 @@ fn parse_data(input: &str, from: Format) -> Result<Value, String> {
 }
 
 pub fn convert_data(input: &str, from: Format, to: Format) -> Result<String, String> {
-    if matches!(from, Format::Csv | Format::Tsv) && to == Format::Json {
+    convert_data_with_options(input, from, to, &DataFormatOptions::default())
+}
+
+/// Convert structured data in memory while applying `--compact`, `--sort-keys`, and `--indent`.
+pub fn convert_data_with_options(
+    input: &str,
+    from: Format,
+    to: Format,
+    opts: &DataFormatOptions,
+) -> Result<String, String> {
+    if matches!(from, Format::Csv | Format::Tsv) && matches!(to, Format::Json | Format::Jsonl) {
         let delim = if from == Format::Csv { ',' } else { '\t' };
         let mut out = OutBuf::in_memory();
-        stream_delimited_to_json(input, delim, &mut out)?;
+        if to == Format::Json {
+            stream_delimited_to_json(input, delim, opts, &mut out)?;
+        } else {
+            stream_delimited_to_jsonl(input, delim, opts, &mut out)?;
+        }
         return Ok(out.into_string());
     }
-    let val = parse_data(input, from)?;
-    match to {
-        Format::Json => Ok(emit_json(&val)),
-        Format::Yaml => Ok(emit_yaml(&val)),
-        Format::Toml => emit_toml(&val),
-        Format::Csv => emit_delimited(&val, ','),
-        Format::Tsv => emit_delimited(&val, '\t'),
-        _ => Err(format!("Unsupported structured data output format: {to}")),
+    if from == Format::Jsonl && matches!(to, Format::Json | Format::Jsonl) {
+        let mut out = OutBuf::in_memory();
+        if to == Format::Json {
+            stream_jsonl_to_json(input, opts, &mut out)?;
+        } else {
+            stream_jsonl_to_jsonl(input, opts, &mut out)?;
+        }
+        return Ok(out.into_string());
     }
+    let mut val = parse_data(input, from)?;
+    if opts.sort_keys {
+        sort_value_keys(&mut val);
+    }
+    let mut out = OutBuf::in_memory();
+    write_value_for_format(&val, to, opts, &mut out)?;
+    Ok(out.into_string())
 }
 
 /// Convert structured data while streaming output directly to `writer` and dropping
@@ -52,37 +128,86 @@ pub fn convert_data_to_writer<W: io::Write>(
     to: Format,
     writer: &mut W,
 ) -> Result<(), String> {
-    if matches!(from, Format::Csv | Format::Tsv) && to == Format::Json {
+    convert_data_to_writer_with_options(input, from, to, &DataFormatOptions::default(), writer)
+}
+
+/// Convert structured data with formatting options while streaming output directly to `writer`
+/// and dropping the input buffer immediately after parsing to minimize peak memory usage.
+pub fn convert_data_to_writer_with_options<W: io::Write>(
+    input: String,
+    from: Format,
+    to: Format,
+    opts: &DataFormatOptions,
+    writer: &mut W,
+) -> Result<(), String> {
+    if matches!(from, Format::Csv | Format::Tsv) && matches!(to, Format::Json | Format::Jsonl) {
         let delim = if from == Format::Csv { ',' } else { '\t' };
         let mut out = OutBuf::streaming(writer);
-        stream_delimited_to_json(&input, delim, &mut out)?;
+        if to == Format::Json {
+            stream_delimited_to_json(&input, delim, opts, &mut out)?;
+        } else {
+            stream_delimited_to_jsonl(&input, delim, opts, &mut out)?;
+        }
         return out.finish_writer();
     }
-    let val = parse_data(&input, from)?;
+    if from == Format::Jsonl && matches!(to, Format::Json | Format::Jsonl) {
+        let mut out = OutBuf::streaming(writer);
+        if to == Format::Json {
+            stream_jsonl_to_json(&input, opts, &mut out)?;
+        } else {
+            stream_jsonl_to_jsonl(&input, opts, &mut out)?;
+        }
+        return out.finish_writer();
+    }
+    let mut val = parse_data(&input, from)?;
     drop(input);
+    if opts.sort_keys {
+        sort_value_keys(&mut val);
+    }
     let mut out = OutBuf::streaming(writer);
+    write_value_for_format(&val, to, opts, &mut out)?;
+    out.finish_writer()
+}
+
+fn write_value_for_format(
+    val: &Value,
+    to: Format,
+    opts: &DataFormatOptions,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    let step = opts.effective_indent();
     match to {
         Format::Json => {
-            write_json_out(&val, 0, true, &mut out);
+            write_json_out(val, 0, step, !opts.compact, out);
             out.buf_mut().push('\n');
+            Ok(())
+        }
+        Format::Jsonl => {
+            write_jsonl_out(val, out);
+            Ok(())
         }
         Format::Yaml => {
-            write_yaml_out(&val, 0, &mut out);
+            if opts.compact {
+                write_json_out(val, 0, step, false, out);
+            } else {
+                write_yaml_out(val, 0, step, out);
+            }
             if !out.ends_with_byte(b'\n') {
                 out.buf_mut().push('\n');
             }
+            Ok(())
         }
         Format::Toml => {
-            write_toml_root(&val, &mut out)?;
+            write_toml_root(val, opts.compact, out)?;
             if !out.ends_with_byte(b'\n') {
                 out.buf_mut().push('\n');
             }
+            Ok(())
         }
-        Format::Csv => write_delimited_out(&val, ',', &mut out)?,
-        Format::Tsv => write_delimited_out(&val, '\t', &mut out)?,
-        _ => return Err(format!("Unsupported structured data output format: {to}")),
+        Format::Csv => write_delimited_out(val, ',', opts.sort_keys, out),
+        Format::Tsv => write_delimited_out(val, '\t', opts.sort_keys, out),
+        _ => Err(format!("Unsupported structured data output format: {to}")),
     }
-    out.finish_writer()
 }
 
 // ============================================================================
@@ -400,19 +525,30 @@ pub fn parse_json(input: &str) -> Result<Value, String> {
 }
 
 pub fn emit_json(val: &Value) -> String {
+    emit_json_with_options(val, &DataFormatOptions::default())
+}
+
+pub fn emit_json_with_options(val: &Value, opts: &DataFormatOptions) -> String {
     let mut out = OutBuf::in_memory();
-    write_json_out(val, 0, true, &mut out);
+    let step = opts.effective_indent();
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        write_json_out(&sorted, 0, step, !opts.compact, &mut out);
+    } else {
+        write_json_out(val, 0, step, !opts.compact, &mut out);
+    }
     out.buf_mut().push('\n');
     out.into_string()
 }
 
 fn emit_json_compact(val: &Value) -> String {
     let mut out = String::with_capacity(64);
-    write_json_str_buf(val, 0, false, &mut out);
+    write_json_str_buf(val, 0, 2, false, &mut out);
     out
 }
 
-fn write_json_out(val: &Value, indent: usize, pretty: bool, out: &mut OutBuf<'_>) {
+fn write_json_out(val: &Value, indent: usize, step: usize, pretty: bool, out: &mut OutBuf<'_>) {
     match val {
         Value::Array(items) if !items.is_empty() => {
             out.buf_mut().push('[');
@@ -422,9 +558,9 @@ fn write_json_out(val: &Value, indent: usize, pretty: bool, out: &mut OutBuf<'_>
                 }
                 if pretty {
                     out.buf_mut().push('\n');
-                    push_spaces(out.buf_mut(), indent + 2);
+                    push_spaces(out.buf_mut(), indent + step);
                 }
-                write_json_out(item, indent + 2, pretty, out);
+                write_json_out(item, indent + step, step, pretty, out);
                 out.maybe_flush();
             }
             if pretty {
@@ -441,11 +577,11 @@ fn write_json_out(val: &Value, indent: usize, pretty: bool, out: &mut OutBuf<'_>
                 }
                 if pretty {
                     out.buf_mut().push('\n');
-                    push_spaces(out.buf_mut(), indent + 2);
+                    push_spaces(out.buf_mut(), indent + step);
                 }
                 write_json_str(k, out.buf_mut());
                 out.buf_mut().push_str(if pretty { ": " } else { ":" });
-                write_json_out(v, indent + 2, pretty, out);
+                write_json_out(v, indent + step, step, pretty, out);
                 out.maybe_flush();
             }
             if pretty {
@@ -454,11 +590,11 @@ fn write_json_out(val: &Value, indent: usize, pretty: bool, out: &mut OutBuf<'_>
             }
             out.buf_mut().push('}');
         }
-        _ => write_json_str_buf(val, indent, pretty, out.buf_mut()),
+        _ => write_json_str_buf(val, indent, step, pretty, out.buf_mut()),
     }
 }
 
-fn write_json_str_buf(val: &Value, indent: usize, pretty: bool, out: &mut String) {
+fn write_json_str_buf(val: &Value, indent: usize, step: usize, pretty: bool, out: &mut String) {
     match val {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -483,9 +619,9 @@ fn write_json_str_buf(val: &Value, indent: usize, pretty: bool, out: &mut String
                 }
                 if pretty {
                     out.push('\n');
-                    push_spaces(out, indent + 2);
+                    push_spaces(out, indent + step);
                 }
-                write_json_str_buf(item, indent + 2, pretty, out);
+                write_json_str_buf(item, indent + step, step, pretty, out);
             }
             if pretty {
                 out.push('\n');
@@ -505,11 +641,11 @@ fn write_json_str_buf(val: &Value, indent: usize, pretty: bool, out: &mut String
                 }
                 if pretty {
                     out.push('\n');
-                    push_spaces(out, indent + 2);
+                    push_spaces(out, indent + step);
                 }
                 write_json_str(k, out);
                 out.push_str(if pretty { ": " } else { ":" });
-                write_json_str_buf(v, indent + 2, pretty, out);
+                write_json_str_buf(v, indent + step, step, pretty, out);
             }
             if pretty {
                 out.push('\n');
@@ -518,6 +654,133 @@ fn write_json_str_buf(val: &Value, indent: usize, pretty: bool, out: &mut String
             out.push('}');
         }
     }
+}
+
+// ============================================================================
+// JSONL / NDJSON (Newline-Delimited JSON)
+// ============================================================================
+
+/// Visit every non-empty JSONL / NDJSON line in order, skipping blank lines and
+/// returning 1-based line-numbered errors on malformed lines.
+pub fn for_each_jsonl_value<F>(input: &str, mut on_value: F) -> Result<(), String>
+where
+    F: FnMut(usize, Value) -> Result<(), String>,
+{
+    let text = input.trim_start_matches('\u{feff}');
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lineno = idx + 1;
+        let val = parse_json(trimmed).map_err(|e| {
+            let detail = e.strip_prefix("JSON: ").unwrap_or(&e);
+            format!("JSONL line {lineno}: {detail}")
+        })?;
+        on_value(lineno, val)?;
+    }
+    Ok(())
+}
+
+/// Parse newline-delimited JSON (`.jsonl` / `.ndjson`) into a `Value::Array`.
+/// Blank and whitespace-only lines are skipped; invalid lines return line-numbered errors.
+pub fn parse_jsonl(input: &str) -> Result<Value, String> {
+    let mut items = Vec::new();
+    for_each_jsonl_value(input, |_, val| {
+        items.push(val);
+        Ok(())
+    })?;
+    Ok(Value::Array(items))
+}
+
+/// Emit a `Value` as newline-delimited JSON (one compact JSON value per line).
+pub fn emit_jsonl(val: &Value) -> String {
+    emit_jsonl_with_options(val, &DataFormatOptions::default())
+}
+
+/// Emit a `Value` as newline-delimited JSON while honoring `--sort-keys`.
+pub fn emit_jsonl_with_options(val: &Value, opts: &DataFormatOptions) -> String {
+    let mut out = OutBuf::in_memory();
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        write_jsonl_out(&sorted, &mut out);
+    } else {
+        write_jsonl_out(val, &mut out);
+    }
+    out.into_string()
+}
+
+fn write_jsonl_out(val: &Value, out: &mut OutBuf<'_>) {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                write_json_out(item, 0, 2, false, out);
+                out.buf_mut().push('\n');
+                out.maybe_flush();
+            }
+        }
+        other => {
+            write_json_out(other, 0, 2, false, out);
+            out.buf_mut().push('\n');
+            out.maybe_flush();
+        }
+    }
+}
+
+/// Stream JSONL directly to JSON without buffering the full array AST in memory.
+fn stream_jsonl_to_json(
+    input: &str,
+    opts: &DataFormatOptions,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    let pretty = !opts.compact;
+    let step = opts.effective_indent();
+    let mut count = 0usize;
+    for_each_jsonl_value(input, |_, mut val| {
+        if opts.sort_keys {
+            sort_value_keys(&mut val);
+        }
+        if count == 0 {
+            out.buf_mut().push('[');
+        } else {
+            out.buf_mut().push(',');
+        }
+        if pretty {
+            out.buf_mut().push('\n');
+            push_spaces(out.buf_mut(), step);
+        }
+        write_json_out(&val, step, step, pretty, out);
+        out.maybe_flush();
+        count += 1;
+        Ok(())
+    })?;
+    if count == 0 {
+        out.buf_mut().push_str("[]\n");
+    } else {
+        if pretty {
+            out.buf_mut().push('\n');
+        }
+        out.buf_mut().push_str("]\n");
+    }
+    Ok(())
+}
+
+/// Stream JSONL directly to normalized/sorted JSONL one record at a time.
+fn stream_jsonl_to_jsonl(
+    input: &str,
+    opts: &DataFormatOptions,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    for_each_jsonl_value(input, |_, mut val| {
+        if opts.sort_keys {
+            sort_value_keys(&mut val);
+        }
+        write_json_out(&val, 0, 2, false, out);
+        out.buf_mut().push('\n');
+        out.maybe_flush();
+        Ok(())
+    })
 }
 
 fn write_json_str(s: &str, out: &mut String) {
@@ -1218,15 +1481,32 @@ fn parse_yaml_scalar(text: &str) -> Result<Value, String> {
 }
 
 pub fn emit_yaml(val: &Value) -> String {
+    emit_yaml_with_options(val, &DataFormatOptions::default())
+}
+
+pub fn emit_yaml_with_options(val: &Value, opts: &DataFormatOptions) -> String {
     let mut out = OutBuf::in_memory();
-    write_yaml_out(val, 0, &mut out);
+    let step = opts.effective_indent();
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        if opts.compact {
+            write_json_out(&sorted, 0, step, false, &mut out);
+        } else {
+            write_yaml_out(&sorted, 0, step, &mut out);
+        }
+    } else if opts.compact {
+        write_json_out(val, 0, step, false, &mut out);
+    } else {
+        write_yaml_out(val, 0, step, &mut out);
+    }
     if !out.ends_with_byte(b'\n') {
         out.buf_mut().push('\n');
     }
     out.into_string()
 }
 
-fn write_yaml_out(val: &Value, indent: usize, out: &mut OutBuf<'_>) {
+fn write_yaml_out(val: &Value, indent: usize, step: usize, out: &mut OutBuf<'_>) {
     match val {
         Value::Null => out.buf_mut().push_str("null"),
         Value::Bool(b) => out.buf_mut().push_str(if *b { "true" } else { "false" }),
@@ -1252,16 +1532,16 @@ fn write_yaml_out(val: &Value, indent: usize, out: &mut OutBuf<'_>) {
                 match item {
                     Value::Object(entries) if !entries.is_empty() => {
                         out.buf_mut().push_str("- ");
-                        write_yaml_map_out(entries, indent + 2, true, out);
+                        write_yaml_map_out(entries, indent + 2, step, true, out);
                     }
                     Value::Array(sub) if !sub.is_empty() => {
                         out.buf_mut().push_str("-\n");
-                        push_spaces(out.buf_mut(), indent + 2);
-                        write_yaml_out(item, indent + 2, out);
+                        push_spaces(out.buf_mut(), indent + step);
+                        write_yaml_out(item, indent + step, step, out);
                     }
                     _ => {
                         out.buf_mut().push_str("- ");
-                        write_yaml_out(item, indent + 2, out);
+                        write_yaml_out(item, indent + 2, step, out);
                     }
                 }
                 out.maybe_flush();
@@ -1272,7 +1552,7 @@ fn write_yaml_out(val: &Value, indent: usize, out: &mut OutBuf<'_>) {
                 out.buf_mut().push_str("{}");
                 return;
             }
-            write_yaml_map_out(entries, indent, false, out);
+            write_yaml_map_out(entries, indent, step, false, out);
         }
     }
 }
@@ -1280,6 +1560,7 @@ fn write_yaml_out(val: &Value, indent: usize, out: &mut OutBuf<'_>) {
 fn write_yaml_map_out(
     entries: &[(String, Value)],
     indent: usize,
+    step: usize,
     inline_first: bool,
     out: &mut OutBuf<'_>,
 ) {
@@ -1295,17 +1576,17 @@ fn write_yaml_map_out(
         match v {
             Value::Array(items) if !items.is_empty() => {
                 out.buf_mut().push('\n');
-                push_spaces(out.buf_mut(), indent + 2);
-                write_yaml_out(v, indent + 2, out);
+                push_spaces(out.buf_mut(), indent + step);
+                write_yaml_out(v, indent + step, step, out);
             }
             Value::Object(sub) if !sub.is_empty() => {
                 out.buf_mut().push('\n');
-                push_spaces(out.buf_mut(), indent + 2);
-                write_yaml_out(v, indent + 2, out);
+                push_spaces(out.buf_mut(), indent + step);
+                write_yaml_out(v, indent + step, step, out);
             }
             _ => {
                 out.buf_mut().push(' ');
-                write_yaml_out(v, indent + 2, out);
+                write_yaml_out(v, indent + step, step, out);
             }
         }
         out.maybe_flush();
@@ -2174,38 +2455,49 @@ fn insert_dotted(
 }
 
 pub fn emit_toml(val: &Value) -> Result<String, String> {
+    emit_toml_with_options(val, &DataFormatOptions::default())
+}
+
+pub fn emit_toml_with_options(val: &Value, opts: &DataFormatOptions) -> Result<String, String> {
     let mut out = OutBuf::in_memory();
-    write_toml_root(val, &mut out)?;
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        write_toml_root(&sorted, opts.compact, &mut out)?;
+    } else {
+        write_toml_root(val, opts.compact, &mut out)?;
+    }
     if !out.ends_with_byte(b'\n') {
         out.buf_mut().push('\n');
     }
     Ok(out.into_string())
 }
 
-fn write_toml_root(val: &Value, out: &mut OutBuf<'_>) -> Result<(), String> {
+fn write_toml_root(val: &Value, compact: bool, out: &mut OutBuf<'_>) -> Result<(), String> {
     let mut path: Vec<&str> = Vec::new();
     match val {
-        Value::Object(entries) => write_toml_table(&mut path, entries, out),
+        Value::Object(entries) => write_toml_table(&mut path, entries, compact, out),
         Value::Array(items) => {
             if !items.is_empty() && items.iter().all(|x| matches!(x, Value::Object(_))) {
                 path.push("items");
                 for item in items {
                     if let Value::Object(sub) = item {
-                        if !out.is_empty() && !out.ends_with_double_newline() {
+                        if !compact && !out.is_empty() && !out.ends_with_double_newline() {
                             out.buf_mut().push('\n');
                         }
                         out.buf_mut().push_str("[[");
                         write_toml_path(&path, out.buf_mut());
                         out.buf_mut().push_str("]]\n");
-                        write_toml_table(&mut path, sub, out)?;
+                        write_toml_table(&mut path, sub, compact, out)?;
                         out.maybe_flush();
                     }
                 }
                 path.pop();
                 Ok(())
             } else {
-                out.buf_mut().push_str("items = ");
-                write_toml_inline_val(val, out.buf_mut())?;
+                out.buf_mut()
+                    .push_str(if compact { "items=" } else { "items = " });
+                write_toml_inline_val(val, compact, out.buf_mut())?;
                 out.buf_mut().push('\n');
                 Ok(())
             }
@@ -2217,6 +2509,7 @@ fn write_toml_root(val: &Value, out: &mut OutBuf<'_>) -> Result<(), String> {
 fn write_toml_table<'a>(
     path: &mut Vec<&'a str>,
     entries: &'a [(String, Value)],
+    compact: bool,
     out: &mut OutBuf<'_>,
 ) -> Result<(), String> {
     // Pass 1: scalar & non-table-array fields first.
@@ -2231,8 +2524,8 @@ fn write_toml_table<'a>(
             Value::Null => continue,
             _ => {
                 write_toml_key(k, out.buf_mut());
-                out.buf_mut().push_str(" = ");
-                write_toml_inline_val(v, out.buf_mut())?;
+                out.buf_mut().push_str(if compact { "=" } else { " = " });
+                write_toml_inline_val(v, compact, out.buf_mut())?;
                 out.buf_mut().push('\n');
                 out.maybe_flush();
             }
@@ -2243,13 +2536,13 @@ fn write_toml_table<'a>(
         match v {
             Value::Object(sub) => {
                 path.push(k.as_str());
-                if !out.is_empty() && !out.ends_with_double_newline() {
+                if !compact && !out.is_empty() && !out.ends_with_double_newline() {
                     out.buf_mut().push('\n');
                 }
                 out.buf_mut().push('[');
                 write_toml_path(path, out.buf_mut());
                 out.buf_mut().push_str("]\n");
-                write_toml_table(path, sub, out)?;
+                write_toml_table(path, sub, compact, out)?;
                 path.pop();
                 out.maybe_flush();
             }
@@ -2259,13 +2552,13 @@ fn write_toml_table<'a>(
                 path.push(k.as_str());
                 for item in items {
                     if let Value::Object(sub) = item {
-                        if !out.is_empty() && !out.ends_with_double_newline() {
+                        if !compact && !out.is_empty() && !out.ends_with_double_newline() {
                             out.buf_mut().push('\n');
                         }
                         out.buf_mut().push_str("[[");
                         write_toml_path(path, out.buf_mut());
                         out.buf_mut().push_str("]]\n");
-                        write_toml_table(path, sub, out)?;
+                        write_toml_table(path, sub, compact, out)?;
                         out.maybe_flush();
                     }
                 }
@@ -2297,7 +2590,7 @@ fn write_toml_key(k: &str, out: &mut String) {
     }
 }
 
-fn write_toml_inline_val(val: &Value, out: &mut String) -> Result<(), String> {
+fn write_toml_inline_val(val: &Value, compact: bool, out: &mut String) -> Result<(), String> {
     match val {
         Value::Null => return Err("TOML does not support null values inside arrays".to_string()),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -2313,28 +2606,28 @@ fn write_toml_inline_val(val: &Value, out: &mut String) -> Result<(), String> {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(if compact { "," } else { ", " });
                 }
-                write_toml_inline_val(item, out)?;
+                write_toml_inline_val(item, compact, out)?;
             }
             out.push(']');
         }
         Value::Object(entries) => {
-            out.push_str("{ ");
+            out.push_str(if compact { "{" } else { "{ " });
             let mut first = true;
             for (k, v) in entries {
                 if matches!(v, Value::Null) {
                     continue;
                 }
                 if !first {
-                    out.push_str(", ");
+                    out.push_str(if compact { "," } else { ", " });
                 }
                 first = false;
                 write_toml_key(k, out);
-                out.push_str(" = ");
-                write_toml_inline_val(v, out)?;
+                out.push_str(if compact { "=" } else { " = " });
+                write_toml_inline_val(v, compact, out)?;
             }
-            out.push_str(" }");
+            out.push_str(if compact { "}" } else { " }" });
         }
     }
     Ok(())
@@ -2520,66 +2813,147 @@ pub fn parse_delimited(input: &str, delim: char) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// Stream CSV/TSV directly to pretty JSON without constructing an intermediate `Value` AST,
-/// producing byte-for-byte identical output to `emit_json(&parse_delimited(input, delim)?)`.
-fn stream_delimited_to_json(input: &str, delim: char, out: &mut OutBuf<'_>) -> Result<(), String> {
-    let mut encoded_headers: Option<Vec<String>> = None;
+fn encode_delimited_headers(row: Vec<String>, sort_keys: bool) -> Vec<(usize, String)> {
+    let mut cols: Vec<(String, usize, String)> = row
+        .into_iter()
+        .enumerate()
+        .map(|(col_idx, raw)| {
+            let mut encoded = String::with_capacity(raw.len() + 2);
+            write_json_str(&raw, &mut encoded);
+            (raw, col_idx, encoded)
+        })
+        .collect();
+    if sort_keys {
+        cols.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    cols.into_iter()
+        .map(|(_, col_idx, encoded)| (col_idx, encoded))
+        .collect()
+}
+
+/// Stream CSV/TSV directly to JSON without constructing an intermediate `Value` AST,
+/// producing byte-for-byte identical output to `emit_json_with_options(&parse_delimited(input, delim)?, opts)`.
+fn stream_delimited_to_json(
+    input: &str,
+    delim: char,
+    opts: &DataFormatOptions,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    let pretty = !opts.compact;
+    let step = opts.effective_indent();
+    let mut encoded_headers: Option<Vec<(usize, String)>> = None;
     let mut row_count = 0usize;
 
     for_each_delimited_row(input, delim, |r| {
         if let Some(ref hdrs) = encoded_headers {
             let buf = out.buf_mut();
             if row_count == 0 {
-                buf.push_str("[\n  ");
+                buf.push('[');
             } else {
-                buf.push_str(",\n  ");
+                buf.push(',');
+            }
+            if pretty {
+                buf.push('\n');
+                push_spaces(buf, step);
             }
             if hdrs.is_empty() {
                 buf.push_str("{}");
             } else {
                 buf.push('{');
-                for (i, h_json) in hdrs.iter().enumerate() {
+                for (i, &(col_idx, ref h_json)) in hdrs.iter().enumerate() {
                     if i > 0 {
                         buf.push(',');
                     }
-                    buf.push_str("\n    ");
+                    if pretty {
+                        buf.push('\n');
+                        push_spaces(buf, step * 2);
+                    }
                     buf.push_str(h_json);
-                    buf.push_str(": ");
-                    let cell = r.get(i).map(String::as_str).unwrap_or("");
+                    buf.push_str(if pretty { ": " } else { ":" });
+                    let cell = r.get(col_idx).map(String::as_str).unwrap_or("");
                     write_json_str(cell, buf);
                 }
-                buf.push_str("\n  }");
+                if pretty {
+                    buf.push('\n');
+                    push_spaces(buf, step);
+                }
+                buf.push('}');
             }
             row_count += 1;
             out.maybe_flush();
         } else {
-            let pre_encoded: Vec<String> = r
-                .iter()
-                .map(|h| {
-                    let mut s = String::with_capacity(h.len() + 2);
-                    write_json_str(h, &mut s);
-                    s
-                })
-                .collect();
-            encoded_headers = Some(pre_encoded);
+            encoded_headers = Some(encode_delimited_headers(r, opts.sort_keys));
         }
     })?;
 
     if row_count == 0 {
         out.buf_mut().push_str("[]\n");
     } else {
-        out.buf_mut().push_str("\n]\n");
+        if pretty {
+            out.buf_mut().push('\n');
+        }
+        out.buf_mut().push_str("]\n");
     }
     Ok(())
 }
 
+/// Stream CSV/TSV directly to JSONL (one compact JSON object per line) without an intermediate AST.
+fn stream_delimited_to_jsonl(
+    input: &str,
+    delim: char,
+    opts: &DataFormatOptions,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    let mut encoded_headers: Option<Vec<(usize, String)>> = None;
+
+    for_each_delimited_row(input, delim, |r| {
+        if let Some(ref hdrs) = encoded_headers {
+            let buf = out.buf_mut();
+            buf.push('{');
+            for (i, &(col_idx, ref h_json)) in hdrs.iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                buf.push_str(h_json);
+                buf.push(':');
+                let cell = r.get(col_idx).map(String::as_str).unwrap_or("");
+                write_json_str(cell, buf);
+            }
+            buf.push_str("}\n");
+            out.maybe_flush();
+        } else {
+            encoded_headers = Some(encode_delimited_headers(r, opts.sort_keys));
+        }
+    })?;
+    Ok(())
+}
+
 pub fn emit_delimited(val: &Value, delim: char) -> Result<String, String> {
+    emit_delimited_with_options(val, delim, &DataFormatOptions::default())
+}
+
+pub fn emit_delimited_with_options(
+    val: &Value,
+    delim: char,
+    opts: &DataFormatOptions,
+) -> Result<String, String> {
     let mut out = OutBuf::in_memory();
-    write_delimited_out(val, delim, &mut out)?;
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        write_delimited_out(&sorted, delim, true, &mut out)?;
+    } else {
+        write_delimited_out(val, delim, false, &mut out)?;
+    }
     Ok(out.into_string())
 }
 
-fn write_delimited_out(val: &Value, delim: char, out: &mut OutBuf<'_>) -> Result<(), String> {
+fn write_delimited_out(
+    val: &Value,
+    delim: char,
+    sort_keys: bool,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
     let rows: Vec<&[(String, Value)]> = match val {
         Value::Array(items) => {
             if items.is_empty() {
@@ -2604,7 +2978,7 @@ fn write_delimited_out(val: &Value, delim: char, out: &mut OutBuf<'_>) -> Result
             if map.len() == 1 {
                 if let Value::Array(items) = &map[0].1 {
                     if !items.is_empty() && items.iter().all(|x| matches!(x, Value::Object(_))) {
-                        return write_delimited_out(&map[0].1, delim, out);
+                        return write_delimited_out(&map[0].1, delim, sort_keys, out);
                     }
                 }
             }
@@ -2621,6 +2995,9 @@ fn write_delimited_out(val: &Value, delim: char, out: &mut OutBuf<'_>) -> Result
                 headers.push(k.as_str());
             }
         }
+    }
+    if sort_keys {
+        headers.sort_unstable();
     }
 
     let single_col = headers.len() == 1;
@@ -3833,5 +4210,300 @@ items:
             convert_data("only_header\n", Format::Csv, Format::Json).unwrap(),
             "[]\n"
         );
+    }
+
+    #[test]
+    fn jsonl_roundtrip_across_all_data_formats_and_bom_and_blank_lines() {
+        // BOM + blank lines + CRLF + mixed spaces.
+        let src = "\u{feff}\n  {\"id\": 1, \"name\": \"Alice\", \"ok\": true}\r\n\r\n   \t  \n{\"id\": 2, \"name\": \"Bob\", \"ok\": false}\n\n";
+        let parsed = parse_jsonl(src).unwrap();
+        let expected = Value::Array(vec![
+            obj(vec![
+                ("id", Value::Int(1)),
+                ("name", Value::Str("Alice".into())),
+                ("ok", Value::Bool(true)),
+            ]),
+            obj(vec![
+                ("id", Value::Int(2)),
+                ("name", Value::Str("Bob".into())),
+                ("ok", Value::Bool(false)),
+            ]),
+        ]);
+        assert_eq!(parsed, expected);
+
+        // JSONL -> JSON -> JSONL round-trip.
+        let as_json = convert_data(src, Format::Jsonl, Format::Json).unwrap();
+        assert_eq!(parse_json(&as_json).unwrap(), expected);
+        let back_jsonl = convert_data(&as_json, Format::Json, Format::Jsonl).unwrap();
+        assert_eq!(
+            back_jsonl,
+            "{\"id\":1,\"name\":\"Alice\",\"ok\":true}\n{\"id\":2,\"name\":\"Bob\",\"ok\":false}\n"
+        );
+        assert_eq!(parse_jsonl(&back_jsonl).unwrap(), expected);
+
+        // JSONL -> YAML -> JSONL round-trip.
+        let as_yaml = convert_data(src, Format::Jsonl, Format::Yaml).unwrap();
+        let yaml_to_jsonl = convert_data(&as_yaml, Format::Yaml, Format::Jsonl).unwrap();
+        assert_eq!(parse_jsonl(&yaml_to_jsonl).unwrap(), expected);
+
+        // JSONL -> TOML (emits `[[items]]`) and TOML -> JSONL (single object line).
+        let as_toml = convert_data(src, Format::Jsonl, Format::Toml).unwrap();
+        assert!(as_toml.contains("[[items]]"), "toml:\n{as_toml}");
+        let toml_to_jsonl = convert_data(&as_toml, Format::Toml, Format::Jsonl).unwrap();
+        assert_eq!(toml_to_jsonl.lines().count(), 1);
+        assert_eq!(
+            parse_json(toml_to_jsonl.trim()).unwrap(),
+            parse_toml(&as_toml).unwrap()
+        );
+
+        // CSV/TSV <-> JSONL round-trip (via zero-AST streaming path).
+        let csv = "id,name,note\n001,Alice,\"a, b\"\n002,Bob,\"line1\nline2\"\n";
+        let csv_jsonl = convert_data(csv, Format::Csv, Format::Jsonl).unwrap();
+        assert_eq!(csv_jsonl.lines().count(), 2);
+        let back_csv = convert_data(&csv_jsonl, Format::Jsonl, Format::Csv).unwrap();
+        assert_eq!(
+            parse_delimited(&back_csv, ',').unwrap(),
+            parse_delimited(csv, ',').unwrap()
+        );
+        let tsv_jsonl = convert_data("a\tb\n1\t2\n", Format::Tsv, Format::Jsonl).unwrap();
+        assert_eq!(tsv_jsonl, "{\"a\":\"1\",\"b\":\"2\"}\n");
+        let back_tsv = convert_data(&tsv_jsonl, Format::Jsonl, Format::Tsv).unwrap();
+        assert_eq!(back_tsv, "a\tb\n1\t2\n");
+
+        // Empty JSONL and empty array round-trip cleanly.
+        assert_eq!(parse_jsonl("").unwrap(), Value::Array(Vec::new()));
+        assert_eq!(
+            parse_jsonl("  \n\r\n\t\n").unwrap(),
+            Value::Array(Vec::new())
+        );
+        assert_eq!(emit_jsonl(&Value::Array(Vec::new())), "");
+        assert_eq!(
+            convert_data("", Format::Jsonl, Format::Json).unwrap(),
+            "[]\n"
+        );
+
+        // Single non-array object and scalar root emit 1 compact line in JSONL.
+        assert_eq!(
+            convert_data(r#"{"b": 2, "a": 1}"#, Format::Json, Format::Jsonl).unwrap(),
+            "{\"b\":2,\"a\":1}\n"
+        );
+        assert_eq!(
+            convert_data("42", Format::Json, Format::Jsonl).unwrap(),
+            "42\n"
+        );
+
+        // Heterogeneous JSONL lines (object, array, string, int, bool, null).
+        let mixed = "{\"a\":1}\n[2,3]\n\"hi\"\n42\ntrue\nnull\n";
+        let mixed_json = convert_data(mixed, Format::Jsonl, Format::Json).unwrap();
+        let mixed_back = convert_data(&mixed_json, Format::Json, Format::Jsonl).unwrap();
+        assert_eq!(mixed_back, mixed);
+    }
+
+    #[test]
+    fn jsonl_rejects_malformed_lines_with_line_numbers() {
+        let err1 = parse_jsonl("{bad").unwrap_err();
+        assert!(err1.contains("JSONL line 1:"), "err1={err1}");
+
+        // Blank line on line 2 must preserve 1-based line number 3 on the broken line.
+        let err3 = parse_jsonl("{\"ok\":1}\n\n{\"broken\": }\n{\"ok\":2}\n").unwrap_err();
+        assert!(err3.contains("JSONL line 3:"), "err3={err3}");
+
+        // Two JSON values on the same line must fail on that line.
+        let err2 = parse_jsonl("{\"a\":1}\n{\"b\":2} {\"c\":3}\n").unwrap_err();
+        assert!(err2.contains("JSONL line 2:"), "err2={err2}");
+        assert!(err2.contains("trailing data"), "err2={err2}");
+
+        // Deep nesting bomb inside JSONL line returns Err cleanly.
+        let bomb = format!("{}0{}", "[".repeat(140), "]".repeat(140));
+        let err_depth = parse_jsonl(&bomb).unwrap_err();
+        assert!(err_depth.contains("JSONL line 1:"), "err_depth={err_depth}");
+        assert!(err_depth.contains("nesting depth"), "err_depth={err_depth}");
+    }
+
+    #[test]
+    fn formatting_options_compact_sort_keys_and_indent_across_formats() {
+        assert_eq!(parse_indent("1"), Ok(1));
+        assert_eq!(parse_indent("2"), Ok(2));
+        assert_eq!(parse_indent("4"), Ok(4));
+        assert_eq!(parse_indent("8"), Ok(8));
+        for bad in ["0", "9", "16", "-2", "", "abc", "2.5"] {
+            assert!(parse_indent(bad).is_err(), "expected err for '{bad}'");
+        }
+
+        let input = r#"{"z":1,"a":{"d":4,"b":2},"m":[{"y":9,"x":8}]}"#;
+
+        // 1. JSON --compact --sort-keys
+        let compact_sorted = DataFormatOptions {
+            compact: true,
+            sort_keys: true,
+            indent: None,
+        };
+        let out_compact =
+            convert_data_with_options(input, Format::Json, Format::Json, &compact_sorted).unwrap();
+        assert_eq!(
+            out_compact,
+            "{\"a\":{\"b\":2,\"d\":4},\"m\":[{\"x\":8,\"y\":9}],\"z\":1}\n"
+        );
+
+        // 2. JSON --indent 4 --sort-keys
+        let indent4_sorted = DataFormatOptions {
+            compact: false,
+            sort_keys: true,
+            indent: Some(4),
+        };
+        let out_indent4 =
+            convert_data_with_options(input, Format::Json, Format::Json, &indent4_sorted).unwrap();
+        let expected_indent4 = "\
+{
+    \"a\": {
+        \"b\": 2,
+        \"d\": 4
+    },
+    \"m\": [
+        {
+            \"x\": 8,
+            \"y\": 9
+        }
+    ],
+    \"z\": 1
+}
+";
+        assert_eq!(out_indent4, expected_indent4);
+
+        // 3. JSON --indent 1
+        let indent1 = DataFormatOptions {
+            compact: false,
+            sort_keys: false,
+            indent: Some(1),
+        };
+        let out_indent1 =
+            convert_data_with_options(r#"{"a":[1]}"#, Format::Json, Format::Json, &indent1)
+                .unwrap();
+        assert_eq!(out_indent1, "{\n \"a\": [\n  1\n ]\n}\n");
+
+        // 4. JSONL --sort-keys (recursive across every record)
+        let jsonl_in = "{\"z\":1,\"a\":{\"d\":4,\"b\":2}}\n{\"c\":3,\"a\":1}\n";
+        let sorted_only = DataFormatOptions {
+            compact: false,
+            sort_keys: true,
+            indent: None,
+        };
+        let jsonl_sorted =
+            convert_data_with_options(jsonl_in, Format::Jsonl, Format::Jsonl, &sorted_only)
+                .unwrap();
+        assert_eq!(
+            jsonl_sorted,
+            "{\"a\":{\"b\":2,\"d\":4},\"z\":1}\n{\"a\":1,\"c\":3}\n"
+        );
+
+        // 5. YAML --indent 4 --sort-keys & --indent 1 & --compact
+        let yaml_i4 =
+            convert_data_with_options(input, Format::Json, Format::Yaml, &indent4_sorted).unwrap();
+        assert_eq!(
+            yaml_i4,
+            "a:\n    b: 2\n    d: 4\nm:\n    - x: 8\n      y: 9\nz: 1\n"
+        );
+        assert_eq!(
+            parse_yaml(&yaml_i4).unwrap(),
+            parse_json(&out_indent4).unwrap()
+        );
+
+        let yaml_i1 =
+            convert_data_with_options(input, Format::Json, Format::Yaml, &indent1).unwrap();
+        assert_eq!(parse_yaml(&yaml_i1).unwrap(), parse_json(input).unwrap());
+
+        let yaml_compact =
+            convert_data_with_options(input, Format::Json, Format::Yaml, &compact_sorted).unwrap();
+        assert_eq!(yaml_compact, out_compact);
+        assert_eq!(
+            parse_yaml(&yaml_compact).unwrap(),
+            parse_json(&out_compact).unwrap()
+        );
+
+        // 6. TOML --sort-keys and --compact --sort-keys
+        // Note: TOML requires root scalar fields before `[table]` sections; keys are sorted within
+        // each section (root scalars, subtables, and nested keys).
+        let toml_input = r#"{"z":1,"c":3,"a":{"d":4,"b":2},"m":[{"y":9,"x":8}]}"#;
+        let toml_sorted =
+            convert_data_with_options(toml_input, Format::Json, Format::Toml, &sorted_only)
+                .unwrap();
+        assert_eq!(
+            toml_sorted,
+            "c = 3\nz = 1\n\n[a]\nb = 2\nd = 4\n\n[[m]]\nx = 8\ny = 9\n"
+        );
+        let mut parsed_toml = parse_toml(&toml_sorted).unwrap();
+        sort_value_keys(&mut parsed_toml);
+        let mut expected_toml_val = parse_json(toml_input).unwrap();
+        sort_value_keys(&mut expected_toml_val);
+        assert_eq!(parsed_toml, expected_toml_val);
+
+        let toml_compact =
+            convert_data_with_options(toml_input, Format::Json, Format::Toml, &compact_sorted)
+                .unwrap();
+        assert_eq!(toml_compact, "c=3\nz=1\n[a]\nb=2\nd=4\n[[m]]\nx=8\ny=9\n");
+        let mut parsed_toml_compact = parse_toml(&toml_compact).unwrap();
+        sort_value_keys(&mut parsed_toml_compact);
+        assert_eq!(parsed_toml_compact, expected_toml_val);
+
+        // 7. CSV/TSV --sort-keys sorts derived headers and nested JSON cell objects
+        let records = r#"[{"z":1,"a":{"d":4,"b":2}},{"m":3,"a":1}]"#;
+        let csv_sorted =
+            convert_data_with_options(records, Format::Json, Format::Csv, &sorted_only).unwrap();
+        assert_eq!(
+            csv_sorted,
+            "a,m,z\n\"{\"\"b\"\":2,\"\"d\"\":4}\",,1\n1,3,\n"
+        );
+        let tsv_sorted =
+            convert_data_with_options(records, Format::Json, Format::Tsv, &sorted_only).unwrap();
+        assert!(tsv_sorted.starts_with("a\tm\tz\n"));
+
+        // 8. Streaming parity for CSV->JSON, CSV->JSONL, JSONL->JSON, JSONL->JSONL under all options.
+        let csv_src = "z,a,m\n1,2,3\n4,5,6\n";
+        let all_opts = [
+            DataFormatOptions::default(),
+            compact_sorted,
+            indent4_sorted,
+            indent1,
+            sorted_only,
+        ];
+        for opts in all_opts {
+            let parsed_csv = parse_delimited(csv_src, ',').unwrap();
+            assert_eq!(
+                convert_data_with_options(csv_src, Format::Csv, Format::Json, &opts).unwrap(),
+                emit_json_with_options(&parsed_csv, &opts),
+                "CSV->JSON streaming parity failed for {opts:?}"
+            );
+            assert_eq!(
+                convert_data_with_options(csv_src, Format::Csv, Format::Jsonl, &opts).unwrap(),
+                emit_jsonl_with_options(&parsed_csv, &opts),
+                "CSV->JSONL streaming parity failed for {opts:?}"
+            );
+
+            let parsed_jsonl = parse_jsonl(jsonl_in).unwrap();
+            assert_eq!(
+                convert_data_with_options(jsonl_in, Format::Jsonl, Format::Json, &opts).unwrap(),
+                emit_json_with_options(&parsed_jsonl, &opts),
+                "JSONL->JSON streaming parity failed for {opts:?}"
+            );
+            assert_eq!(
+                convert_data_with_options(jsonl_in, Format::Jsonl, Format::Jsonl, &opts).unwrap(),
+                emit_jsonl_with_options(&parsed_jsonl, &opts),
+                "JSONL->JSONL streaming parity failed for {opts:?}"
+            );
+
+            let mut writer_buf = Vec::new();
+            convert_data_to_writer_with_options(
+                jsonl_in.to_string(),
+                Format::Jsonl,
+                Format::Json,
+                &opts,
+                &mut writer_buf,
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(writer_buf).unwrap(),
+                emit_json_with_options(&parsed_jsonl, &opts)
+            );
+        }
     }
 }
