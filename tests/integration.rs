@@ -2198,3 +2198,297 @@ fn cli_info_extended_images_exif_audio_and_pdf() {
         "human output missing PDF info:\n{human_text}"
     );
 }
+
+#[test]
+fn cli_walk_exclude_nested_out_dir_summary_manifest_and_man() {
+    let dir = TempWorkDir::new("cli_walk_manifest_man");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Nested `--out-dir` non-re-ingestion regression test (`convto to -r`).
+    let assets = dir.path().join("assets");
+    let sub = assets.join("sub");
+    let nested_out = assets.join("out");
+    let build_dir = assets.join("build");
+    let cache_dir = sub.join("cache");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    fs::write(assets.join("one.json"), "{\"id\":1,\"name\":\"alpha\"}\n").unwrap();
+    fs::write(sub.join("two.json"), "{\"id\":2,\"name\":\"beta\"}\n").unwrap();
+    fs::write(assets.join("draft.tmp.json"), "{\"skip\":true}\n").unwrap();
+    fs::write(build_dir.join("gen.json"), "{\"skip\":true}\n").unwrap();
+    fs::write(cache_dir.join("cached.json"), "{\"skip\":true}\n").unwrap();
+
+    // First run writes YAML outputs into `assets/out` (nested inside `assets`).
+    let run1 = Command::new(bin)
+        .args([
+            "to",
+            "-r",
+            "--exclude",
+            "*.tmp.json",
+            "--exclude=build/**",
+            "--exclude=**/cache/**",
+            "--summary",
+            "--out-dir",
+        ])
+        .arg(&nested_out)
+        .arg("yaml")
+        .arg(&assets)
+        .output()
+        .unwrap();
+    assert!(
+        run1.status.success(),
+        "run1 stderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let run1_stdout = String::from_utf8(run1.stdout).unwrap();
+    assert!(
+        run1_stdout.contains("Summary (convert):"),
+        "expected human summary:\n{run1_stdout}"
+    );
+    assert!(
+        run1_stdout.contains("2 files (2 converted)"),
+        "expected 2 files converted:\n{run1_stdout}"
+    );
+    assert!(nested_out.join("one.yaml").exists());
+    assert!(nested_out.join("sub").join("two.yaml").exists());
+    assert!(!nested_out.join("draft.tmp.yaml").exists());
+    assert!(!nested_out.join("build").exists());
+    assert!(!nested_out.join("sub").join("cache").exists());
+
+    // Second run converts `assets` -> `toml` into the SAME nested `assets/out` with a manifest
+    // also inside `assets`. Because `assets/out` contains `.yaml` files (valid TOML inputs) and
+    // `assets/manifest.json` will be written inside `assets`, neither must ever be re-ingested!
+    let manifest_path = assets.join("manifest.json");
+    let run2 = Command::new(bin)
+        .args([
+            "to",
+            "-r",
+            "--exclude=*.tmp.json",
+            "--exclude=build/**",
+            "--exclude=**/cache/**",
+            "--json",
+            "--summary",
+            "--manifest",
+        ])
+        .arg(&manifest_path)
+        .arg("--out-dir")
+        .arg(&nested_out)
+        .arg("toml")
+        .arg(&assets)
+        .output()
+        .unwrap();
+    assert!(
+        run2.status.success(),
+        "run2 stderr: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert!(
+        !nested_out.join("out").exists(),
+        "nested --out-dir must never be re-ingested"
+    );
+    assert!(nested_out.join("one.toml").exists());
+    assert!(nested_out.join("sub").join("two.toml").exists());
+
+    // Verify `--json --summary` emits valid NDJSON ending with a summary record.
+    let run2_stdout = String::from_utf8(run2.stdout).unwrap();
+    let ndjson_lines: Vec<&str> = run2_stdout.lines().collect();
+    assert_eq!(
+        ndjson_lines.len(),
+        3,
+        "expected 2 records + 1 summary:\n{run2_stdout}"
+    );
+    let summary_obj = match convto::data::parse_json(ndjson_lines[2]).unwrap() {
+        convto::data::Value::Object(entries) => entries,
+        other => panic!("expected summary object, got {other:?}"),
+    };
+    assert!(summary_obj
+        .iter()
+        .any(|(k, v)| k == "status" && *v == convto::data::Value::Str("summary".into())));
+    assert!(summary_obj
+        .iter()
+        .any(|(k, v)| k == "total" && *v == convto::data::Value::Int(2)));
+    assert!(summary_obj
+        .iter()
+        .any(|(k, v)| k == "succeeded" && *v == convto::data::Value::Int(2)));
+
+    // Run a third time with `--overwrite` while `manifest.json` ALREADY exists inside `assets`
+    // to prove both atomic manifest overwrite and nested manifest exclusion.
+    let run3 = Command::new(bin)
+        .args([
+            "to",
+            "-r",
+            "--overwrite",
+            "--exclude=*.tmp.json",
+            "--exclude=build/**",
+            "--exclude=**/cache/**",
+            "--manifest",
+        ])
+        .arg(&manifest_path)
+        .arg("--out-dir")
+        .arg(&nested_out)
+        .arg("toml")
+        .arg(&assets)
+        .output()
+        .unwrap();
+    assert!(
+        run3.status.success(),
+        "run3 stderr: {}",
+        String::from_utf8_lossy(&run3.stderr)
+    );
+    assert!(
+        !nested_out.join("manifest.toml").exists(),
+        "nested --manifest file must not be ingested as input"
+    );
+
+    // Verify manifest JSON structure and entries deterministically.
+    let manifest_text = fs::read_to_string(&manifest_path).unwrap();
+    let manifest_val = convto::data::parse_json(&manifest_text).unwrap();
+    let convto::data::Value::Object(top) = manifest_val else {
+        panic!("expected manifest object");
+    };
+    assert!(top
+        .iter()
+        .any(|(k, v)| k == "version" && *v == convto::data::Value::Int(1)));
+    assert!(top
+        .iter()
+        .any(|(k, v)| k == "operation" && *v == convto::data::Value::Str("convert".into())));
+    let entries_val = top
+        .iter()
+        .find(|(k, _)| k == "entries")
+        .map(|(_, v)| v)
+        .unwrap();
+    let convto::data::Value::Array(entries) = entries_val else {
+        panic!("expected entries array");
+    };
+    assert_eq!(entries.len(), 2, "manifest:\n{manifest_text}");
+    for entry in entries {
+        let convto::data::Value::Object(fields) = entry else {
+            panic!("expected entry object");
+        };
+        assert!(fields
+            .iter()
+            .any(|(k, v)| k == "status" && *v == convto::data::Value::Str("converted".into())));
+        assert!(fields
+            .iter()
+            .any(|(k, v)| k == "source_format" && *v == convto::data::Value::Str("json".into())));
+        assert!(fields
+            .iter()
+            .any(|(k, v)| k == "target_format" && *v == convto::data::Value::Str("toml".into())));
+        assert!(fields
+            .iter()
+            .any(|(k, v)| k == "error" && *v == convto::data::Value::Null));
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| k == "input_bytes"
+                    && matches!(v, convto::data::Value::Int(n) if *n > 0))
+        );
+        assert!(fields.iter().any(
+            |(k, v)| k == "output_bytes" && matches!(v, convto::data::Value::Int(n) if *n > 0)
+        ));
+    }
+
+    // 2. Nested `--out-dir` skip on `convto shrink -r --dry-run` + `--manifest`.
+    let imgs = dir.path().join("imgs");
+    let imgs_out = imgs.join("shrunk");
+    fs::create_dir_all(&imgs_out).unwrap();
+    let tiny_png = b"\x89PNG\r\n\x1a\n1234567890";
+    fs::write(imgs.join("hero.png"), tiny_png).unwrap();
+    fs::write(imgs_out.join("hero-shrunk.png"), tiny_png).unwrap();
+    let shrink_manifest = dir.path().join("shrink_manifest.json");
+    let shrink_dry = Command::new(bin)
+        .args(["shrink", "-r", "--dry-run", "--summary", "--manifest"])
+        .arg(&shrink_manifest)
+        .arg("--out-dir")
+        .arg(&imgs_out)
+        .arg(&imgs)
+        .output()
+        .unwrap();
+    assert!(
+        shrink_dry.status.success(),
+        "shrink dry stderr: {}",
+        String::from_utf8_lossy(&shrink_dry.stderr)
+    );
+    let sm_text = fs::read_to_string(&shrink_manifest).unwrap();
+    let convto::data::Value::Object(sm_top) = convto::data::parse_json(&sm_text).unwrap() else {
+        panic!("expected shrink manifest object");
+    };
+    let convto::data::Value::Array(sm_entries) = sm_top
+        .iter()
+        .find(|(k, _)| k == "entries")
+        .map(|(_, v)| v)
+        .unwrap()
+    else {
+        panic!("expected entries array");
+    };
+    assert_eq!(
+        sm_entries.len(),
+        1,
+        "shrink -r must skip nested --out-dir; got:\n{sm_text}"
+    );
+
+    // 3. `convto info -r --exclude` honors recursive glob exclusions cleanly.
+    let info_walk = Command::new(bin)
+        .args([
+            "info",
+            "-r",
+            "--json",
+            "--ext=json",
+            "--exclude=*.tmp.json",
+            "--exclude=build/**",
+            "--exclude=**/cache/**",
+            "--exclude=manifest.json",
+        ])
+        .arg(&assets)
+        .output()
+        .unwrap();
+    assert!(info_walk.status.success());
+    let info_stdout = String::from_utf8(info_walk.stdout).unwrap();
+    assert_eq!(
+        info_stdout.lines().count(),
+        2,
+        "expected 2 info lines:\n{info_stdout}"
+    );
+
+    // 4. `convto man` generates valid Unix roff man(1) page; extra args exit 2.
+    let man_out = Command::new(bin).arg("man").output().unwrap();
+    assert!(
+        man_out.status.success(),
+        "man stderr: {}",
+        String::from_utf8_lossy(&man_out.stderr)
+    );
+    let roff = String::from_utf8(man_out.stdout).unwrap();
+    assert!(roff.starts_with(".TH CONVTO 1 "));
+    assert!(roff.contains(".SH NAME"));
+    assert!(roff.contains(".SH SYNOPSIS"));
+    assert!(roff.contains(".SH SUBCOMMANDS"));
+    assert!(roff.contains(".SH OPTIONS"));
+    assert!(roff.contains(".SH SHRINK PROFILES"));
+    assert!(roff.contains(".SH EXIT STATUS"));
+    assert!(roff.contains("\\-\\-exclude"));
+    assert!(roff.contains("\\-\\-summary"));
+    assert!(roff.contains("\\-\\-manifest"));
+    assert!(!roff.contains('\u{2014}'));
+
+    let bad_man = Command::new(bin).args(["man", "extra"]).output().unwrap();
+    assert_eq!(bad_man.status.code(), Some(2));
+
+    // 5. Shell completions expose `man`, `--exclude`, `--summary`, and `--manifest`.
+    for (shell, expected) in [
+        ("bash", ["man", "--exclude", "--summary", "--manifest"]),
+        ("zsh", ["man", "--exclude", "--summary", "--manifest"]),
+        ("fish", ["man", "-l exclude", "-l summary", "-l manifest"]),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}

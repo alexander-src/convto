@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use convto::batch::{
+    format_manifest_json, json_quote, write_manifest_atomic, BatchSummary, ManifestEntry,
+};
 use convto::completions::{generate_completions, Shell};
 use convto::convert::{
     convert_file_with_reservations, parse_audio_bitrate, parse_fps, parse_max_dim, ConvertOptions,
@@ -20,11 +23,15 @@ use convto::detect::Backends;
 use convto::format::{detect_format, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{inspect_file, FileInfo};
+use convto::manpage::generate_manpage;
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
 };
-use convto::walk::{item_out_dir, parse_ext_filter, walk_inputs, InputItem};
+use convto::walk::{
+    item_out_dir, parse_exclude_pattern, parse_ext_filter, walk_inputs_with_options, InputItem,
+    WalkOptions,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_JOBS: usize = 128;
@@ -40,6 +47,7 @@ enum HelpTopic {
     Formats,
     Doctor,
     Completions,
+    Man,
 }
 
 #[derive(Debug)]
@@ -58,11 +66,15 @@ enum CliAction {
     },
     Info {
         files: Vec<String>,
+        recursive: bool,
+        ext_filter: Vec<String>,
+        excludes: Vec<String>,
         json_output: bool,
     },
     Completions {
         shell: Shell,
     },
+    Man,
     Install {
         desktop: DesktopTarget,
         all_menus: bool,
@@ -76,10 +88,13 @@ enum CliAction {
         opts: ShrinkOptions,
         recursive: bool,
         ext_filter: Vec<String>,
+        excludes: Vec<String>,
         launch_gui: bool,
         jobs: Option<usize>,
         notify: bool,
         json_output: bool,
+        summary: bool,
+        manifest: Option<PathBuf>,
     },
     Convert {
         target: String,
@@ -87,9 +102,12 @@ enum CliAction {
         opts: ConvertOptions,
         recursive: bool,
         ext_filter: Vec<String>,
+        excludes: Vec<String>,
         jobs: Option<usize>,
         notify: bool,
         json_output: bool,
+        summary: bool,
+        manifest: Option<PathBuf>,
     },
 }
 
@@ -111,17 +129,19 @@ USAGE:\n\
   convto formats\n\
   convto doctor\n\
   convto completions <bash|zsh|fish>\n\
+  convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|info|targets|formats|doctor|install|completions]\n\
+  convto help [convert|shrink|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
   -f, --overwrite        Overwrite existing destination files instead of adding (1), (2)\n\
       --force            Re-encode even when input is already in the target format\n\
-  -o, --out-dir <dir>    Write converted files into <dir>\n\
+  -o, --out-dir <dir>    Write converted files into <dir> (auto-skipped if nested in input)\n\
   -r, --recursive        Recursively process directory inputs (skips directory symlinks)\n\
       --ext <exts>       Filter files by extension (comma-separated or repeatable, e.g. jpg,png)\n\
+      --exclude <glob>   Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
   -q, --quality <1-100>  Quality preset for lossy image formats (jpg, webp, avif, jxl)\n\
       --resize <px>      Cap longest image/video dimension or GIF width (>= 32; alias --max-dim)\n\
       --fps <rate>       Set target frame rate for video/GIF conversions (0.1..=240)\n\
@@ -131,6 +151,8 @@ CONVERT OPTIONS:\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
       --delete-source    Delete source file after a successful conversion\n\
       --dry-run          Show planned operations without modifying files\n\
+      --summary          Print aggregate batch summary (counts, bytes, net savings %)\n\
+      --manifest <file>  Atomically write deterministic JSON manifest for the batch\n\
       --json             Print machine-readable JSON output (convert, shrink, info, targets, formats, doctor)\n\
 \n\
 SHRINK OPTIONS:\n\
@@ -166,9 +188,10 @@ EXAMPLES:\n\
   convto [OPTIONS] to <target> [--] <file>...\n\
 \n\
 OPTIONS:\n\
-  -o, --out-dir <dir>    Write converted files into <dir>\n\
+  -o, --out-dir <dir>    Write converted files into <dir> (auto-skipped if nested in input)\n\
   -r, --recursive        Recursively process directories (preserves subdirs under --out-dir)\n\
       --ext <exts>       Filter files by extension (comma-separated or repeatable)\n\
+      --exclude <glob>   Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
   -q, --quality <1-100>  Lossy image quality (jpg, webp, avif, jxl)\n\
       --resize <px>      Cap longest image/video dimension or GIF width (>= 32; alias --max-dim)\n\
       --fps <rate>       Set target frame rate for video/GIF conversions (0.1..=240)\n\
@@ -180,6 +203,8 @@ OPTIONS:\n\
       --force            Re-encode even when input is already in the target format\n\
       --delete-source    Delete source file after a successful conversion\n\
       --dry-run          Preview planned conversions without modifying files\n\
+      --summary          Print aggregate batch summary (counts, bytes, net savings %)\n\
+      --manifest <file>  Atomically write deterministic JSON batch manifest\n\
       --json             Print newline-delimited JSON status records\n\
   -n, --notify           Send desktop notification on completion"
         ),
@@ -204,24 +229,27 @@ OTHER OPTIONS:\n\
       --no-two-pass      Use single-pass video bitrate encoding\n\
       --keep-metadata    Keep metadata instead of stripping\n\
       --in-place         Atomically replace the original file\n\
-  -o, --out-dir <dir>    Write shrunk files into <dir>\n\
+  -o, --out-dir <dir>    Write shrunk files into <dir> (auto-skipped if nested in input)\n\
   -r, --recursive        Recursively process directories (preserves subdirs under --out-dir)\n\
       --ext <exts>       Filter files by extension (comma-separated or repeatable)\n\
+      --exclude <glob>   Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
   -f, --overwrite        Overwrite existing destination files\n\
       --force            Keep output even if not smaller than input\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
       --dry-run          Preview planned shrink without modifying files\n\
+      --summary          Print aggregate batch summary (counts, bytes, net savings %)\n\
+      --manifest <file>  Atomically write deterministic JSON batch manifest\n\
       --gui              Launch interactive Shrink & Optimize dialog\n\
       --json             Print newline-delimited JSON status records"
         ),
         HelpTopic::Info => println!(
             "USAGE:\n\
-  convto info [--json] [--] <file>...\n\
-  convto probe [--json] [--] <file>...\n\
+  convto info [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
+  convto probe [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
 \n\
 Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
-image dimensions, media duration/bitrate/audio (when ffprobe is installed),\n\
-shrinkability, and valid conversion targets."
+image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF headers,\n\
+media duration/bitrate/audio, shrinkability, and valid conversion targets."
         ),
         HelpTopic::Install => println!(
             "USAGE:\n\
@@ -257,6 +285,15 @@ EXAMPLES:\n\
   eval \"$(convto completions zsh)\"\n\
   convto completions fish | source"
         ),
+        HelpTopic::Man => println!(
+            "USAGE:\n\
+  convto man\n\
+\n\
+Print a Unix man(1) roff manual page to stdout.\n\
+\n\
+EXAMPLE:\n\
+  convto man | man -l -"
+        ),
     }
 }
 
@@ -270,6 +307,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "formats" => Some(HelpTopic::Formats),
         "doctor" => Some(HelpTopic::Doctor),
         "completions" | "completion" => Some(HelpTopic::Completions),
+        "man" | "manpage" => Some(HelpTopic::Man),
         _ => None,
     }
 }
@@ -329,6 +367,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut metadata_mode: Option<(bool, &'static str)> = None;
     let mut recursive = false;
     let mut ext_filter: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut summary = false;
+    let mut manifest: Option<PathBuf> = None;
     let mut launch_gui = false;
     let mut json_output = false;
     let mut jobs: Option<usize> = None;
@@ -445,6 +486,23 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 reject_bool_value(flag, inline_val)?;
                 json_output = true;
             }
+            "--summary" => {
+                reject_bool_value(flag, inline_val)?;
+                summary = true;
+            }
+            "--manifest" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--manifest",
+                    "--manifest requires an output file path",
+                )?;
+                if v.trim().is_empty() {
+                    return Err("--manifest requires a non-empty file path".to_string());
+                }
+                manifest = Some(PathBuf::from(v));
+            }
             "-r" | "--recursive" => {
                 reject_bool_value(flag, inline_val)?;
                 recursive = true;
@@ -461,6 +519,19 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     if !ext_filter.contains(&ext) {
                         ext_filter.push(ext);
                     }
+                }
+            }
+            "--exclude" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--exclude",
+                    "--exclude requires a glob pattern (e.g. '*.tmp', 'build/**')",
+                )?;
+                let pat = parse_exclude_pattern(v)?;
+                if !excludes.contains(&pat) {
+                    excludes.push(pat);
                 }
             }
             "-o" | "--out-dir" => {
@@ -720,7 +791,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, info, targets, formats, doctor, install, completions)"
+                    "unknown help topic '{t}' (try: convert, shrink, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -740,7 +811,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             if files.is_empty() {
                 return Err("'convto info' requires at least one file".to_string());
             }
-            Ok(CliAction::Info { files, json_output })
+            Ok(CliAction::Info {
+                files,
+                recursive,
+                ext_filter,
+                excludes,
+                json_output,
+            })
         }
         "completions" => {
             let Some(raw) = positional.get(1) else {
@@ -760,6 +837,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 ));
             };
             Ok(CliAction::Completions { shell })
+        }
+        "man" => {
+            if positional.len() > 1 {
+                return Err("'convto man' takes no positional arguments".to_string());
+            }
+            Ok(CliAction::Man)
         }
         "install" => Ok(CliAction::Install {
             desktop,
@@ -785,10 +868,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 opts: shrink_opts,
                 recursive,
                 ext_filter,
+                excludes,
                 launch_gui,
                 jobs,
                 notify,
                 json_output,
+                summary,
+                manifest,
             })
         }
         "to" | "convert" => {
@@ -804,9 +890,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 opts,
                 recursive,
                 ext_filter,
+                excludes,
                 jobs,
                 notify,
                 json_output,
+                summary,
+                manifest,
             })
         }
         first => {
@@ -821,9 +910,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 opts,
                 recursive,
                 ext_filter,
+                excludes,
                 jobs,
                 notify,
                 json_output,
+                summary,
+                manifest,
             })
         }
     }
@@ -863,12 +955,29 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Targets { path, json_output } => cmd_targets(&path, json_output),
-        CliAction::Info { files, json_output } => {
+        CliAction::Info {
+            files,
+            recursive,
+            ext_filter,
+            excludes,
+            json_output,
+        } => {
             let backends = Backends::probe();
-            cmd_info(&files, &backends, json_output)
+            cmd_info(
+                &files,
+                recursive,
+                &ext_filter,
+                &excludes,
+                &backends,
+                json_output,
+            )
         }
         CliAction::Completions { shell } => {
             cmd_completions(shell);
+            ExitCode::SUCCESS
+        }
+        CliAction::Man => {
+            print!("{}", generate_manpage(VERSION));
             ExitCode::SUCCESS
         }
         CliAction::Install {
@@ -888,14 +997,26 @@ fn main() -> ExitCode {
             opts,
             recursive,
             ext_filter,
+            excludes,
             launch_gui,
             jobs,
             notify,
             json_output,
+            summary,
+            manifest,
         } => {
             let backends = Backends::probe();
             if launch_gui {
-                let items = match walk_inputs(&files, recursive, &ext_filter) {
+                let items = match walk_inputs_with_options(
+                    &files,
+                    &WalkOptions {
+                        recursive,
+                        ext_filter: &ext_filter,
+                        excludes: &excludes,
+                        exclude_dir: opts.out_dir.as_deref(),
+                        exclude_file: manifest.as_deref(),
+                    },
+                ) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -924,9 +1045,12 @@ fn main() -> ExitCode {
                 let batch = BatchConfig {
                     recursive,
                     ext_filter: &ext_filter,
+                    excludes: &excludes,
                     jobs,
                     notify,
                     json_output,
+                    summary,
+                    manifest: manifest.as_deref(),
                 };
                 cmd_shrink(&files, &backends, &opts, &batch)
             }
@@ -937,17 +1061,23 @@ fn main() -> ExitCode {
             opts,
             recursive,
             ext_filter,
+            excludes,
             jobs,
             notify,
             json_output,
+            summary,
+            manifest,
         } => {
             let backends = Backends::probe();
             let batch = BatchConfig {
                 recursive,
                 ext_filter: &ext_filter,
+                excludes: &excludes,
                 jobs,
                 notify,
                 json_output,
+                summary,
+                manifest: manifest.as_deref(),
             };
             cmd_convert(&target, &files, &backends, &opts, &batch)
         }
@@ -1083,10 +1213,49 @@ fn format_info_json(info: &FileInfo) -> String {
     )
 }
 
-fn cmd_info(files: &[String], backends: &Backends, json_output: bool) -> ExitCode {
+fn cmd_info(
+    files: &[String],
+    recursive: bool,
+    ext_filter: &[String],
+    excludes: &[String],
+    backends: &Backends,
+    json_output: bool,
+) -> ExitCode {
+    let resolved_paths: Vec<PathBuf> =
+        if recursive || !ext_filter.is_empty() || !excludes.is_empty() {
+            match walk_inputs_with_options(
+                files,
+                &WalkOptions {
+                    recursive,
+                    ext_filter,
+                    excludes,
+                    exclude_dir: None,
+                    exclude_file: None,
+                },
+            ) {
+                Ok(items) => items.into_iter().map(|it| it.path).collect(),
+                Err(msg) => {
+                    if json_output {
+                        println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&msg));
+                    } else {
+                        eprintln!("error: {msg}");
+                    }
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            files.iter().map(PathBuf::from).collect()
+        };
+
+    if resolved_paths.is_empty() {
+        if !json_output {
+            println!("No matching files found.");
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let mut had_error = false;
-    for (idx, raw) in files.iter().enumerate() {
-        let path = Path::new(raw);
+    for (idx, path) in resolved_paths.iter().enumerate() {
         match inspect_file(path, backends) {
             Ok(info) => {
                 if json_output {
@@ -1439,9 +1608,34 @@ fn cmd_uninstall(desktop: DesktopTarget, backends: &Backends) -> ExitCode {
 struct BatchConfig<'a> {
     recursive: bool,
     ext_filter: &'a [String],
+    excludes: &'a [String],
     jobs: Option<usize>,
     notify: bool,
     json_output: bool,
+    summary: bool,
+    manifest: Option<&'a Path>,
+}
+
+fn finalize_batch_report(
+    summary: &BatchSummary,
+    entries: &[ManifestEntry],
+    batch: &BatchConfig<'_>,
+    printed_item_lines: bool,
+) -> Result<(), String> {
+    if batch.summary {
+        if batch.json_output {
+            println!("{}", summary.format_json_line());
+        } else if printed_item_lines {
+            println!("\n{}", summary.format_human());
+        } else {
+            println!("{}", summary.format_human());
+        }
+    }
+    if let Some(manifest_path) = batch.manifest {
+        let manifest_json = format_manifest_json(VERSION, summary, entries);
+        write_manifest_atomic(manifest_path, &manifest_json)?;
+    }
+    Ok(())
 }
 
 fn cmd_shrink(
@@ -1451,7 +1645,16 @@ fn cmd_shrink(
     batch: &BatchConfig<'_>,
 ) -> ExitCode {
     let start = Instant::now();
-    let raw_items = match walk_inputs(files, batch.recursive, batch.ext_filter) {
+    let raw_items = match walk_inputs_with_options(
+        files,
+        &WalkOptions {
+            recursive: batch.recursive,
+            ext_filter: batch.ext_filter,
+            excludes: batch.excludes,
+            exclude_dir: opts.out_dir.as_deref(),
+            exclude_file: batch.manifest,
+        },
+    ) {
         Ok(items) => items,
         Err(msg) => {
             if batch.json_output {
@@ -1481,8 +1684,17 @@ fn cmd_shrink(
         })
         .collect();
     if items.is_empty() {
-        if !batch.json_output {
+        let summary = BatchSummary::new("shrink");
+        if !batch.json_output && !batch.summary {
             println!("No matching files found.");
+        }
+        if let Err(e) = finalize_batch_report(&summary, &[], batch, false) {
+            if batch.json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::from(1);
         }
         return ExitCode::SUCCESS;
     }
@@ -1497,24 +1709,27 @@ fn cmd_shrink(
         .clamp(1, items.len().max(1));
 
     let reserved = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
-    let results: Vec<(PathBuf, Result<ShrinkOutcome, String>)> = if worker_count == 1
-        || items.len() == 1
-    {
+    type ShrinkJobResult = (
+        PathBuf,
+        Option<Format>,
+        Option<u64>,
+        Result<ShrinkOutcome, String>,
+    );
+    let results: Vec<ShrinkJobResult> = if worker_count == 1 || items.len() == 1 {
         items
             .into_iter()
             .map(|item| {
+                let src_fmt = detect_format(&item.path);
+                let in_bytes = std::fs::metadata(&item.path).map(|m| m.len()).ok();
                 let mut item_opts = opts.clone();
                 item_opts.out_dir = item_out_dir(opts.out_dir.as_deref(), item.rel_dir.as_deref());
                 let res =
                     shrink_file_with_reservations(&item.path, backends, &item_opts, &reserved);
-                (item.path, res)
+                (item.path, src_fmt, in_bytes, res)
             })
             .collect()
     } else {
-        let queue = Arc::new(Mutex::new((
-            0usize,
-            Vec::<(usize, PathBuf, Result<ShrinkOutcome, String>)>::new(),
-        )));
+        let queue = Arc::new(Mutex::new((0usize, Vec::<(usize, ShrinkJobResult)>::new())));
         let items_arc = Arc::new(items);
         let backends_arc = Arc::new(backends.clone());
         let opts_arc = Arc::new(opts.clone());
@@ -1537,31 +1752,37 @@ fn cmd_shrink(
                     idx
                 };
                 let item = &its[next_idx];
+                let src_fmt = detect_format(&item.path);
+                let in_bytes = std::fs::metadata(&item.path).map(|m| m.len()).ok();
                 let mut item_opts = (*os).clone();
                 item_opts.out_dir = item_out_dir(os.out_dir.as_deref(), item.rel_dir.as_deref());
                 let res = shrink_file_with_reservations(&item.path, &bs, &item_opts, &res_map);
-                q.lock().unwrap().1.push((next_idx, item.path.clone(), res));
+                q.lock()
+                    .unwrap()
+                    .1
+                    .push((next_idx, (item.path.clone(), src_fmt, in_bytes, res)));
             }));
         }
         for h in handles {
             let _ = h.join();
         }
         let mut collected = std::mem::take(&mut queue.lock().unwrap().1);
-        collected.sort_by_key(|(idx, _, _)| *idx);
-        collected.into_iter().map(|(_, p, r)| (p, r)).collect()
+        collected.sort_by_key(|(idx, _)| *idx);
+        collected.into_iter().map(|(_, r)| r).collect()
     };
 
     let json_output = batch.json_output;
     let notify = batch.notify;
 
-    let mut shrunk_count = 0usize;
-    let mut optimal_count = 0usize;
-    let mut total_before = 0u64;
-    let mut total_after = 0u64;
+    let mut summary = BatchSummary::new("shrink");
+    let mut manifest_entries = Vec::with_capacity(results.len());
     let mut errors = Vec::new();
     let mut last_single = None;
 
-    for (src_path, res) in results {
+    for (src_path, src_fmt, in_bytes, res) in results {
+        let target_fmt_name = opts.target_format.or(src_fmt).map(|f| f.ext().to_string());
+        let src_fmt_name = src_fmt.map(|f| f.ext().to_string());
+
         match res {
             Ok(ShrinkOutcome::Shrunk {
                 source,
@@ -1570,9 +1791,10 @@ fn cmd_shrink(
                 final_bytes,
                 detail,
             }) => {
-                shrunk_count += 1;
-                total_before += original_bytes;
-                total_after += final_bytes;
+                summary.total += 1;
+                summary.succeeded += 1;
+                summary.input_bytes += original_bytes;
+                summary.output_bytes += final_bytes;
                 let saved = savings_percent(original_bytes, final_bytes);
                 if json_output {
                     println!(
@@ -1600,13 +1822,26 @@ fn cmd_shrink(
                     format_bytes(original_bytes),
                     format_bytes(final_bytes)
                 ));
+                manifest_entries.push(ManifestEntry {
+                    source,
+                    destination: Some(output.clone()),
+                    destinations: vec![output],
+                    source_format: src_fmt_name,
+                    target_format: target_fmt_name,
+                    input_bytes: Some(original_bytes),
+                    output_bytes: Some(final_bytes),
+                    status: "shrunk".to_string(),
+                    backend: Some(detail),
+                    error: None,
+                });
             }
             Ok(ShrinkOutcome::AlreadyOptimal {
                 source,
                 original_bytes,
                 reason,
             }) => {
-                optimal_count += 1;
+                summary.total += 1;
+                summary.skipped += 1;
                 if json_output {
                     println!(
                         "{{\"status\":\"optimal\",\"source\":{},\"original_bytes\":{original_bytes},\"reason\":{}}}",
@@ -1616,6 +1851,18 @@ fn cmd_shrink(
                 } else {
                     println!("skipped {} ({reason})", source.display());
                 }
+                manifest_entries.push(ManifestEntry {
+                    source,
+                    destination: None,
+                    destinations: Vec::new(),
+                    source_format: src_fmt_name,
+                    target_format: target_fmt_name,
+                    input_bytes: Some(original_bytes),
+                    output_bytes: None,
+                    status: "optimal".to_string(),
+                    backend: None,
+                    error: None,
+                });
             }
             Ok(ShrinkOutcome::DryRun {
                 source,
@@ -1623,6 +1870,9 @@ fn cmd_shrink(
                 original_bytes,
                 detail,
             }) => {
+                summary.total += 1;
+                summary.dry_run += 1;
+                summary.input_bytes += original_bytes;
                 if json_output {
                     println!(
                         "{{\"status\":\"dry_run\",\"source\":{},\"destination\":{},\"original_bytes\":{original_bytes},\"detail\":{}}}",
@@ -1638,31 +1888,72 @@ fn cmd_shrink(
                         destination.display()
                     );
                 }
+                manifest_entries.push(ManifestEntry {
+                    source,
+                    destination: Some(destination.clone()),
+                    destinations: vec![destination],
+                    source_format: src_fmt_name,
+                    target_format: target_fmt_name,
+                    input_bytes: Some(original_bytes),
+                    output_bytes: None,
+                    status: "dry_run".to_string(),
+                    backend: Some(detail),
+                    error: None,
+                });
             }
             Err(e) => {
+                summary.total += 1;
+                summary.failed += 1;
                 if json_output {
                     println!("{}", format_shrink_error_json(&src_path, &e));
                 } else {
                     eprintln!("error: {e}");
                 }
+                manifest_entries.push(ManifestEntry {
+                    source: src_path,
+                    destination: None,
+                    destinations: Vec::new(),
+                    source_format: src_fmt_name,
+                    target_format: target_fmt_name,
+                    input_bytes: in_bytes,
+                    output_bytes: None,
+                    status: "error".to_string(),
+                    backend: None,
+                    error: Some(e.clone()),
+                });
                 errors.push(e);
             }
         }
     }
 
+    if let Err(e) = finalize_batch_report(
+        &summary,
+        &manifest_entries,
+        batch,
+        !manifest_entries.is_empty(),
+    ) {
+        if json_output {
+            println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+        } else {
+            eprintln!("error: {e}");
+        }
+        errors.push(e);
+    }
+
     if notify && !opts.dry_run {
         let elapsed = start.elapsed().as_secs_f32();
         if errors.is_empty() {
-            let body = if shrunk_count == 1 && optimal_count == 0 {
+            let body = if summary.succeeded == 1 && summary.skipped == 0 {
                 last_single.unwrap_or_else(|| format!("Shrunk 1 file ({elapsed:.1}s)"))
-            } else if shrunk_count == 0 && optimal_count > 0 {
-                format!("{optimal_count} file(s) already optimal")
+            } else if summary.succeeded == 0 && summary.skipped > 0 {
+                format!("{} file(s) already optimal", summary.skipped)
             } else {
-                let saved = savings_percent(total_before, total_after);
+                let saved = summary.saved_percent();
                 format!(
-                    "Shrunk {shrunk_count} file(s): {} -> {} (-{saved:.1}%, {elapsed:.1}s)",
-                    format_bytes(total_before),
-                    format_bytes(total_after)
+                    "Shrunk {} file(s): {} -> {} (-{saved:.1}%, {elapsed:.1}s)",
+                    summary.succeeded,
+                    format_bytes(summary.input_bytes),
+                    format_bytes(summary.output_bytes)
                 )
             };
             send_notification(backends, "convto shrink", &body, false);
@@ -1702,7 +1993,16 @@ fn cmd_convert(
     };
 
     let start = Instant::now();
-    let raw_items = match walk_inputs(files, batch.recursive, batch.ext_filter) {
+    let raw_items = match walk_inputs_with_options(
+        files,
+        &WalkOptions {
+            recursive: batch.recursive,
+            ext_filter: batch.ext_filter,
+            excludes: batch.excludes,
+            exclude_dir: opts.out_dir.as_deref(),
+            exclude_file: batch.manifest,
+        },
+    ) {
         Ok(items) => items,
         Err(msg) => {
             if json_output {
@@ -1729,8 +2029,17 @@ fn cmd_convert(
         })
         .collect();
     if items.is_empty() {
-        if !json_output {
+        let summary = BatchSummary::new("convert");
+        if !json_output && !batch.summary {
             println!("No matching files found.");
+        }
+        if let Err(e) = finalize_batch_report(&summary, &[], batch, false) {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::from(1);
         }
         return ExitCode::SUCCESS;
     }
@@ -1745,23 +2054,24 @@ fn cmd_convert(
         .clamp(1, items.len().max(1));
 
     let reserved = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
-    let results: Vec<(PathBuf, Result<Outcome, String>)> = if worker_count == 1 || items.len() == 1
-    {
+    type ConvertJobResult = (PathBuf, Option<u64>, Result<Outcome, String>);
+    let results: Vec<ConvertJobResult> = if worker_count == 1 || items.len() == 1 {
         items
             .into_iter()
             .map(|item| {
+                let in_bytes = std::fs::metadata(&item.path).map(|m| m.len()).ok();
                 let mut item_opts = opts.clone();
                 item_opts.out_dir = item_out_dir(opts.out_dir.as_deref(), item.rel_dir.as_deref());
                 let res = convert_file_with_reservations(
                     &item.path, target, backends, &item_opts, &reserved,
                 );
-                (item.path, res)
+                (item.path, in_bytes, res)
             })
             .collect()
     } else {
         let queue = Arc::new(Mutex::new((
             0usize,
-            Vec::<(usize, PathBuf, Result<Outcome, String>)>::new(),
+            Vec::<(usize, ConvertJobResult)>::new(),
         )));
         let items_arc = Arc::new(items);
         let backends_arc = Arc::new(backends.clone());
@@ -1785,35 +2095,48 @@ fn cmd_convert(
                     idx
                 };
                 let item = &its[next_idx];
+                let in_bytes = std::fs::metadata(&item.path).map(|m| m.len()).ok();
                 let mut item_opts = (*os).clone();
                 item_opts.out_dir = item_out_dir(os.out_dir.as_deref(), item.rel_dir.as_deref());
                 let res =
                     convert_file_with_reservations(&item.path, target, &bs, &item_opts, &res_map);
-                q.lock().unwrap().1.push((next_idx, item.path.clone(), res));
+                q.lock()
+                    .unwrap()
+                    .1
+                    .push((next_idx, (item.path.clone(), in_bytes, res)));
             }));
         }
         for h in handles {
             let _ = h.join();
         }
         let mut collected = std::mem::take(&mut queue.lock().unwrap().1);
-        collected.sort_by_key(|(idx, _, _)| *idx);
-        collected.into_iter().map(|(_, p, r)| (p, r)).collect()
+        collected.sort_by_key(|(idx, _)| *idx);
+        collected.into_iter().map(|(_, r)| r).collect()
     };
 
-    let mut converted_count = 0usize;
-    let mut skipped_count = 0usize;
+    let mut summary = BatchSummary::new("convert");
+    let mut manifest_entries = Vec::with_capacity(results.len());
     let mut errors: Vec<String> = Vec::new();
     let mut last_single_summary: Option<String> = None;
 
-    for (src_path, res) in results {
+    for (src_path, in_bytes, res) in results {
         match res {
             Ok(Outcome::Converted {
                 source,
+                source_format,
                 outputs,
                 backend,
-                ..
             }) => {
-                converted_count += 1;
+                let out_bytes: u64 = outputs
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                summary.total += 1;
+                summary.succeeded += 1;
+                if let Some(ib) = in_bytes {
+                    summary.input_bytes += ib;
+                    summary.output_bytes += out_bytes;
+                }
                 if json_output {
                     let outs: Vec<String> = outputs
                         .iter()
@@ -1854,6 +2177,18 @@ fn cmd_convert(
                     }
                     last_single_summary = Some(format!("{} files created", outputs.len()));
                 }
+                manifest_entries.push(ManifestEntry {
+                    source,
+                    destination: outputs.first().cloned(),
+                    destinations: outputs,
+                    source_format: Some(source_format.ext().to_string()),
+                    target_format: Some(target.ext().to_string()),
+                    input_bytes: in_bytes,
+                    output_bytes: Some(out_bytes),
+                    status: "converted".to_string(),
+                    backend: Some(backend),
+                    error: None,
+                });
             }
             Ok(Outcome::DryRun {
                 source,
@@ -1861,6 +2196,11 @@ fn cmd_convert(
                 destination,
                 backend,
             }) => {
+                summary.total += 1;
+                summary.dry_run += 1;
+                if let Some(ib) = in_bytes {
+                    summary.input_bytes += ib;
+                }
                 if json_output {
                     println!(
                         "{{\"status\":\"dry_run\",\"source\":{},\"source_format\":{},\"target\":{},\"destination\":{},\"backend\":{}}}",
@@ -1877,9 +2217,22 @@ fn cmd_convert(
                         destination.display()
                     );
                 }
+                manifest_entries.push(ManifestEntry {
+                    source,
+                    destination: Some(destination.clone()),
+                    destinations: vec![destination],
+                    source_format: Some(source_format.ext().to_string()),
+                    target_format: Some(target.ext().to_string()),
+                    input_bytes: in_bytes,
+                    output_bytes: None,
+                    status: "dry_run".to_string(),
+                    backend: Some(backend),
+                    error: None,
+                });
             }
             Ok(Outcome::Skipped { source, reason }) => {
-                skipped_count += 1;
+                summary.total += 1;
+                summary.skipped += 1;
                 if json_output {
                     println!(
                         "{{\"status\":\"skipped\",\"source\":{},\"reason\":{}}}",
@@ -1889,42 +2242,87 @@ fn cmd_convert(
                 } else {
                     println!("skipped {} ({reason})", source.display());
                 }
+                manifest_entries.push(ManifestEntry {
+                    source,
+                    destination: None,
+                    destinations: Vec::new(),
+                    source_format: Some(target.ext().to_string()),
+                    target_format: Some(target.ext().to_string()),
+                    input_bytes: in_bytes,
+                    output_bytes: None,
+                    status: "skipped".to_string(),
+                    backend: None,
+                    error: None,
+                });
             }
             Err(e) => {
+                summary.total += 1;
+                summary.failed += 1;
                 if json_output {
                     println!("{}", format_convert_error_json(&src_path, target, &e));
                 } else {
                     eprintln!("error: {e}");
                 }
+                manifest_entries.push(ManifestEntry {
+                    source: src_path,
+                    destination: None,
+                    destinations: Vec::new(),
+                    source_format: None,
+                    target_format: Some(target.ext().to_string()),
+                    input_bytes: in_bytes,
+                    output_bytes: None,
+                    status: "error".to_string(),
+                    backend: None,
+                    error: Some(e.clone()),
+                });
                 errors.push(e);
             }
         }
     }
 
+    if let Err(e) = finalize_batch_report(
+        &summary,
+        &manifest_entries,
+        batch,
+        !manifest_entries.is_empty(),
+    ) {
+        if json_output {
+            println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+        } else {
+            eprintln!("error: {e}");
+        }
+        errors.push(e);
+    }
+
     if notify && !opts.dry_run {
         let elapsed = start.elapsed().as_secs_f32();
         if errors.is_empty() {
-            let body = if converted_count == 1 && skipped_count == 0 {
+            let body = if summary.succeeded == 1 && summary.skipped == 0 {
                 if let Some(s) = last_single_summary {
                     format!("{s} ({elapsed:.1}s)")
                 } else {
                     format!("Converted 1 file to {target} ({elapsed:.1}s)")
                 }
-            } else if converted_count == 0 && skipped_count > 0 {
-                format!("Skipped {skipped_count} file(s) (already {target})")
-            } else if skipped_count > 0 {
+            } else if summary.succeeded == 0 && summary.skipped > 0 {
+                format!("Skipped {} file(s) (already {target})", summary.skipped)
+            } else if summary.skipped > 0 {
                 format!(
-                    "Converted {converted_count} file(s) to {target}, skipped {skipped_count} ({elapsed:.1}s)"
+                    "Converted {} file(s) to {target}, skipped {} ({elapsed:.1}s)",
+                    summary.succeeded, summary.skipped
                 )
             } else {
-                format!("Converted {converted_count} file(s) to {target} ({elapsed:.1}s)")
+                format!(
+                    "Converted {} file(s) to {target} ({elapsed:.1}s)",
+                    summary.succeeded
+                )
             };
             send_notification(backends, "convto", &body, false);
         } else {
             let first_err = &errors[0];
-            let body = if converted_count > 0 {
+            let body = if summary.succeeded > 0 {
                 format!(
-                    "Converted {converted_count}, {} failed: {first_err}",
+                    "Converted {}, {} failed: {first_err}",
+                    summary.succeeded,
                     errors.len()
                 )
             } else {
@@ -1956,24 +2354,6 @@ fn format_shrink_error_json(source: &Path, err: &str) -> String {
         json_quote(&source.display().to_string()),
         json_quote(err)
     )
-}
-
-fn json_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn send_notification(backends: &Backends, title: &str, body: &str, critical: bool) {
@@ -2452,14 +2832,20 @@ mod tests {
     #[test]
     fn parses_info_probe_and_completions_subcommands() {
         let info = parse_args(&svec(&["info", "--json", "--", "-dash.png", "a.jpg"])).unwrap();
-        let CliAction::Info { files, json_output } = info else {
+        let CliAction::Info {
+            files, json_output, ..
+        } = info
+        else {
             panic!("expected Info action");
         };
         assert_eq!(files, vec!["-dash.png", "a.jpg"]);
         assert!(json_output);
 
         let probe = parse_args(&svec(&["probe", "clip.mp4"])).unwrap();
-        let CliAction::Info { files, json_output } = probe else {
+        let CliAction::Info {
+            files, json_output, ..
+        } = probe
+        else {
             panic!("expected Info action for probe alias");
         };
         assert_eq!(files, vec!["clip.mp4"]);
@@ -2553,6 +2939,83 @@ mod tests {
             vec!["--fps=NaN", "mp4", "a.mkv"],
             vec!["--audio-bitrate=0k", "mp3", "a.wav"],
             vec!["--audio-bitrate=128kbps", "mp3", "a.wav"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected parse error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_exclude_summary_manifest_and_man_subcommand() {
+        let conv = parse_args(&svec(&[
+            "-r",
+            "--exclude",
+            "*.tmp",
+            "--exclude=build/**",
+            "--summary",
+            "--manifest=report.json",
+            "yaml",
+            "assets",
+        ]))
+        .unwrap();
+        let CliAction::Convert {
+            excludes,
+            summary,
+            manifest,
+            recursive,
+            ..
+        } = conv
+        else {
+            panic!("expected Convert action");
+        };
+        assert!(recursive);
+        assert_eq!(excludes, vec!["*.tmp", "build/**"]);
+        assert!(summary);
+        assert_eq!(manifest, Some(PathBuf::from("report.json")));
+
+        let info = parse_args(&svec(&[
+            "info",
+            "-r",
+            "--ext=png",
+            "--exclude=**/cache/**",
+            "assets",
+        ]))
+        .unwrap();
+        let CliAction::Info {
+            recursive,
+            ext_filter,
+            excludes,
+            ..
+        } = info
+        else {
+            panic!("expected Info action");
+        };
+        assert!(recursive);
+        assert_eq!(ext_filter, vec!["png"]);
+        assert_eq!(excludes, vec!["**/cache/**"]);
+
+        assert!(matches!(
+            parse_args(&svec(&["man"])).unwrap(),
+            CliAction::Man
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "man"])).unwrap(),
+            CliAction::Help(HelpTopic::Man)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["man", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Man)
+        ));
+
+        for bad in [
+            vec!["man", "extra"],
+            vec!["--summary=1", "yaml", "a.json"],
+            vec!["--exclude=", "yaml", "a.json"],
+            vec!["--exclude", "   ", "yaml", "a.json"],
+            vec!["--manifest=", "yaml", "a.json"],
+            vec!["--manifest", "   ", "yaml", "a.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

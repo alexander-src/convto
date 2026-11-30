@@ -25,14 +25,14 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "convert to shrink optimize info probe targets formats doctor install uninstall completions help";
-const HELP_TOPICS: &str = "convert shrink info targets formats doctor install completions";
+const SUBCOMMANDS: &str = "convert to shrink optimize info probe targets formats doctor install uninstall completions man help";
+const HELP_TOPICS: &str = "convert shrink info targets formats doctor install completions man";
 const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
 const SHELLS: &str = "bash zsh fish";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
 const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json yaml toml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --ext -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata -j --jobs --delete-source --dry-run --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --ext --exclude -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, or `fish`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -70,7 +70,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -d -- "${{cur}}") )
             return 0
             ;;
-        --bin)
+        --bin|--manifest)
             COMPREPLY=( $(compgen -f -- "${{cur}}") )
             return 0
             ;;
@@ -94,7 +94,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "${{formats}}" -- "${{cur}}") )
             return 0
             ;;
-        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate)
+        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude)
             return 0
             ;;
     esac
@@ -105,7 +105,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--preset|--desktop|--bin|--ext)
+            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -144,7 +144,7 @@ _convto_completions() {{
         help)
             COMPREPLY=( $(compgen -W "${{help_topics}}" -- "${{cur}}") )
             ;;
-        formats|doctor|install|uninstall)
+        formats|doctor|install|uninstall|man)
             COMPREPLY=( $(compgen -W "${{all_flags}}" -- "${{cur}}") )
             ;;
         *)
@@ -179,6 +179,7 @@ _convto() {{
         'install:Install right-click file manager integrations'
         'uninstall:Remove right-click file manager integrations'
         'completions:Generate shell completion script'
+        'man:Print Unix man(1) roff manual page'
         'help:Show help for a command'
     )
     formats=({ALL_FORMATS})
@@ -197,10 +198,13 @@ _convto() {{
         '(-o --out-dir)'{{-o,--out-dir}}'[Output directory]:directory:_files -/' \
         '(-r --recursive)'{{-r,--recursive}}'[Recursively process directory inputs]' \
         '*--ext[Filter files by extension (comma-separated or repeatable)]:extensions:->formats' \
+        '*--exclude[Exclude files or directories matching glob]:glob:' \
         '(-q --quality)'{{-q,--quality}}'[Quality level 1-100]:quality:(60 75 80 82 85 90 95)' \
         '(-j --jobs)'{{-j,--jobs}}'[Parallel worker threads (1-128)]:jobs:(1 2 4 8)' \
         '--delete-source[Delete source file after conversion]' \
         '--dry-run[Preview planned operations without modifying files]' \
+        '--summary[Print aggregate batch summary]' \
+        '--manifest[Write deterministic JSON batch manifest]:manifest:_files' \
         '--json[Print machine-readable JSON output]' \
         '(-s --target-size --size)'{{-s,--target-size,--size}}'[Target byte ceiling (e.g. 10MB, 500KB)]:size:' \
         '(-p --percent)'{{-p,--percent}}'[Target percentage of original size (1-99)]:percent:(25 50 75)' \
@@ -291,6 +295,7 @@ complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "install" -d "Install right-click file manager menus"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "uninstall" -d "Remove right-click file manager menus"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "completions" -d "Generate shell completion script"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "man" -d "Print Unix man(1) roff manual page"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "help" -d "Show help for a command"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "$__convto_formats" -d "Target format"
 
@@ -308,10 +313,13 @@ complete -c convto -l force -d "Force re-encoding or keep output when not smalle
 complete -c convto -s o -l out-dir -r -a "(__fish_complete_directories)" -d "Output directory"
 complete -c convto -s r -l recursive -d "Recursively process directory inputs"
 complete -c convto -l ext -r -a "$__convto_formats" -d "Filter files by extension"
+complete -c convto -l exclude -r -d "Exclude files or directories matching glob"
 complete -c convto -s q -l quality -r -d "Quality level (1-100)"
 complete -c convto -s j -l jobs -r -d "Parallel worker threads (1-128)"
 complete -c convto -l delete-source -d "Delete source file after conversion"
 complete -c convto -l dry-run -d "Preview planned operations without modifying files"
+complete -c convto -l summary -d "Print aggregate batch summary"
+complete -c convto -l manifest -r -F -d "Write deterministic JSON batch manifest"
 complete -c convto -l json -d "Print machine-readable JSON output"
 
 # Shrink flags.
@@ -371,6 +379,7 @@ mod tests {
             "install",
             "uninstall",
             "completions",
+            "man",
             "discord",
             "discord-nitro",
             "email",
@@ -386,6 +395,9 @@ mod tests {
         let flag_names = [
             "recursive",
             "ext",
+            "exclude",
+            "summary",
+            "manifest",
             "profile",
             "preset",
             "json",
