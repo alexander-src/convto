@@ -31,6 +31,7 @@ use convto::format::{detect_format, format_from_path, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
+use convto::merge::{merge_files, ArrayMergeStrategy, MergeOptions};
 use convto::query::{format_query_value, query_file, QueryError, QueryOutputFormat};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
@@ -54,6 +55,7 @@ enum HelpTopic {
     Shrink,
     Diff,
     Query,
+    Merge,
     Validate,
     Info,
     Install,
@@ -89,6 +91,15 @@ enum CliAction {
         path: PathBuf,
         format: QueryOutputFormat,
         data_format: DataFormatOptions,
+    },
+    Merge {
+        files: Vec<PathBuf>,
+        from_format: Option<Format>,
+        target_format: Option<Format>,
+        out_path: Option<PathBuf>,
+        array_strategy: ArrayMergeStrategy,
+        data_format: DataFormatOptions,
+        json_output: bool,
     },
     Validate {
         files: Vec<String>,
@@ -162,6 +173,7 @@ USAGE:\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
   convto query [-r|--raw] [--format json|yaml|toml|jsonl|env|xml|raw] <expr> <file>\n\
+  convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto validate [-r] [--from <fmt>] [--json] [--fail-fast] [--quiet] <path>...\n\
   convto info [--json] <file>...\n\
   convto targets <file>\n\
@@ -171,7 +183,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|query|validate|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|merge|validate|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -335,6 +347,34 @@ EXAMPLES:\n\
   convto query -r 'catalog.book[0].@id' books.xml\n\
   convto query -r DATABASE_URL .env"
         ),
+        HelpTopic::Merge => println!(
+            "USAGE:\n\
+  convto merge [OPTIONS] [--] <base> <overlay>...\n\
+\n\
+Deep-merge two or more structured data files across any of the 9 supported data\n\
+formats (json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv). Nested objects\n\
+merge recursively left-to-right (overlay keys win). Output format defaults to the\n\
+explicit --to format, then the -o/--out file extension, then the first input format.\n\
+\n\
+OPTIONS:\n\
+  -o, --out <path>           Atomically write merged output to <path> (default: stdout)\n\
+      --to <fmt>             Output structured data format (json, yaml, toml, ini, env, xml, ...)\n\
+      --from <fmt>           Force input parser format for all inputs\n\
+      --array-strategy <s>   How to merge arrays: replace (default), append, or unique\n\
+      --compact              Emit compact single-line JSON (or compact YAML/TOML/INI/XML)\n\
+      --sort-keys            Recursively sort object keys in merged output\n\
+      --indent <1-8>         Indentation spaces for JSON/YAML/XML output (default: 2)\n\
+      --json                 Print JSON status record when writing to -o/--out\n\
+\n\
+EXIT STATUS:\n\
+  0  Merged successfully\n\
+  1  Parse, format, or I/O error\n\
+  2  Invalid CLI options or fewer than two input files\n\
+\n\
+EXAMPLES:\n\
+  convto merge base.yaml prod.toml local.env -o merged.json\n\
+  convto merge --array-strategy unique --sort-keys --to yaml base.json extra.json"
+        ),
         HelpTopic::Validate => println!(
             "USAGE:\n\
   convto validate [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--fail-fast] [--quiet] [--] <path>...\n\
@@ -369,8 +409,8 @@ EXAMPLES:\n\
 \n\
 Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
 image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL/INI/ENV/XML/\n\
-ZIP/GZIP/MP4/MOV/font headers, media duration/bitrate/audio, shrinkability, and\n\
-valid conversion targets."
+ZIP/TAR/GZIP/MP4/MOV/font/SQLite/ELF/Mach-O/PE headers, media duration/bitrate/\n\
+audio, shrinkability, and valid conversion targets."
         ),
         HelpTopic::Install => println!(
             "USAGE:\n\
@@ -425,6 +465,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "shrink" | "optimize" => Some(HelpTopic::Shrink),
         "diff" => Some(HelpTopic::Diff),
         "query" => Some(HelpTopic::Query),
+        "merge" => Some(HelpTopic::Merge),
         "validate" | "check" => Some(HelpTopic::Validate),
         "info" | "probe" => Some(HelpTopic::Info),
         "install" | "uninstall" => Some(HelpTopic::Install),
@@ -501,6 +542,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut json_output = false;
     let mut format_arg: Option<String> = None;
     let mut from_format_arg: Option<String> = None;
+    let mut merge_out: Option<PathBuf> = None;
+    let mut used_out_dir = false;
+    let mut array_strategy = ArrayMergeStrategy::Replace;
     let mut fail_fast = false;
     let mut quiet = false;
     let mut max_changes: Option<usize> = None;
@@ -679,11 +723,48 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     args,
                     &mut i,
                     inline_val,
-                    "--out-dir",
-                    "--out-dir requires a directory path",
+                    flag,
+                    if flag == "--out-dir" {
+                        "--out-dir requires a directory path"
+                    } else {
+                        "-o requires an output path"
+                    },
                 )?;
-                opts.out_dir = Some(PathBuf::from(v));
-                shrink_opts.out_dir = Some(PathBuf::from(v));
+                let p = PathBuf::from(v);
+                opts.out_dir = Some(p.clone());
+                shrink_opts.out_dir = Some(p.clone());
+                if flag == "-o" {
+                    merge_out = Some(p);
+                } else {
+                    used_out_dir = true;
+                }
+            }
+            "--out" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--out",
+                    "--out requires an output file path",
+                )?;
+                merge_out = Some(PathBuf::from(v));
+            }
+            "--array-strategy" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--array-strategy",
+                    "--array-strategy requires replace, append, or unique",
+                )?;
+                match ArrayMergeStrategy::parse(v) {
+                    Some(s) => array_strategy = s,
+                    None => {
+                        return Err(format!(
+                            "invalid --array-strategy '{v}' (expected replace, append, or unique)"
+                        ));
+                    }
+                }
             }
             "-q" | "--quality" => {
                 if flag == "-q" && positional.first().map(String::as_str) == Some("validate") {
@@ -1001,7 +1082,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, query, validate, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, validate, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -1094,6 +1175,44 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 path: PathBuf::from(&positional[2]),
                 format,
                 data_format: opts.data_format,
+            })
+        }
+        "merge" => {
+            if positional.len() < 3 {
+                return Err(
+                    "'convto merge' requires at least two files: convto merge <base> <overlay>..."
+                        .to_string(),
+                );
+            }
+            if used_out_dir {
+                return Err(
+                    "'convto merge' writes a single merged file: use -o/--out <file> instead of --out-dir"
+                        .to_string(),
+                );
+            }
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            let target_format = match shrink_opts.target_format {
+                Some(fmt) if fmt.family() == Family::Data => Some(fmt),
+                Some(fmt) => {
+                    return Err(format!(
+                        "invalid --to format '{fmt}' ({}): 'convto merge' supports structured data formats only (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)",
+                        fmt.family()
+                    ));
+                }
+                None => None,
+            };
+            let files = positional[1..].iter().map(PathBuf::from).collect();
+            Ok(CliAction::Merge {
+                files,
+                from_format,
+                target_format,
+                out_path: merge_out,
+                array_strategy,
+                data_format: opts.data_format,
+                json_output,
             })
         }
         "validate" => {
@@ -1289,6 +1408,24 @@ fn main() -> ExitCode {
             format,
             data_format,
         } => cmd_query(&expr, &path, format, &data_format),
+        CliAction::Merge {
+            files,
+            from_format,
+            target_format,
+            out_path,
+            array_strategy,
+            data_format,
+            json_output,
+        } => {
+            let merge_opts = MergeOptions {
+                from_format,
+                target_format,
+                out_path: out_path.as_deref(),
+                array_strategy,
+                data_format,
+            };
+            cmd_merge(&files, &merge_opts, json_output)
+        }
         CliAction::Validate {
             files,
             from_format,
@@ -1576,6 +1713,43 @@ fn cmd_query(
         Err(QueryError::Invalid(msg)) => {
             eprintln!("error: {msg}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_merge(files: &[PathBuf], opts: &MergeOptions<'_>, json_output: bool) -> ExitCode {
+    match merge_files(files, opts) {
+        Ok(res) => {
+            if let Some(ref dest) = res.output_path {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"ok\",\"output\":{},\"format\":{},\"inputs\":{},\"output_bytes\":{}}}",
+                        json_quote(&dest.display().to_string()),
+                        json_quote(res.format.ext()),
+                        res.input_count,
+                        res.output_bytes
+                    );
+                } else {
+                    println!(
+                        "Merged {} files -> {} ({}, {})",
+                        res.input_count,
+                        dest.display(),
+                        res.format,
+                        format_bytes(res.output_bytes as u64)
+                    );
+                }
+            } else {
+                print!("{}", res.rendered);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(1)
         }
     }
 }
@@ -1873,6 +2047,50 @@ fn write_info_json(info: &FileInfo, out: &mut String) {
     push_opt_str(info.font_format.as_deref(), out);
     out.push_str(",\"font_tables\":");
     push_opt_u16(info.font_tables, out);
+    out.push_str(",\"tar_entries\":");
+    push_opt_u64(info.tar_entries, out);
+    out.push_str(",\"tar_files\":");
+    push_opt_u64(info.tar_files, out);
+    out.push_str(",\"tar_dirs\":");
+    push_opt_u64(info.tar_dirs, out);
+    out.push_str(",\"tar_symlinks\":");
+    push_opt_u64(info.tar_symlinks, out);
+    out.push_str(",\"tar_payload_bytes\":");
+    push_opt_u64(info.tar_payload_bytes, out);
+    out.push_str(",\"sqlite_page_size\":");
+    push_opt_u32(info.sqlite_page_size, out);
+    out.push_str(",\"sqlite_write_version\":");
+    match info.sqlite_write_version {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"sqlite_read_version\":");
+    match info.sqlite_read_version {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"sqlite_journal_mode\":");
+    push_opt_str(info.sqlite_journal_mode.as_deref(), out);
+    out.push_str(",\"sqlite_page_count\":");
+    push_opt_u32(info.sqlite_page_count, out);
+    out.push_str(",\"sqlite_encoding\":");
+    push_opt_str(info.sqlite_encoding.as_deref(), out);
+    out.push_str(",\"sqlite_schema_cookie\":");
+    push_opt_u32(info.sqlite_schema_cookie, out);
+    out.push_str(",\"sqlite_user_version\":");
+    push_opt_u32(info.sqlite_user_version, out);
+    out.push_str(",\"sqlite_application_id\":");
+    push_opt_u32(info.sqlite_application_id, out);
+    out.push_str(",\"exec_format\":");
+    push_opt_str(info.exec_format.as_deref(), out);
+    out.push_str(",\"exec_arch\":");
+    push_opt_str(info.exec_arch.as_deref(), out);
+    out.push_str(",\"exec_endianness\":");
+    push_opt_str(info.exec_endianness.as_deref(), out);
     let _ = write!(out, ",\"shrinkable\":{},\"targets\":[", info.shrinkable);
     for (idx, t) in info.valid_targets.iter().enumerate() {
         if idx > 0 {
@@ -2146,6 +2364,40 @@ fn cmd_info(
                     if let (Some(ref fmt), Some(tables)) = (&info.font_format, info.font_tables) {
                         let noun = if tables == 1 { "table" } else { "tables" };
                         let _ = writeln!(out, "font:       {fmt} ({tables} {noun})");
+                    }
+                    if let Some(entries) = info.tar_entries {
+                        let e_noun = if entries == 1 { "entry" } else { "entries" };
+                        let files = info.tar_files.unwrap_or(0);
+                        let dirs = info.tar_dirs.unwrap_or(0);
+                        let links = info.tar_symlinks.unwrap_or(0);
+                        let payload = info.tar_payload_bytes.unwrap_or(0);
+                        let f_noun = if files == 1 { "file" } else { "files" };
+                        let d_noun = if dirs == 1 { "dir" } else { "dirs" };
+                        let l_noun = if links == 1 { "symlink" } else { "symlinks" };
+                        let _ = writeln!(
+                            out,
+                            "tar:        {entries} {e_noun} ({files} {f_noun}, {dirs} {d_noun}, {links} {l_noun}, {} payload)",
+                            format_bytes(payload)
+                        );
+                    }
+                    if let Some(page_size) = info.sqlite_page_size {
+                        let journal = info.sqlite_journal_mode.as_deref().unwrap_or("unknown");
+                        let wv = info.sqlite_write_version.unwrap_or(0);
+                        let rv = info.sqlite_read_version.unwrap_or(0);
+                        let pages = info.sqlite_page_count.unwrap_or(0);
+                        let enc = info.sqlite_encoding.as_deref().unwrap_or("unknown");
+                        let cookie = info.sqlite_schema_cookie.unwrap_or(0);
+                        let user_ver = info.sqlite_user_version.unwrap_or(0);
+                        let app_id = info.sqlite_application_id.unwrap_or(0);
+                        let _ = writeln!(
+                            out,
+                            "sqlite:     page_size={page_size}, journal={journal} (v{wv}/v{rv}), pages={pages}, encoding={enc}, schema={cookie}, user_version={user_ver}, app_id=0x{app_id:08x}"
+                        );
+                    }
+                    if let (Some(ref fmt), Some(ref arch), Some(ref endian)) =
+                        (&info.exec_format, &info.exec_arch, &info.exec_endianness)
+                    {
+                        let _ = writeln!(out, "binary:     {fmt} ({arch}, {endian}-endian)");
                     }
                     let _ = writeln!(
                         out,
@@ -4135,6 +4387,98 @@ mod tests {
             vec!["validate", "--from"],
             vec!["validate", "--fail-fast=1", "a.json"],
             vec!["validate", "--quiet=true", "a.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_merge_subcommand_flags_and_rejects_invalid_invocations() {
+        let m1 = parse_args(&svec(&[
+            "merge",
+            "base.yaml",
+            "prod.toml",
+            ".env",
+            "-o",
+            "merged.json",
+            "--array-strategy=unique",
+            "--sort-keys",
+            "--indent",
+            "4",
+        ]))
+        .unwrap();
+        let CliAction::Merge {
+            files,
+            from_format,
+            target_format,
+            out_path,
+            array_strategy,
+            data_format,
+            json_output,
+        } = m1
+        else {
+            panic!("expected Merge action");
+        };
+        assert_eq!(
+            files,
+            vec![
+                PathBuf::from("base.yaml"),
+                PathBuf::from("prod.toml"),
+                PathBuf::from(".env")
+            ]
+        );
+        assert_eq!(from_format, None);
+        assert_eq!(target_format, None);
+        assert_eq!(out_path, Some(PathBuf::from("merged.json")));
+        assert_eq!(array_strategy, ArrayMergeStrategy::Unique);
+        assert!(data_format.sort_keys);
+        assert_eq!(data_format.indent, Some(4));
+        assert!(!json_output);
+
+        let m2 = parse_args(&svec(&[
+            "merge",
+            "--from=json",
+            "--to=yaml",
+            "--array-strategy",
+            "append",
+            "--out=out.yaml",
+            "--json",
+            "--",
+            "-base.txt",
+            "-over.txt",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            m2,
+            CliAction::Merge {
+                from_format: Some(Format::Json),
+                target_format: Some(Format::Yaml),
+                array_strategy: ArrayMergeStrategy::Append,
+                json_output: true,
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            parse_args(&svec(&["merge", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Merge)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "merge"])).unwrap(),
+            CliAction::Help(HelpTopic::Merge)
+        ));
+
+        for bad in [
+            vec!["merge"],
+            vec!["merge", "only_one.json"],
+            vec!["merge", "--out-dir", "dir", "a.json", "b.json"],
+            vec!["merge", "--to", "png", "a.json", "b.json"],
+            vec!["merge", "--from", "png", "a.json", "b.json"],
+            vec!["merge", "--array-strategy", "bogus", "a.json", "b.json"],
+            vec!["merge", "--compact", "--indent=2", "a.json", "b.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

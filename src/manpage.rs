@@ -20,6 +20,9 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .B convto query
 [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIEXPR\fR \fIFILE\fR
 .br
+.B convto merge
+[\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
+.br
 .B convto validate
 [\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-fail\-fast\fR] [\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
 .br
@@ -82,6 +85,14 @@ keys (\fB$["weird.key"]\fR), array indices including negative indices
 (\fBitems[0].name\fR, \fBitems[\-1]\fR), and wildcard projections
 (\fBitems[*].name\fR).
 .TP
+.B merge \fIBASE\fR \fIOVERLAY\fR...
+Deep\-merge two or more structured data files across any of the 9 built\-in data
+formats (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR,
+\fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR). Nested objects merge recursively
+left\-to\-right with overlay keys winning, while arrays follow
+\fB\-\-array\-strategy\fR (\fBreplace\fR, \fBappend\fR, or \fBunique\fR).
+Writes atomically to \fB\-o\fR/\fB\-\-out\fR or prints to standard output.
+.TP
 .B validate \fIPATH\fR...
 Validate syntax and structure across structured data files (\fBjson\fR,
 \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR/\fBdotenv\fR,
@@ -94,10 +105,14 @@ Inspect file size, extension vs magic\-byte format (flagging misnamed files),
 image dimensions, JPEG EXIF orientation, audio header specs, PDF version and page
 count, JSONL/NDJSON record counts and first\-record keys, INI section and key
 counts, ENV variable and export counts, XML root element, element count, and max
-depth, ZIP entry counts and compression ratios, GZIP flags/filename/mtime/ISIZE,
-MP4/MOV/M4A duration, timescale, and dimensions, font container format and table
-counts (TrueType, OpenType, WOFF, WOFF2), shrinkability, and valid conversion
-targets without requiring \fBffprobe\fR.
+depth, ZIP entry counts and compression ratios, TAR entry/file/directory/symlink
+counts and payload bytes, GZIP flags/filename/mtime/ISIZE, MP4/MOV/M4A duration,
+timescale, and dimensions, SQLite 3 header metadata (page size, journal mode,
+page count, encoding, schema cookie, user version, application ID), native
+executable container, architecture, and endianness (ELF32/ELF64, Mach\-O,
+Universal Fat, PE32/PE32+), font container format and table counts (TrueType,
+OpenType, WOFF, WOFF2), shrinkability, and valid conversion targets without
+requiring \fBffprobe\fR.
 .TP
 .B targets \fIFILE\fR
 List valid conversion targets for \fIFILE\fR.
@@ -241,7 +256,7 @@ Atomically replace the original file instead of writing a \fB\-shrunk\fR sibling
 .TP
 .B \-\-gui
 Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
-.SS Diff, Query, and Validate Options
+.SS Diff, Query, Merge, and Validate Options
 .TP
 .B \-\-format \fIFMT\fR
 Select output format: \fBtext\fR (default) or \fBjson\fR for \fBconvto diff\fR,
@@ -256,10 +271,19 @@ directly (one value per line when projecting an array of scalars).
 Cap the number of displayed differences (\fIN\fR >= 1) in \fBconvto diff\fR
 while still reporting \fBtotal_changes\fR and \fBtruncated\fR.
 .TP
+.BR \-o ", " \-\-out " \fIPATH\fR"
+Atomically write \fBconvto merge\fR output to \fIPATH\fR instead of standard
+output (also used to infer the output format when \fB\-\-to\fR is omitted).
+.TP
+.B \-\-array\-strategy \fIreplace|append|unique\fR
+Control how \fBconvto merge\fR combines arrays at matching paths: \fBreplace\fR
+(default), \fBappend\fR, or \fBunique\fR (semantic deduplication in first\-seen
+order).
+.TP
 .B \-\-from \fIFMT\fR
-Force the structured data parser format in \fBconvto validate\fR (\fBjson\fR,
-\fBjsonl\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR,
-\fBcsv\fR, or \fBtsv\fR).
+Force the structured data parser format in \fBconvto validate\fR or
+\fBconvto merge\fR (\fBjson\fR, \fBjsonl\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR,
+\fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR).
 .TP
 .B \-\-fail\-fast
 Stop \fBconvto validate\fR immediately after the first invalid file.
@@ -347,6 +371,11 @@ convto query \-r 'catalog.book[0].@id' books.xml
 convto query \-r DATABASE_URL .env
 .EE
 .TP
+Deep\-merge YAML, TOML, and ENV overlays into a single sorted JSON file:
+.EX
+convto merge \-\-array\-strategy unique \-\-sort\-keys base.yaml prod.toml local.env \-o merged.json
+.EE
+.TP
 Validate structured data files recursively with a JSON report:
 .EX
 convto validate \-r \-\-json ./configs
@@ -410,11 +439,16 @@ mod tests {
             "\\-\\-max\\-changes",
             "\\-\\-raw",
             "\\-\\-from",
+            "\\-\\-array\\-strategy",
+            "\\-\\-out",
             "\\-\\-fail\\-fast",
             "\\-\\-quiet",
             "convto diff",
             "convto query",
+            "convto merge",
             "convto validate",
+            "SQLite",
+            "ELF64",
             "JSONL/NDJSON",
             "INI",
             "ENV",
