@@ -20,7 +20,7 @@ use convto::query::{
 };
 use convto::schema::{
     infer_schema_value, is_valid_date, is_valid_date_time, is_valid_email, is_valid_ipv4,
-    is_valid_uri, is_valid_uuid, SchemaInferOptions,
+    is_valid_uri, is_valid_uuid, validate_value_against_schema, SchemaInferOptions,
 };
 use convto::stats::{format_stats_json_line, stats_value};
 use std::path::Path;
@@ -801,6 +801,13 @@ fn fuzz_structured_roundtrip_invariants() {
         assert!(parse_yaml(&sch_yaml).is_ok());
         let sch_toml = emit_toml(&sch).unwrap();
         assert!(parse_toml(&sch_toml).is_ok());
+        let rt_violations = validate_value_against_schema(&a, &sch).unwrap();
+        assert!(
+            rt_violations.is_empty(),
+            "inferred strict schema failed to validate its own value: {rt_violations:?}"
+        );
+        // Arbitrary random trees treated as schemas must never panic.
+        let _ = validate_value_against_schema(&b, &a);
 
         let ja = emit_json(&a);
         let jb = emit_json(&b);
