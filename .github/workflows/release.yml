@@ -56,6 +56,8 @@ jobs:
           stage="convto-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
+          cargo run --locked --quiet -- man > "$stage/convto.1"
+          test -s "$stage/convto.1"
           cp README.md CHANGELOG.md LICENSE "$stage/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             powershell.exe -NoProfile -Command "Compress-Archive -Path '${stage}' -DestinationPath '${stage}.zip'"

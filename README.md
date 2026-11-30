@@ -9,15 +9,16 @@ Zero-dependency Rust CLI and Linux file-manager context menu ("Convert to" and "
 Right-click one or more files in your Linux file manager, hover **Convert to**, and either pick a target format or click **Shrink / Optimize...** to reduce file size while keeping the highest quality that fits your budget. `convto` writes outputs atomically beside the source file without overwriting originals (`photo.png`, then `photo (1).png`; `clip-shrunk.mp4` for shrinking), reserves unique output paths across parallel workers, and sends a desktop notification via `notify-send`.
 
 Key details:
-- Single ~820 KB stripped binary (`#![forbid(unsafe_code)]`, zero external crates, MSRV Rust 1.80).
+- Single ~890 KB stripped binary (`#![forbid(unsafe_code)]`, zero external crates, MSRV Rust 1.80).
+- Convert-time transforms for images, audio, video, and GIFs: `--resize` / `--max-dim` (cap longest edge or GIF width while maintaining even dimensions for H.264/VP9), `--fps` (`0.1..=240`), `--audio-bitrate` (`128k`, `192k`, `320k`, `1M`), and `--strip-metadata` / `--keep-metadata`.
 - Interactive Shrink & Optimize dialog (native GTK4 / Libadwaita with `kdialog`/`zenity` fallback) with three modes: Target Size (`10 MB`, `500 KB`, Discord/Email presets), Size % Wheel (slider + scroll-wheel spinbox), and Quality Wheel (`10%` to `100%` + lossless-only toggle), plus GIF target choices (MP4, WebM, WebP, AVIF, MKV), mid-run `Stop` cancellation, and retry on error.
 - Named shrink profiles via `--profile` (or `--preset`): `discord` (10 MB), `discord-nitro` (50 MB), `email` (25 MB), `web` (1 MB, max 1920px), and `thumbnail` (250 KB, max 640px), with `--max-dim` overrides.
 - Binary-search image quality solver (JPEG, WebP, AVIF, JXL, lossless and quantized PNG, optional `jpegoptim` fast path for JPEG) plus two-pass exact-bitrate video/audio shrinking via `ffprobe` + `ffmpeg` and tiered-DPI Ghostscript PDF shrinking that preserves vector text.
-- `convto info` (alias `probe`) reads PNG, JPEG, GIF, WebP, and BMP headers directly in pure Rust to report dimensions, file size, valid targets, shrinkability, optional `ffprobe` media metadata, and misnamed extensions (for example, WebP saved as `.jpg`).
-- Recursive directory batching (`-r`/`--recursive`) with `--ext` filtering, symlink-cycle protection, relative subdirectory preservation under `--out-dir`, and race-free parallel execution (`-j`).
-- Built-in structured data converter (`json`, `yaml`, `toml`, `csv`, `tsv`) with no external tools, supporting JSON depth limits, YAML comments and flow collections, TOML multiline strings and radix integers, and RFC 4180 CSV/TSV.
+- `convto info` (alias `probe`) inspects PNG, JPEG (including `APP1` EXIF presence and orientation), GIF, WebP, BMP, TIFF, ICO, QOI, PSD, Netpbm (`P1`..`P6`), SVG, AVIF/HEIC, WAV, FLAC, Ogg Opus/Vorbis, MP3 (ID3v2 + MPEG frame headers), and PDF (version and page count) directly in pure Rust without requiring `ffprobe`, while flagging misnamed extensions (for example, WebP saved as `.jpg`) and optionally enriching video streams with `ffprobe`.
+- Recursive directory batching (`-r`/`--recursive`) with `--ext` extension filters, repeatable glob exclusions (`--exclude` supporting `*`, `?`, and `**` with directory subtree pruning), symlink-cycle protection, automatic skipping of nested `--out-dir` and `--manifest` paths, relative subdirectory preservation under `--out-dir`, race-free parallel execution (`-j`), aggregate `--summary` reports, and atomic JSON batch manifests (`--manifest <file>`).
+- Built-in structured data converter (`json`, `yaml`, `toml`, `csv`, `tsv`) with no external tools, 128-level nesting guards across all parsers, YAML block scalars (`|`/`>`) and flow collections, TOML multiline strings and radix integers, and RFC 4180 CSV/TSV.
 - Archive repacking checks exact extract/pack backend availability before running (including during `--dry-run`), blocks path traversal (`..`, absolute paths, Windows drive prefixes), and rejects symlinks before repacking.
-- Built-in shell completions (`convto completions bash|zsh|fish`).
+- Built-in shell completions (`convto completions bash|zsh|fish`) and Unix roff manual page (`convto man`, bundled as `convto.1` in release archives).
 
 ## Supported formats
 
@@ -42,7 +43,7 @@ install -Dm755 target/release/convto ~/.local/bin/convto
 convto install
 ```
 
-Prebuilt release archives are published for Linux (`x86_64` GNU/musl, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`).
+Prebuilt release archives (each bundling `convto` and `convto.1`) are published for Linux (`x86_64` GNU/musl, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`).
 
 Supported file managers (auto-detected by `convto install`, or pass `--desktop dolphin|nautilus|nemo|thunar|all`):
 
@@ -57,7 +58,7 @@ Remove all generated menus at any time without affecting your other custom actio
 convto uninstall
 ```
 
-Enable shell completions:
+Enable shell completions or read the manual page:
 
 ```bash
 # Bash
@@ -68,6 +69,9 @@ eval "$(convto completions zsh)"
 
 # Fish
 convto completions fish | source
+
+# View manual page
+convto man | man -l -
 ```
 
 ## CLI usage
@@ -75,14 +79,16 @@ convto completions fish | source
 ```bash
 # Convert images, media, PDFs, structured data, or archives
 convto png photo.webp
-convto webp *.png -q 85
-convto mp4 reaction.gif
+convto webp *.png -q 85 --resize 1600 --strip-metadata
+convto mp4 reaction.gif --fps 24
+convto mp3 podcast.wav --audio-bitrate 192k --strip-metadata
 convto png slides.pdf
 convto yaml config.json
 convto tar.zst backup.zip
 
-# Recursively convert a directory tree, preserving subdirs under --out-dir
-convto -r --ext png,jpg -j 4 --out-dir converted webp photos/
+# Recursively convert a directory tree with exclusions, summary, and JSON manifest
+convto -r --ext png,jpg --exclude 'build/**' --exclude '*.tmp.png' -j 4 \
+  --out-dir photos/converted --summary --manifest report.json webp photos/
 
 # Shrink by target size, percentage, quality, or named profile
 convto shrink clip.mp4 --profile=discord
@@ -92,9 +98,9 @@ convto shrink photo.jpg --percent=45
 convto shrink photo.jpg --lossless
 convto shrink --gui photo.png clip.mp4
 
-# Inspect files (dimensions, misnamed extensions, targets, shrinkability)
-convto info photo.jpg clip.mp4
-convto probe --json photo.jpg
+# Inspect files (dimensions, EXIF, audio/PDF headers, misnamed extensions, targets)
+convto info photo.jpg voice.wav deck.pdf
+convto probe -r --exclude 'build/**' --json photos/
 
 # Pass -- before filenames starting with -, or inspect per-command help
 convto jpg -- -leading-dash.png
@@ -105,9 +111,9 @@ convto targets photo.webp
 convto doctor
 ```
 
-Useful convert flags: `--out-dir <dir>`, `-r`/`--recursive`, `--ext <exts>`, `--overwrite`, `--force` (re-encode same format), `--delete-source`, `--quality <1-100>`, `-j`/`--jobs <1-128>`, `--dry-run` (side-effect free; does not create `--out-dir`), `--notify`, `--json`.
+Useful convert flags: `--out-dir <dir>`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--overwrite`, `--force` (re-encode same format), `--delete-source`, `--quality <1-100>`, `--resize <px>` (`--max-dim`), `--fps <rate>`, `--audio-bitrate <rate>`, `--strip-metadata` (`--strip`), `--keep-metadata`, `-j`/`--jobs <1-128>`, `--dry-run` (side-effect free; does not create `--out-dir`), `--summary`, `--manifest <file>`, `--notify`, `--json`.
 
-Useful shrink flags: `--target-size <size>`, `--percent <1-99>`, `--quality <1-100>`, `--lossless`, `--profile discord|discord-nitro|email|web|thumbnail`, `--to <fmt>`, `--hevc`, `--max-dim <px>`, `--preset fast|medium|slow|<profile>`, `--no-two-pass`, `--keep-metadata`, `--in-place`, `-r`/`--recursive`, `--ext <exts>`, `--gui`, `--json`.
+Useful shrink flags: `--target-size <size>`, `--percent <1-99>`, `--quality <1-100>`, `--lossless`, `--profile discord|discord-nitro|email|web|thumbnail`, `--to <fmt>`, `--hevc`, `--max-dim <px>`, `--preset fast|medium|slow|<profile>`, `--no-two-pass`, `--keep-metadata`, `--in-place`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--summary`, `--manifest <file>`, `--gui`, `--json`.
 
 Value-taking long options accept both `--flag value` and `--flag=value`, while boolean flags reject `=value`. `--json` works across convert, shrink, `info`, `targets`, `formats`, and `doctor` for scripting, and batch `--json` output includes `"source"` on both successes and per-file error records.
 
@@ -115,7 +121,8 @@ Value-taking long options accept both `--flag value` and `--flag=value`, while b
 
 - Media, PDF, archive, and document conversions shell out to system tools (`magick`, `ffmpeg`, `pdftoppm`, `tar`/`7z`, `pandoc`/`libreoffice`). Run `convto doctor` to see what is installed on your machine.
 - In KDE Dolphin, KIO service menus filter by MIME family rather than hiding the current file's own format inside the submenu (so `PNG (.png)` still appears when right-clicking a `.png`, and `convto` skips it unless `--force` is passed). Nautilus's Python extension hides the active format (including aliases such as `.jpeg` and `.yml`) dynamically.
-- The built-in YAML parser covers standard block/flow mappings, sequences, and scalars; it does not implement anchors/aliases (`&a`/`*a`), multi-document streams, or custom tags.
+- The built-in YAML parser covers standard block/flow mappings, sequences, and literal/folded block scalars; it does not implement anchors/aliases (`&a`/`*a`), multi-document streams, or custom tags.
+- Pure-Rust PDF page counting scans uncompressed `/Type /Page` markers with a `/Type /Pages` `/Count` fallback for compressed object streams; encrypted PDFs or files larger than 16 MB report version only.
 - The CLI works on Linux, macOS, and Windows; desktop right-click menu installation targets Linux file managers (Dolphin, Nautilus, Nemo, Thunar).
 
 ## License
