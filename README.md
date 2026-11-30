@@ -14,11 +14,12 @@ Key details:
 - Interactive Shrink & Optimize dialog (native GTK4 / Libadwaita with `kdialog`/`zenity` fallback) with three modes: Target Size (`10 MB`, `500 KB`, Discord/Email presets), Size % Wheel (slider + scroll-wheel spinbox), and Quality Wheel (`10%` to `100%` + lossless-only toggle), plus GIF target choices (MP4, WebM, WebP, AVIF, MKV), mid-run `Stop` cancellation, and retry on error.
 - Named shrink profiles via `--profile` (or `--preset`): `discord` (10 MB), `discord-nitro` (50 MB), `email` (25 MB), `web` (1 MB, max 1920px), and `thumbnail` (250 KB, max 640px), with `--max-dim` overrides.
 - Binary-search image quality solver (JPEG, WebP, AVIF, JXL, lossless and quantized PNG, optional `jpegoptim` fast path for JPEG) plus two-pass exact-bitrate video/audio shrinking via `ffprobe` + `ffmpeg` and tiered-DPI Ghostscript PDF shrinking that preserves vector text.
-- `convto info` (alias `probe`) inspects PNG, JPEG (including `APP1` EXIF presence and orientation), GIF, WebP, BMP, TIFF, ICO, QOI, PSD, Netpbm (`P1`..`P6`), SVG, AVIF/HEIC, WAV, FLAC, Ogg Opus/Vorbis, MP3 (ID3v2 + MPEG frame headers), MP4/MOV/M4A (`moov` -> `mvhd`/`tkhd` duration, timescale, and dimensions via box seeking), PDF (version and page count), JSONL/NDJSON (record count, top-level value types, and first-record keys), INI (section count, key count, and section names), ZIP/JAR/WHL/EPUB (tail-seek EOCD and Central Directory entry count, compressed/uncompressed bytes, and ratio), GZIP (flags, `FNAME`, `MTIME`, and trailer `ISIZE`), and fonts (TrueType, OpenType, WOFF, WOFF2 table counts) directly in pure Rust without requiring `ffprobe`, while flagging misnamed extensions (for example, WebP saved as `.jpg`) and optionally enriching video streams with `ffprobe`.
-- `convto diff <file_a> <file_b>` performs semantic structural diff across any pair of structured data files (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `csv`, `tsv`), including cross-format comparisons (`config.yaml` vs `config.json`), ignoring key ordering and formatting, with `--format text|json`, `--max-changes <N>`, and exit codes `0` (equal), `1` (differences found), or `2` (usage/parse/IO error).
-- `convto query <expr> <file>` extracts values by path from any structured data file (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `csv`, `tsv`) using dotted keys (`package.version`, `$.server.port`), quoted bracket keys (`$["weird.key"]`), positive or negative array indices (`items[0].name`, `items[-1]`), and wildcard projections (`items[*].name`), with `-r`/`--raw`, `--format json|yaml|toml|jsonl|raw`, `--compact`, `--sort-keys`, `--indent <1-8>`, and exit codes `0` (found), `1` (missing path), or `2` (syntax/parse/IO error).
+- `convto info` (alias `probe`) inspects PNG, JPEG (including `APP1` EXIF presence and orientation), GIF, WebP, BMP, TIFF, ICO, QOI, PSD, Netpbm (`P1`..`P6`), SVG, AVIF/HEIC, WAV, FLAC, Ogg Opus/Vorbis, MP3 (ID3v2 + MPEG frame headers), MP4/MOV/M4A (`moov` -> `mvhd`/`tkhd` duration, timescale, and dimensions via box seeking), PDF (version and page count), JSONL/NDJSON (record count, top-level value types, and first-record keys), INI (section count, key count, and section names), ENV/dotenv (key count, `export` count, and variable names), XML (root element, element count, max depth, and XML declaration), ZIP/JAR/WHL/EPUB (tail-seek EOCD and Central Directory entry count, compressed/uncompressed bytes, and ratio), GZIP (flags, `FNAME`, `MTIME`, and trailer `ISIZE`), and fonts (TrueType, OpenType, WOFF, WOFF2 table counts) directly in pure Rust without requiring `ffprobe`, while flagging misnamed extensions (for example, WebP saved as `.jpg`) and optionally enriching video streams with `ffprobe`.
+- `convto diff <file_a> <file_b>` performs semantic structural diff across any pair of structured data files (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`), including cross-format comparisons (`config.yaml` vs `config.json`), ignoring key ordering and formatting, with `--format text|json`, `--max-changes <N>`, and exit codes `0` (equal), `1` (differences found), or `2` (usage/parse/IO error).
+- `convto query <expr> <file>` extracts values by path from any structured data file (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) using dotted keys (`package.version`, `$.server.port`, `catalog.book[0].@id`), quoted bracket keys (`$["weird.key"]`), positive or negative array indices (`items[0].name`, `items[-1]`), and wildcard projections (`items[*].name`), with `-r`/`--raw`, `--format json|yaml|toml|jsonl|env|xml|raw`, `--compact`, `--sort-keys`, `--indent <1-8>`, and exit codes `0` (found), `1` (missing path), or `2` (syntax/parse/IO error).
+- `convto validate <path>...` checks syntax and structure across all supported structured data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) without external tools, auto-detecting extensions (including `.env` and `.env.*`) or overriding with `--from <fmt>`, with `-r`/`--recursive`, `--ext`, `--exclude`, `--json` (`path`, `format`, `valid`, `error`, `bytes`), `--fail-fast`, `-q`/`--quiet`, and exit codes `0` (all valid), `1` (any invalid), or `2` (usage error).
 - Recursive directory batching (`-r`/`--recursive`) with `--ext` extension filters, repeatable glob exclusions (`--exclude` supporting `*`, `?`, and `**` with directory subtree pruning), symlink-cycle protection, automatic skipping of nested `--out-dir` and `--manifest` paths, relative subdirectory preservation under `--out-dir`, race-free parallel execution (`-j`), aggregate `--summary` reports, and atomic JSON batch manifests (`--manifest <file>`).
-- Built-in structured data converter (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `csv`, `tsv`) with no external tools, streaming CSV/TSV/JSONL conversion paths, 128-level nesting guards across all parsers, YAML block scalars (`|`/`>`) and flow collections, TOML multiline strings and radix integers, INI sections and typed scalars, RFC 4180 CSV/TSV, and `--compact`, `--sort-keys`, and `--indent <1-8>` formatting options.
+- Built-in structured data converter (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) with no external tools, streaming CSV/TSV/JSONL conversion paths, 128-level nesting guards across all parsers, YAML block scalars (`|`/`>`) and flow collections, TOML multiline strings and radix integers, INI sections and typed scalars, dotenv `export` / single-quoted / double-quoted multiline values (flattening nested objects with `_` on `.env` output and rejecting non-object roots or flattened key collisions), XML 1.0 elements/attributes (`@attr`)/text (`#text`)/CDATA/entities/repeated sibling arrays, RFC 4180 CSV/TSV, and `--compact`, `--sort-keys`, and `--indent <1-8>` formatting options.
 - Archive repacking checks exact extract/pack backend availability before running (including during `--dry-run`), blocks path traversal (`..`, absolute paths, Windows drive prefixes), and rejects symlinks before repacking.
 - Built-in shell completions (`convto completions bash|zsh|fish|powershell`) and Unix roff manual page (`convto man`, bundled as `convto.1` in release archives).
 
@@ -31,7 +32,7 @@ Key details:
 | Audio | `mp3`, `wav`, `flac`, `ogg`, `opus`, `m4a`, `aac`, `wma`, `aiff`, `mka` | `mp3`, `wav`, `flac`, `ogg`, `opus`, `m4a` | `ffmpeg` |
 | Video | `mp4`, `mkv`, `webm`, `mov`, `avi`, `flv`, `wmv`, `mpg`, `3gp` | `mp4`, `mkv`, `webm`, `mov`, `gif`, `mp3`, `wav`, `opus` | `ffmpeg` |
 | PDF | `pdf` | `png`, `jpg`, `webp`, `txt` | `pdftoppm` (or `magick` / `convert`), `pdftotext` |
-| Data | `json`, `jsonl`, `ndjson`, `yaml`, `toml`, `ini`, `csv`, `tsv` | `json`, `jsonl`, `yaml`, `toml`, `ini`, `csv`, `tsv` | Built-in |
+| Data | `json`, `jsonl`, `ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv` | `json`, `jsonl`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv` | Built-in |
 | Archives | `zip`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `7z`, `rar` | `zip`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `tar`, `7z` | `tar`, `bsdtar`, `zip`, `unzip`, `7z`, `unrar`, `zstd` |
 | Documents | `md`, `html`, `docx`, `odt`, `epub`, `rtf`, `txt` | `pdf`, `html`, `md`, `docx`, `odt`, `txt` | `pandoc`, `libreoffice` |
 
@@ -93,6 +94,8 @@ convto --sort-keys --indent 4 json events.jsonl
 convto --compact --sort-keys json config.yaml
 convto jsonl metrics.csv
 convto json settings.ini
+convto json .env
+convto yaml catalog.xml
 convto tar.zst backup.zip
 
 # Recursively convert a directory tree with exclusions, summary, and JSON manifest
@@ -107,8 +110,8 @@ convto shrink photo.jpg --percent=45
 convto shrink photo.jpg --lossless
 convto shrink --gui photo.png clip.mp4
 
-# Inspect files (dimensions, EXIF, audio/MP4/PDF/JSONL/INI/ZIP/GZIP/font headers, targets)
-convto info photo.jpg voice.wav clip.mp4 deck.pdf events.jsonl settings.ini archive.zip font.woff2
+# Inspect files (dimensions, EXIF, audio/MP4/PDF/JSONL/INI/ENV/XML/ZIP/GZIP/font headers, targets)
+convto info photo.jpg voice.wav clip.mp4 deck.pdf events.jsonl settings.ini .env catalog.xml archive.zip font.woff2
 convto probe -r --exclude 'build/**' --json photos/
 
 # Semantic structural diff across structured data formats (exit 0 equal, 1 diff, 2 error)
@@ -118,7 +121,13 @@ convto diff --format json --max-changes 25 a.toml b.json
 # Query values by path from any structured data format (exit 0 found, 1 missing, 2 error)
 convto query -r package.version Cargo.toml
 convto query 'items[*].name' data.json
-convto query --format yaml server settings.ini
+convto query -r 'catalog.book[0].@id' catalog.xml
+convto query -r DATABASE_URL .env
+
+# Validate syntax and structure across structured data files (exit 0 valid, 1 invalid, 2 error)
+convto validate config.json settings.yaml .env catalog.xml
+convto validate -r --json ./configs
+convto validate --from xml --fail-fast --quiet payload.txt
 
 # Pass -- before filenames starting with -, or inspect per-command help
 convto jpg -- -leading-dash.png
@@ -133,7 +142,7 @@ Useful convert flags: `--out-dir <dir>`, `-r`/`--recursive`, `--ext <exts>`, `--
 
 Useful shrink flags: `--target-size <size>`, `--percent <1-99>`, `--quality <1-100>`, `--lossless`, `--profile discord|discord-nitro|email|web|thumbnail`, `--to <fmt>`, `--hevc`, `--max-dim <px>`, `--preset fast|medium|slow|<profile>`, `--no-two-pass`, `--keep-metadata`, `--in-place`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--summary`, `--manifest <file>`, `--gui`, `--json`.
 
-Value-taking long options accept both `--flag value` and `--flag=value`, while boolean flags reject `=value`. `--json` works across convert, shrink, `info`, `targets`, `formats`, and `doctor` (with `--format json` on `diff` and `query`) for scripting, and batch `--json` output includes `"source"` on both successes and per-file error records.
+Value-taking long options accept both `--flag value` and `--flag=value`, while boolean flags reject `=value`. `--json` works across convert, shrink, `validate`, `info`, `targets`, `formats`, and `doctor` (with `--format json` on `diff` and `query`) for scripting, and batch `--json` output includes `"source"` on both successes and per-file error records.
 
 ## Limitations
 

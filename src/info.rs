@@ -14,6 +14,9 @@ const MAX_JSONL_STREAM_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_JSONL_FIRST_KEYS: usize = 64;
 const MAX_INI_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INI_SECTION_NAMES: usize = 64;
+const MAX_ENV_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ENV_KEYS: usize = 64;
+const MAX_XML_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZIP_EOCD_TAIL_BYTES: usize = 65_557;
 const MAX_ZIP_CD_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZIP_CD_ENTRIES: usize = 1_000_000;
@@ -50,6 +53,13 @@ pub struct FileInfo {
     pub ini_sections: Option<usize>,
     pub ini_keys: Option<usize>,
     pub ini_section_names: Option<Vec<String>>,
+    pub env_keys_count: Option<usize>,
+    pub env_exports: Option<usize>,
+    pub env_keys: Option<Vec<String>>,
+    pub xml_root: Option<String>,
+    pub xml_elements: Option<usize>,
+    pub xml_max_depth: Option<usize>,
+    pub xml_declaration: Option<bool>,
     pub zip_entries: Option<u64>,
     pub zip_compressed_bytes: Option<u64>,
     pub zip_uncompressed_bytes: Option<u64>,
@@ -102,6 +112,23 @@ pub struct IniInfo {
     pub section_count: usize,
     pub key_count: usize,
     pub section_names: Vec<String>,
+}
+
+/// ENV / dotenv metadata extracted without external tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvInfo {
+    pub key_count: usize,
+    pub export_count: usize,
+    pub keys: Vec<String>,
+}
+
+/// XML document metadata extracted without external tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlInfo {
+    pub root_element: String,
+    pub element_count: usize,
+    pub max_depth: usize,
+    pub has_declaration: bool,
 }
 
 /// ZIP container metadata extracted from the End of Central Directory and Central Directory.
@@ -1803,6 +1830,95 @@ pub fn probe_ini_info(bytes: &[u8]) -> Option<IniInfo> {
     })
 }
 
+/// Pure-Rust `.env` / dotenv metadata probe extracting variable count, `export` count,
+/// and variable names (capped to 64). Returns `None` cleanly on invalid UTF-8 or malformed `.env`.
+pub fn probe_env_info(bytes: &[u8]) -> Option<EnvInfo> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let Value::Object(entries) = crate::data::parse_env(text).ok()? else {
+        return None;
+    };
+    let clean = text.trim_start_matches('\u{feff}');
+    let export_count = clean
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            trimmed
+                .strip_prefix("export")
+                .is_some_and(|rest| rest.starts_with([' ', '\t']))
+        })
+        .count();
+    let keys: Vec<String> = entries
+        .iter()
+        .take(MAX_ENV_KEYS)
+        .map(|(k, _)| k.clone())
+        .collect();
+    Some(EnvInfo {
+        key_count: entries.len(),
+        export_count,
+        keys,
+    })
+}
+
+fn collect_xml_value_stats(val: &Value, depth: usize, count: &mut usize, max_depth: &mut usize) {
+    if depth > *max_depth {
+        *max_depth = depth;
+    }
+    match val {
+        Value::Object(entries) => {
+            for (k, v) in entries {
+                if k.starts_with('@') || k == "#text" {
+                    continue;
+                }
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            *count += 1;
+                            collect_xml_value_stats(item, depth + 1, count, max_depth);
+                        }
+                    }
+                    other => {
+                        *count += 1;
+                        collect_xml_value_stats(other, depth + 1, count, max_depth);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                *count += 1;
+                collect_xml_value_stats(item, depth + 1, count, max_depth);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pure-Rust XML metadata probe extracting root element name, total element count,
+/// maximum element depth, and presence of an `<?xml ...?>` declaration.
+/// Returns `None` cleanly on invalid UTF-8 or malformed XML without panicking.
+pub fn probe_xml_info(bytes: &[u8]) -> Option<XmlInfo> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let Value::Object(entries) = crate::data::parse_xml(text).ok()? else {
+        return None;
+    };
+    let (root_name, root_val) = entries.first()?;
+    let clean = text.trim_start_matches('\u{feff}').trim_start();
+    let has_declaration = clean.starts_with("<?xml")
+        && clean
+            .as_bytes()
+            .get(5)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'?'));
+    let mut element_count = 1usize;
+    let mut max_depth = 1usize;
+    collect_xml_value_stats(root_val, 1, &mut element_count, &mut max_depth);
+    Some(XmlInfo {
+        root_element: root_name.clone(),
+        element_count,
+        max_depth,
+        has_declaration,
+    })
+}
+
 // ============================================================================
 // Pure-Rust ZIP, GZIP, ISO BMFF (MP4/MOV/M4A), and Font Header Probes
 // ============================================================================
@@ -2916,6 +3032,44 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         (None, None, None)
     };
 
+    let (env_keys_count, env_exports, env_keys) = if detected_format == Some(Format::Env) {
+        let probed = if size_bytes <= prefix.len() as u64 {
+            probe_env_info(prefix)
+        } else if size_bytes <= MAX_ENV_SCAN_BYTES {
+            fs::read(path).ok().and_then(|buf| probe_env_info(&buf))
+        } else {
+            None
+        };
+        match probed {
+            Some(e) => (Some(e.key_count), Some(e.export_count), Some(e.keys)),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let (xml_root, xml_elements, xml_max_depth, xml_declaration) =
+        if detected_format == Some(Format::Xml) {
+            let probed = if size_bytes <= prefix.len() as u64 {
+                probe_xml_info(prefix)
+            } else if size_bytes <= MAX_XML_SCAN_BYTES {
+                fs::read(path).ok().and_then(|buf| probe_xml_info(&buf))
+            } else {
+                None
+            };
+            match probed {
+                Some(x) => (
+                    Some(x.root_element),
+                    Some(x.element_count),
+                    Some(x.max_depth),
+                    Some(x.has_declaration),
+                ),
+                None => (None, None, None, None),
+            }
+        } else {
+            (None, None, None, None)
+        };
+
     let (zip_entries, zip_compressed_bytes, zip_uncompressed_bytes, zip_compression_ratio) =
         if detected_format == Some(Format::Zip) || sniffed_format == Some(Format::Zip) {
             match probe_zip_file(path, size_bytes, prefix) {
@@ -3004,6 +3158,13 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         ini_sections,
         ini_keys,
         ini_section_names,
+        env_keys_count,
+        env_exports,
+        env_keys,
+        xml_root,
+        xml_elements,
+        xml_max_depth,
+        xml_declaration,
         zip_entries,
         zip_compressed_bytes,
         zip_uncompressed_bytes,
@@ -4348,5 +4509,55 @@ mod tests {
         // Invalid UTF-8 or malformed INI returns None cleanly.
         assert_eq!(probe_ini_info(&[0xff, 0xfe]), None);
         assert_eq!(probe_ini_info(b"[broken\n"), None);
+    }
+
+    #[test]
+    fn probes_env_and_xml_headers_and_rejects_malformed() {
+        let dir = TempDir::new("env_xml_probe");
+
+        let env_path = dir.path.join(".env.local");
+        fs::write(
+            &env_path,
+            "# app settings\nexport DATABASE_URL=postgres://localhost/db\nAPP_ENV=dev\nexport PORT=8080\n",
+        )
+        .unwrap();
+        let env_info = inspect_file(&env_path, &Backends::default()).unwrap();
+        assert_eq!(env_info.detected_format, Some(Format::Env));
+        assert_eq!(env_info.family, Some(Family::Data));
+        assert_eq!(env_info.env_keys_count, Some(3));
+        assert_eq!(env_info.env_exports, Some(2));
+        assert_eq!(
+            env_info.env_keys,
+            Some(vec![
+                "DATABASE_URL".to_string(),
+                "APP_ENV".to_string(),
+                "PORT".to_string(),
+            ])
+        );
+        assert!(env_info.valid_targets.contains(&Format::Json));
+        assert!(env_info.valid_targets.contains(&Format::Xml));
+        assert!(!env_info.valid_targets.contains(&Format::Env));
+
+        let xml_path = dir.path.join("catalog.xml");
+        fs::write(
+            &xml_path,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<catalog><book id=\"1\"><title>One</title></book><book id=\"2\"><title>Two</title></book></catalog>\n",
+        )
+        .unwrap();
+        let xml_info = inspect_file(&xml_path, &Backends::default()).unwrap();
+        assert_eq!(xml_info.detected_format, Some(Format::Xml));
+        assert_eq!(xml_info.family, Some(Family::Data));
+        assert_eq!(xml_info.xml_root.as_deref(), Some("catalog"));
+        assert_eq!(xml_info.xml_elements, Some(5));
+        assert_eq!(xml_info.xml_max_depth, Some(3));
+        assert_eq!(xml_info.xml_declaration, Some(true));
+        assert!(xml_info.valid_targets.contains(&Format::Json));
+        assert!(xml_info.valid_targets.contains(&Format::Env));
+        assert!(!xml_info.valid_targets.contains(&Format::Xml));
+
+        assert_eq!(probe_env_info(&[0xff, 0xfe]), None);
+        assert_eq!(probe_env_info(b"=bad\n"), None);
+        assert_eq!(probe_xml_info(&[0xff, 0xfe]), None);
+        assert_eq!(probe_xml_info(b"<a><b></a></b>"), None);
     }
 }

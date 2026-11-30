@@ -3,8 +3,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::data::{
-    emit_json_with_options, emit_jsonl_with_options, emit_toml_with_options,
-    emit_yaml_with_options, parse_data, parse_json, DataFormatOptions, Value,
+    emit_env_with_options, emit_json_with_options, emit_jsonl_with_options, emit_toml_with_options,
+    emit_xml_with_options, emit_yaml_with_options, parse_data, parse_json, DataFormatOptions,
+    Value,
 };
 use crate::format::{detect_format, Family};
 
@@ -31,6 +32,8 @@ pub enum QueryOutputFormat {
     Yaml,
     Toml,
     Jsonl,
+    Env,
+    Xml,
     Raw,
 }
 
@@ -41,6 +44,8 @@ impl QueryOutputFormat {
             "yaml" | "yml" => Some(Self::Yaml),
             "toml" => Some(Self::Toml),
             "jsonl" | "ndjson" => Some(Self::Jsonl),
+            "env" | "dotenv" => Some(Self::Env),
+            "xml" => Some(Self::Xml),
             "raw" => Some(Self::Raw),
             _ => None,
         }
@@ -52,6 +57,8 @@ impl QueryOutputFormat {
             Self::Yaml => "yaml",
             Self::Toml => "toml",
             Self::Jsonl => "jsonl",
+            Self::Env => "env",
+            Self::Xml => "xml",
             Self::Raw => "raw",
         }
     }
@@ -444,13 +451,13 @@ pub fn query_file(expr: &str, path: &Path) -> Result<Value, QueryError> {
     }
     let fmt = detect_format(path).ok_or_else(|| {
         QueryError::Invalid(format!(
-            "Unrecognized file format for {} (expected json, jsonl/ndjson, yaml, toml, ini, csv, or tsv)",
+            "Unrecognized file format for {} (expected json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, or tsv)",
             path.display()
         ))
     })?;
     if fmt.family() != Family::Data {
         return Err(QueryError::Invalid(format!(
-            "{} is {} ({}), not a structured data file (expected json, jsonl/ndjson, yaml, toml, ini, csv, or tsv)",
+            "{} is {} ({}), not a structured data file (expected json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, or tsv)",
             path.display(),
             fmt,
             fmt.family()
@@ -507,6 +514,8 @@ pub fn format_query_value(
         QueryOutputFormat::Yaml => Ok(emit_yaml_with_options(val, opts)),
         QueryOutputFormat::Toml => emit_toml_with_options(val, opts),
         QueryOutputFormat::Jsonl => Ok(emit_jsonl_with_options(val, opts)),
+        QueryOutputFormat::Env => emit_env_with_options(val, opts),
+        QueryOutputFormat::Xml => emit_xml_with_options(val, opts),
         QueryOutputFormat::Raw => {
             let mut out = String::new();
             if push_raw_scalar(val, &mut out) {

@@ -69,7 +69,8 @@ pub fn sort_value_keys(val: &mut Value) {
     }
 }
 
-/// Parse structured data text in any `Family::Data` format (`json`, `jsonl`, `yaml`, `toml`, `ini`, `csv`, `tsv`).
+/// Parse structured data text in any `Family::Data` format
+/// (`json`, `jsonl`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`).
 pub fn parse_data(input: &str, from: Format) -> Result<Value, String> {
     match from {
         Format::Json => parse_json(input),
@@ -77,6 +78,8 @@ pub fn parse_data(input: &str, from: Format) -> Result<Value, String> {
         Format::Yaml => parse_yaml(input),
         Format::Toml => parse_toml(input),
         Format::Ini => parse_ini(input),
+        Format::Env => parse_env(input),
+        Format::Xml => parse_xml(input),
         Format::Csv => parse_delimited(input, ','),
         Format::Tsv => parse_delimited(input, '\t'),
         _ => Err(format!("Unsupported structured data input format: {from}")),
@@ -208,6 +211,20 @@ fn write_value_for_format(
         }
         Format::Ini => {
             write_ini_root(val, opts.compact, out)?;
+            if !out.ends_with_byte(b'\n') {
+                out.buf_mut().push('\n');
+            }
+            Ok(())
+        }
+        Format::Env => {
+            write_env_root(val, opts.sort_keys, out)?;
+            if !out.is_empty() && !out.ends_with_byte(b'\n') {
+                out.buf_mut().push('\n');
+            }
+            Ok(())
+        }
+        Format::Xml => {
+            write_xml_root(val, step, opts.compact, out)?;
             if !out.ends_with_byte(b'\n') {
                 out.buf_mut().push('\n');
             }
@@ -2945,6 +2962,1359 @@ fn write_ini_str(s: &str, out: &mut String) {
 }
 
 // ============================================================================
+// ENV / dotenv (.env)
+// ============================================================================
+
+fn is_valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.bytes().any(|b| {
+            b < 0x20 || b == 0x7f || matches!(b, b' ' | b'\t' | b'=' | b'#' | b'\'' | b'"')
+        })
+}
+
+fn strip_env_unquoted_comment(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches([' ', '\t']);
+    if trimmed == "#" || trimmed.starts_with("# ") || trimmed.starts_with("#\t") {
+        return "";
+    }
+    let bytes = trimmed.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+            return trimmed[..i].trim_end_matches([' ', '\t']);
+        }
+    }
+    trimmed.trim_end_matches([' ', '\t'])
+}
+
+/// Parse a `.env` / dotenv document (`KEY=VALUE`, `export KEY=VALUE`, single-quoted literals,
+/// double-quoted strings with standard escapes and multiline support, `#` comments, and blank
+/// lines) into a `Value::Object` of string values.
+pub fn parse_env(input: &str) -> Result<Value, String> {
+    let text = input.trim_start_matches('\u{feff}');
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut lineno = 1usize;
+    let mut obj = ObjectBuilder::new();
+
+    while pos < bytes.len() {
+        // Skip leading horizontal whitespace on the current line.
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        // Blank line.
+        if bytes[pos] == b'\r' {
+            pos += 1;
+            if bytes.get(pos) == Some(&b'\n') {
+                pos += 1;
+            }
+            lineno += 1;
+            continue;
+        }
+        if bytes[pos] == b'\n' {
+            pos += 1;
+            lineno += 1;
+            continue;
+        }
+        // Full-line comment.
+        if bytes[pos] == b'#' {
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                pos += 1;
+            }
+            continue;
+        }
+
+        let entry_line = lineno;
+        // Optional `export ` / `export\t` prefix.
+        if text[pos..].starts_with("export") && matches!(bytes.get(pos + 6), Some(b' ' | b'\t')) {
+            pos += 6;
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+        }
+
+        // Scan key up to '=' on the same line.
+        let key_start = pos;
+        let mut eq_pos = None;
+        while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+            if bytes[pos] == b'=' {
+                eq_pos = Some(pos);
+                break;
+            }
+            pos += 1;
+        }
+        let Some(eq) = eq_pos else {
+            return Err(format!("ENV line {entry_line}: expected 'KEY=VALUE'"));
+        };
+
+        let raw_key = text[key_start..eq].trim_matches([' ', '\t']);
+        if raw_key.is_empty() {
+            return Err(format!("ENV line {entry_line}: empty key before '='"));
+        }
+        if !is_valid_env_key(raw_key) {
+            return Err(format!("ENV line {entry_line}: invalid key '{raw_key}'"));
+        }
+        let key = raw_key.to_string();
+
+        // Advance past '=' and skip horizontal spaces before value.
+        pos = eq + 1;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+
+        let val_str = if pos >= bytes.len() || matches!(bytes[pos], b'\r' | b'\n') {
+            String::new()
+        } else if bytes[pos] == b'"' {
+            // Double-quoted value with escapes and multiline support.
+            pos += 1;
+            let mut out = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == b'"' {
+                    pos += 1;
+                    closed = true;
+                    break;
+                }
+                if b == b'\\' {
+                    pos += 1;
+                    if pos >= bytes.len() {
+                        break;
+                    }
+                    match bytes[pos] {
+                        b'n' => {
+                            out.push('\n');
+                            pos += 1;
+                        }
+                        b'r' => {
+                            out.push('\r');
+                            pos += 1;
+                        }
+                        b't' => {
+                            out.push('\t');
+                            pos += 1;
+                        }
+                        b'"' => {
+                            out.push('"');
+                            pos += 1;
+                        }
+                        b'\\' => {
+                            out.push('\\');
+                            pos += 1;
+                        }
+                        b'$' => {
+                            out.push('$');
+                            pos += 1;
+                        }
+                        b'0' => {
+                            out.push('\0');
+                            pos += 1;
+                        }
+                        b'\r' => {
+                            // Escaped line break -> consume CRLF or CR.
+                            pos += 1;
+                            if bytes.get(pos) == Some(&b'\n') {
+                                pos += 1;
+                            }
+                            lineno += 1;
+                        }
+                        b'\n' => {
+                            pos += 1;
+                            lineno += 1;
+                        }
+                        _ => {
+                            out.push('\\');
+                            let ch = text[pos..].chars().next().unwrap();
+                            out.push(ch);
+                            pos += ch.len_utf8();
+                        }
+                    }
+                    continue;
+                }
+                if b == b'\r' {
+                    pos += 1;
+                    if bytes.get(pos) == Some(&b'\n') {
+                        pos += 1;
+                    }
+                    out.push('\n');
+                    lineno += 1;
+                    continue;
+                }
+                if b == b'\n' {
+                    pos += 1;
+                    out.push('\n');
+                    lineno += 1;
+                    continue;
+                }
+                let start = pos;
+                while pos < bytes.len() && !matches!(bytes[pos], b'"' | b'\\' | b'\r' | b'\n') {
+                    pos += 1;
+                }
+                out.push_str(&text[start..pos]);
+            }
+            if !closed {
+                return Err(format!(
+                    "ENV line {entry_line}: unterminated double-quoted value"
+                ));
+            }
+            // Allow only whitespace and optional `#` comment after closing quote.
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'#' {
+                while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                    pos += 1;
+                }
+            } else if pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                return Err(format!(
+                    "ENV line {lineno}: unexpected trailing characters after closing quote"
+                ));
+            }
+            out
+        } else if bytes[pos] == b'\'' {
+            // Single-quoted literal value (no escape expansion, multiline allowed).
+            pos += 1;
+            let mut out = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == b'\'' {
+                    pos += 1;
+                    closed = true;
+                    break;
+                }
+                if b == b'\r' {
+                    pos += 1;
+                    if bytes.get(pos) == Some(&b'\n') {
+                        pos += 1;
+                    }
+                    out.push('\n');
+                    lineno += 1;
+                    continue;
+                }
+                if b == b'\n' {
+                    pos += 1;
+                    out.push('\n');
+                    lineno += 1;
+                    continue;
+                }
+                let start = pos;
+                while pos < bytes.len() && !matches!(bytes[pos], b'\'' | b'\r' | b'\n') {
+                    pos += 1;
+                }
+                out.push_str(&text[start..pos]);
+            }
+            if !closed {
+                return Err(format!(
+                    "ENV line {entry_line}: unterminated single-quoted value"
+                ));
+            }
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'#' {
+                while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                    pos += 1;
+                }
+            } else if pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                return Err(format!(
+                    "ENV line {lineno}: unexpected trailing characters after closing quote"
+                ));
+            }
+            out
+        } else {
+            // Unquoted value to end of line, stripping inline `#` comment preceded by whitespace.
+            let val_start = pos;
+            while pos < bytes.len() && !matches!(bytes[pos], b'\r' | b'\n') {
+                pos += 1;
+            }
+            strip_env_unquoted_comment(&text[val_start..pos]).to_string()
+        };
+
+        obj.insert(key, Value::Str(val_str));
+
+        // Consume trailing line break if present.
+        if pos < bytes.len() {
+            if bytes[pos] == b'\r' {
+                pos += 1;
+                if bytes.get(pos) == Some(&b'\n') {
+                    pos += 1;
+                }
+                lineno += 1;
+            } else if bytes[pos] == b'\n' {
+                pos += 1;
+                lineno += 1;
+            }
+        }
+    }
+
+    Ok(Value::Object(obj.finish()))
+}
+
+pub fn emit_env(val: &Value) -> Result<String, String> {
+    emit_env_with_options(val, &DataFormatOptions::default())
+}
+
+pub fn emit_env_with_options(val: &Value, opts: &DataFormatOptions) -> Result<String, String> {
+    let mut out = OutBuf::in_memory();
+    write_env_root(val, opts.sort_keys, &mut out)?;
+    if !out.is_empty() && !out.ends_with_byte(b'\n') {
+        out.buf_mut().push('\n');
+    }
+    Ok(out.into_string())
+}
+
+fn flatten_env_entries<'a>(
+    prefix: &str,
+    entries: &'a [(String, Value)],
+    depth: usize,
+    seen: &mut HashSet<String>,
+    flat: &mut Vec<(String, &'a Value)>,
+) -> Result<(), String> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(format!(
+            "ENV: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded while flattening object"
+        ));
+    }
+    for (k, v) in entries {
+        let full_key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}_{k}")
+        };
+        if let Value::Object(sub) = v {
+            if sub.is_empty() {
+                if !is_valid_env_key(&full_key) {
+                    return Err(format!("ENV key '{full_key}' contains invalid characters"));
+                }
+                if !seen.insert(full_key.clone()) {
+                    return Err(format!(
+                        "ENV output key collision on flattened key '{full_key}'"
+                    ));
+                }
+                flat.push((full_key, v));
+            } else {
+                flatten_env_entries(&full_key, sub, depth + 1, seen, flat)?;
+            }
+        } else {
+            if !is_valid_env_key(&full_key) {
+                return Err(format!("ENV key '{full_key}' contains invalid characters"));
+            }
+            if !seen.insert(full_key.clone()) {
+                return Err(format!(
+                    "ENV output key collision on flattened key '{full_key}'"
+                ));
+            }
+            flat.push((full_key, v));
+        }
+    }
+    Ok(())
+}
+
+fn write_env_root(val: &Value, sort_keys: bool, out: &mut OutBuf<'_>) -> Result<(), String> {
+    let Value::Object(entries) = val else {
+        return Err("ENV output requires an object/map root".to_string());
+    };
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut flat: Vec<(String, &Value)> = Vec::with_capacity(entries.len());
+    flatten_env_entries("", entries, 0, &mut seen, &mut flat)?;
+    if sort_keys {
+        flat.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    for (k, v) in flat {
+        let buf = out.buf_mut();
+        buf.push_str(&k);
+        buf.push('=');
+        write_env_val(v, buf);
+        buf.push('\n');
+        out.maybe_flush();
+    }
+    Ok(())
+}
+
+fn write_env_val(val: &Value, out: &mut String) {
+    match val {
+        Value::Null | Value::Object(_) => {}
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(i) => push_i64(out, *i),
+        Value::Float(f) => {
+            if f.is_finite() {
+                push_f64_with_decimal(out, *f);
+            }
+        }
+        Value::Str(s) => write_env_str(s, out),
+        Value::Array(_) => {
+            let compact = emit_json_compact(val);
+            write_env_str(&compact, out);
+        }
+    }
+}
+
+fn write_env_str(s: &str, out: &mut String) {
+    if s.is_empty() {
+        return;
+    }
+    let needs_quote = s.starts_with([' ', '\t', '"', '\'', '#'])
+        || s.ends_with([' ', '\t'])
+        || s.contains(" #")
+        || s.contains("\t#")
+        || s.bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'\\'));
+    if !needs_quote {
+        out.push_str(s);
+        return;
+    }
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+// ============================================================================
+// XML 1.0 (Structured Elements, Attributes, CDATA, Entities)
+// ============================================================================
+
+fn is_xml_name_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || ch == '_'
+        || ch == ':'
+        || (!ch.is_ascii() && !ch.is_whitespace() && !ch.is_control())
+}
+
+fn is_xml_name_char(ch: char) -> bool {
+    is_xml_name_start(ch) || ch.is_ascii_digit() || ch == '-' || ch == '.'
+}
+
+fn is_valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start(first) && chars.all(is_xml_name_char)
+}
+
+fn is_valid_xml_char_code(cp: u32) -> bool {
+    cp == 0x09
+        || cp == 0x0a
+        || cp == 0x0d
+        || (0x20..=0xd7ff).contains(&cp)
+        || (0xe000..=0xfffd).contains(&cp)
+        || (0x10000..=0x10_ffff).contains(&cp)
+}
+
+struct XmlParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> XmlParser<'a> {
+    fn new(input: &'a str) -> Self {
+        let bytes = input.as_bytes();
+        let pos = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+            3
+        } else {
+            0
+        };
+        Self {
+            input,
+            bytes,
+            pos,
+            depth: 0,
+        }
+    }
+
+    fn line_at(&self, offset: usize) -> usize {
+        let end = offset.min(self.bytes.len());
+        self.bytes[..end].iter().filter(|&&b| b == b'\n').count() + 1
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_name(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        let mut chars = self.rest().chars();
+        let Some(first) = chars.next() else {
+            return Err(format!(
+                "XML line {}: unexpected end of input where name expected",
+                self.line_at(start)
+            ));
+        };
+        if !is_xml_name_start(first) {
+            return Err(format!(
+                "XML line {}: invalid XML name starting with '{first}'",
+                self.line_at(start)
+            ));
+        }
+        let mut len = first.len_utf8();
+        for ch in chars {
+            if is_xml_name_char(ch) {
+                len += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.pos = start + len;
+        Ok(&self.input[start..self.pos])
+    }
+
+    fn skip_comment(&mut self) -> Result<(), String> {
+        let start_line = self.line_at(self.pos);
+        debug_assert!(self.rest().starts_with("<!--"));
+        self.pos += 4;
+        let body_start = self.pos;
+        if let Some(rel_end) = self.rest().find("-->") {
+            let body = &self.input[body_start..body_start + rel_end];
+            if body.contains("--") || body.ends_with('-') {
+                return Err(format!(
+                    "XML line {start_line}: '--' is not allowed inside XML comments"
+                ));
+            }
+            self.pos = body_start + rel_end + 3;
+            Ok(())
+        } else {
+            Err(format!(
+                "XML line {start_line}: unterminated comment '<!--'"
+            ))
+        }
+    }
+
+    fn skip_pi(&mut self) -> Result<(), String> {
+        let start_line = self.line_at(self.pos);
+        debug_assert!(self.rest().starts_with("<?"));
+        self.pos += 2;
+        let _target = self
+            .parse_name()
+            .map_err(|_| format!("XML line {start_line}: invalid processing instruction target"))?;
+        if let Some(rel_end) = self.rest().find("?>") {
+            self.pos += rel_end + 2;
+            Ok(())
+        } else {
+            Err(format!(
+                "XML line {start_line}: unterminated processing instruction '<?'"
+            ))
+        }
+    }
+
+    fn skip_doctype(&mut self) -> Result<(), String> {
+        let start_line = self.line_at(self.pos);
+        debug_assert!(self.rest().starts_with("<!DOCTYPE"));
+        self.pos += 9;
+        let mut angle_depth = 1usize;
+        let mut in_subset = false;
+        while self.pos < self.bytes.len() && angle_depth > 0 {
+            let b = self.bytes[self.pos];
+            if b == b'"' || b == b'\'' {
+                let q = b;
+                self.pos += 1;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != q {
+                    self.pos += 1;
+                }
+                if self.pos >= self.bytes.len() {
+                    return Err(format!(
+                        "XML line {start_line}: unterminated string in DOCTYPE"
+                    ));
+                }
+                self.pos += 1;
+            } else if self.bytes[self.pos..].starts_with(b"<!--") {
+                self.skip_comment()?;
+            } else if b == b'[' && !in_subset {
+                in_subset = true;
+                self.pos += 1;
+            } else if b == b']' && in_subset {
+                in_subset = false;
+                self.pos += 1;
+            } else if b == b'<' {
+                angle_depth += 1;
+                self.pos += 1;
+            } else if b == b'>' {
+                angle_depth -= 1;
+                self.pos += 1;
+            } else {
+                self.pos += 1;
+            }
+        }
+        if angle_depth != 0 || in_subset {
+            return Err(format!("XML line {start_line}: unterminated DOCTYPE"));
+        }
+        Ok(())
+    }
+
+    fn decode_entities(
+        &self,
+        raw: &str,
+        base_offset: usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        let mut chunk_start = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\r' {
+                if i > chunk_start {
+                    out.push_str(&raw[chunk_start..i]);
+                }
+                out.push('\n');
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                chunk_start = i;
+                continue;
+            }
+            if b != b'&' {
+                i += 1;
+                continue;
+            }
+            if i > chunk_start {
+                out.push_str(&raw[chunk_start..i]);
+            }
+            let ent_start = i + 1;
+            let Some(rel_semi) = raw[ent_start..].find(';') else {
+                return Err(format!(
+                    "XML line {}: unterminated entity reference '&'",
+                    self.line_at(base_offset + i)
+                ));
+            };
+            let ent = &raw[ent_start..ent_start + rel_semi];
+            match ent {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ if ent.starts_with('#') => {
+                    let num_part = &ent[1..];
+                    let cp = if let Some(hex) = num_part
+                        .strip_prefix('x')
+                        .or_else(|| num_part.strip_prefix('X'))
+                    {
+                        if hex.is_empty() || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                            return Err(format!(
+                                "XML line {}: invalid hex character reference '&{ent};'",
+                                self.line_at(base_offset + i)
+                            ));
+                        }
+                        u32::from_str_radix(hex, 16).map_err(|_| {
+                            format!(
+                                "XML line {}: out-of-range hex character reference '&{ent};'",
+                                self.line_at(base_offset + i)
+                            )
+                        })?
+                    } else {
+                        if num_part.is_empty() || !num_part.bytes().all(|c| c.is_ascii_digit()) {
+                            return Err(format!(
+                                "XML line {}: invalid numeric character reference '&{ent};'",
+                                self.line_at(base_offset + i)
+                            ));
+                        }
+                        num_part.parse::<u32>().map_err(|_| {
+                            format!(
+                                "XML line {}: out-of-range numeric character reference '&{ent};'",
+                                self.line_at(base_offset + i)
+                            )
+                        })?
+                    };
+                    if !is_valid_xml_char_code(cp) {
+                        return Err(format!(
+                            "XML line {}: invalid XML Unicode scalar value '&{ent};'",
+                            self.line_at(base_offset + i)
+                        ));
+                    }
+                    let ch = char::from_u32(cp).ok_or_else(|| {
+                        format!(
+                            "XML line {}: invalid Unicode scalar value '&{ent};'",
+                            self.line_at(base_offset + i)
+                        )
+                    })?;
+                    out.push(ch);
+                }
+                _ => {
+                    return Err(format!(
+                        "XML line {}: unknown entity reference '&{ent};'",
+                        self.line_at(base_offset + i)
+                    ));
+                }
+            }
+            i = ent_start + rel_semi + 1;
+            chunk_start = i;
+        }
+        if chunk_start < bytes.len() {
+            out.push_str(&raw[chunk_start..]);
+        }
+        Ok(())
+    }
+
+    fn parse_element(&mut self) -> Result<(String, Value), String> {
+        let open_line = self.line_at(self.pos);
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err(format!(
+                "XML line {open_line}: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+            ));
+        }
+
+        debug_assert_eq!(self.bytes.get(self.pos), Some(&b'<'));
+        self.pos += 1;
+        let tag_name = self.parse_name()?.to_string();
+
+        // Parse attributes until '>' or '/>'.
+        let mut attrs: Vec<(String, Value)> = Vec::new();
+        let mut seen_attrs: HashSet<String> = HashSet::new();
+        let self_closing;
+        loop {
+            let ws_before = self.pos;
+            self.skip_ws();
+            let had_ws = self.pos > ws_before;
+            if self.pos >= self.bytes.len() {
+                return Err(format!(
+                    "XML line {open_line}: unclosed opening tag '<{tag_name}>'"
+                ));
+            }
+            if self.bytes[self.pos] == b'>' {
+                self.pos += 1;
+                self_closing = false;
+                break;
+            }
+            if self.rest().starts_with("/>") {
+                self.pos += 2;
+                self_closing = true;
+                break;
+            }
+            if !had_ws {
+                return Err(format!(
+                    "XML line {}: expected whitespace before attribute in '<{tag_name}>'",
+                    self.line_at(self.pos)
+                ));
+            }
+            let attr_line = self.line_at(self.pos);
+            let attr_name = self.parse_name()?.to_string();
+            if !seen_attrs.insert(attr_name.clone()) {
+                return Err(format!(
+                    "XML line {attr_line}: duplicate attribute '{attr_name}' on '<{tag_name}>'"
+                ));
+            }
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'=') {
+                return Err(format!(
+                    "XML line {attr_line}: expected '=' after attribute '{attr_name}'"
+                ));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let quote = match self.bytes.get(self.pos) {
+                Some(&b'"') => b'"',
+                Some(&b'\'') => b'\'',
+                _ => {
+                    return Err(format!(
+                        "XML line {attr_line}: expected quoted value for attribute '{attr_name}'"
+                    ));
+                }
+            };
+            self.pos += 1;
+            let val_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos] != quote {
+                if self.bytes[self.pos] == b'<' {
+                    return Err(format!(
+                        "XML line {}: '<' is not allowed in attribute '{attr_name}'",
+                        self.line_at(self.pos)
+                    ));
+                }
+                self.pos += 1;
+            }
+            if self.pos >= self.bytes.len() {
+                return Err(format!(
+                    "XML line {attr_line}: unterminated value for attribute '{attr_name}'"
+                ));
+            }
+            let raw_attr = &self.input[val_start..self.pos];
+            self.pos += 1;
+            let mut decoded = String::with_capacity(raw_attr.len());
+            self.decode_entities(raw_attr, val_start, &mut decoded)?;
+            attrs.push((format!("@{attr_name}"), Value::Str(decoded)));
+        }
+
+        if self_closing {
+            self.depth -= 1;
+            let val = if attrs.is_empty() {
+                Value::Str(String::new())
+            } else {
+                Value::Object(attrs)
+            };
+            return Ok((tag_name, val));
+        }
+
+        // Parse element children, text, CDATA, comments, and PIs until matching `</tag_name>`.
+        let mut children: Vec<(String, Value)> = Vec::new();
+        let mut child_index: HashMap<String, usize> = HashMap::new();
+        let mut text_buf = String::new();
+        let mut saw_cdata = false;
+
+        loop {
+            if self.pos >= self.bytes.len() {
+                return Err(format!(
+                    "XML line {open_line}: unclosed element '<{tag_name}>'"
+                ));
+            }
+            if self.bytes[self.pos] == b'<' {
+                if self.rest().starts_with("</") {
+                    let close_line = self.line_at(self.pos);
+                    self.pos += 2;
+                    let close_name = self.parse_name()?;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) != Some(&b'>') {
+                        return Err(format!(
+                            "XML line {close_line}: expected '>' to close '</{close_name}'"
+                        ));
+                    }
+                    self.pos += 1;
+                    if close_name != tag_name {
+                        return Err(format!(
+                            "XML line {close_line}: mismatched closing tag '</{close_name}>', expected '</{tag_name}>'"
+                        ));
+                    }
+                    break;
+                } else if self.rest().starts_with("<!--") {
+                    self.skip_comment()?;
+                } else if self.rest().starts_with("<![CDATA[") {
+                    let cdata_line = self.line_at(self.pos);
+                    self.pos += 9;
+                    let cdata_start = self.pos;
+                    let Some(rel_end) = self.rest().find("]]>") else {
+                        return Err(format!("XML line {cdata_line}: unterminated CDATA section"));
+                    };
+                    let raw_cdata = &self.input[cdata_start..cdata_start + rel_end];
+                    // Normalize CRLF/CR per XML 1.0 section 2.11 without decoding entities.
+                    let cb = raw_cdata.as_bytes();
+                    let mut ci = 0usize;
+                    let mut chunk = 0usize;
+                    while ci < cb.len() {
+                        if cb[ci] == b'\r' {
+                            if ci > chunk {
+                                text_buf.push_str(&raw_cdata[chunk..ci]);
+                            }
+                            text_buf.push('\n');
+                            if cb.get(ci + 1) == Some(&b'\n') {
+                                ci += 2;
+                            } else {
+                                ci += 1;
+                            }
+                            chunk = ci;
+                        } else {
+                            ci += 1;
+                        }
+                    }
+                    if chunk < cb.len() {
+                        text_buf.push_str(&raw_cdata[chunk..]);
+                    }
+                    saw_cdata = true;
+                    self.pos = cdata_start + rel_end + 3;
+                } else if self.rest().starts_with("<?") {
+                    self.skip_pi()?;
+                } else if self.rest().starts_with("<!") {
+                    return Err(format!(
+                        "XML line {}: unexpected declaration inside '<{tag_name}>'",
+                        self.line_at(self.pos)
+                    ));
+                } else {
+                    let (child_name, child_val) = self.parse_element()?;
+                    if let Some(&idx) = child_index.get(&child_name) {
+                        let slot = &mut children[idx].1;
+                        match slot {
+                            Value::Array(items) => items.push(child_val),
+                            prev => {
+                                let first = std::mem::replace(prev, Value::Null);
+                                *prev = Value::Array(vec![first, child_val]);
+                            }
+                        }
+                    } else {
+                        let idx = children.len();
+                        child_index.insert(child_name.clone(), idx);
+                        children.push((child_name, child_val));
+                    }
+                }
+            } else {
+                let text_start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'<' {
+                    self.pos += 1;
+                }
+                let raw_text = &self.input[text_start..self.pos];
+                if raw_text.contains("]]>") {
+                    return Err(format!(
+                        "XML line {}: ']]>' is not allowed in character data",
+                        self.line_at(text_start)
+                    ));
+                }
+                self.decode_entities(raw_text, text_start, &mut text_buf)?;
+            }
+        }
+
+        self.depth -= 1;
+
+        let val = if !children.is_empty() {
+            let mut entries = attrs;
+            entries.extend(children);
+            if saw_cdata || !text_buf.trim().is_empty() {
+                let content = if saw_cdata {
+                    text_buf
+                } else {
+                    text_buf.trim().to_string()
+                };
+                if !content.is_empty() || saw_cdata {
+                    entries.push(("#text".to_string(), Value::Str(content)));
+                }
+            }
+            Value::Object(entries)
+        } else if !attrs.is_empty() {
+            if !text_buf.is_empty() || saw_cdata {
+                attrs.push(("#text".to_string(), Value::Str(text_buf)));
+            }
+            Value::Object(attrs)
+        } else {
+            Value::Str(text_buf)
+        };
+
+        Ok((tag_name, val))
+    }
+
+    fn parse_document(&mut self) -> Result<Value, String> {
+        // Prolog: whitespace, XML declaration / PIs, comments, and optional DOCTYPE.
+        let mut saw_doctype = false;
+        loop {
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return Err("XML: empty document (expected root element)".to_string());
+            }
+            if self.rest().starts_with("<?") {
+                self.skip_pi()?;
+            } else if self.bytes[self.pos..].starts_with(b"<!--") {
+                self.skip_comment()?;
+            } else if self.rest().starts_with("<!DOCTYPE") {
+                if saw_doctype {
+                    return Err(format!(
+                        "XML line {}: duplicate DOCTYPE declaration",
+                        self.line_at(self.pos)
+                    ));
+                }
+                saw_doctype = true;
+                self.skip_doctype()?;
+            } else if self.rest().starts_with("</") {
+                return Err(format!(
+                    "XML line {}: unexpected closing tag before root element",
+                    self.line_at(self.pos)
+                ));
+            } else if self.bytes[self.pos] == b'<' {
+                break;
+            } else {
+                return Err(format!(
+                    "XML line {}: unexpected character data before root element",
+                    self.line_at(self.pos)
+                ));
+            }
+        }
+
+        let (root_name, root_val) = self.parse_element()?;
+
+        // Epilog: only whitespace, comments, and PIs are permitted after root element.
+        loop {
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                break;
+            }
+            if self.rest().starts_with("<!--") {
+                self.skip_comment()?;
+            } else if self.rest().starts_with("<?") {
+                self.skip_pi()?;
+            } else {
+                return Err(format!(
+                    "XML line {}: unexpected content after root element '</{root_name}>'",
+                    self.line_at(self.pos)
+                ));
+            }
+        }
+
+        Ok(Value::Object(vec![(root_name, root_val)]))
+    }
+}
+
+/// Parse an XML 1.0 document (elements, `@attr` attributes, `#text` mixed/attributed text,
+/// repeated sibling tags as arrays, CDATA, comments, PIs, entity decoding, and strict 128-level
+/// nesting depth limits) into a `Value::Object` keyed by the root element name.
+pub fn parse_xml(input: &str) -> Result<Value, String> {
+    XmlParser::new(input).parse_document()
+}
+
+pub fn emit_xml(val: &Value) -> Result<String, String> {
+    emit_xml_with_options(val, &DataFormatOptions::default())
+}
+
+pub fn emit_xml_with_options(val: &Value, opts: &DataFormatOptions) -> Result<String, String> {
+    let mut out = OutBuf::in_memory();
+    let step = opts.effective_indent();
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        write_xml_root(&sorted, step, opts.compact, &mut out)?;
+    } else {
+        write_xml_root(val, step, opts.compact, &mut out)?;
+    }
+    if !out.ends_with_byte(b'\n') {
+        out.buf_mut().push('\n');
+    }
+    Ok(out.into_string())
+}
+
+fn write_xml_escaped_text(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'\r' => "&#13;",
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+fn write_xml_escaped_attr(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\n' => "&#10;",
+            b'\r' => "&#13;",
+            b'\t' => "&#9;",
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+fn write_xml_scalar(val: &Value, is_attr: bool, out: &mut String) -> Result<(), String> {
+    match val {
+        Value::Null => {}
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(i) => push_i64(out, *i),
+        Value::Float(f) => {
+            if f.is_finite() {
+                push_f64_with_decimal(out, *f);
+            }
+        }
+        Value::Str(s) => {
+            if is_attr {
+                write_xml_escaped_attr(s, out);
+            } else {
+                write_xml_escaped_text(s, out);
+            }
+        }
+        Value::Array(_) | Value::Object(_) => {
+            return Err("XML attribute or #text value must be a scalar".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn write_xml_root(
+    val: &Value,
+    step: usize,
+    compact: bool,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    out.buf_mut()
+        .push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    if !compact {
+        out.buf_mut().push('\n');
+    }
+    if let Value::Object(entries) = val {
+        if entries.len() == 1 {
+            let (root_key, root_val) = &entries[0];
+            if !root_key.starts_with('@')
+                && root_key != "#text"
+                && is_valid_xml_name(root_key)
+                && !matches!(root_val, Value::Array(_))
+            {
+                return write_xml_element(root_key, root_val, 0, step, compact, out);
+            }
+        }
+    }
+    write_xml_element("root", val, 0, step, compact, out)
+}
+
+fn write_xml_element(
+    tag: &str,
+    val: &Value,
+    depth: usize,
+    step: usize,
+    compact: bool,
+    out: &mut OutBuf<'_>,
+) -> Result<(), String> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(format!(
+            "XML: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded during serialization"
+        ));
+    }
+    if !is_valid_xml_name(tag) {
+        return Err(format!(
+            "XML element name '{tag}' is not a valid XML identifier"
+        ));
+    }
+
+    match val {
+        Value::Null => {
+            if !compact {
+                push_spaces(out.buf_mut(), depth * step);
+            }
+            out.buf_mut().push('<');
+            out.buf_mut().push_str(tag);
+            out.buf_mut().push_str("/>");
+            if !compact {
+                out.buf_mut().push('\n');
+            }
+            out.maybe_flush();
+            Ok(())
+        }
+        Value::Str(s) if s.is_empty() => {
+            if !compact {
+                push_spaces(out.buf_mut(), depth * step);
+            }
+            out.buf_mut().push('<');
+            out.buf_mut().push_str(tag);
+            out.buf_mut().push_str("/>");
+            if !compact {
+                out.buf_mut().push('\n');
+            }
+            out.maybe_flush();
+            Ok(())
+        }
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) => {
+            if !compact {
+                push_spaces(out.buf_mut(), depth * step);
+            }
+            let buf = out.buf_mut();
+            buf.push('<');
+            buf.push_str(tag);
+            buf.push('>');
+            write_xml_scalar(val, false, buf)?;
+            buf.push_str("</");
+            buf.push_str(tag);
+            buf.push('>');
+            if !compact {
+                buf.push('\n');
+            }
+            out.maybe_flush();
+            Ok(())
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                if !compact {
+                    push_spaces(out.buf_mut(), depth * step);
+                }
+                let buf = out.buf_mut();
+                buf.push('<');
+                buf.push_str(tag);
+                buf.push_str("/>");
+                if !compact {
+                    buf.push('\n');
+                }
+                out.maybe_flush();
+                return Ok(());
+            }
+            if !compact {
+                push_spaces(out.buf_mut(), depth * step);
+            }
+            {
+                let buf = out.buf_mut();
+                buf.push('<');
+                buf.push_str(tag);
+                buf.push('>');
+                if !compact {
+                    buf.push('\n');
+                }
+            }
+            for item in items {
+                write_xml_element("item", item, depth + 1, step, compact, out)?;
+            }
+            if !compact {
+                push_spaces(out.buf_mut(), depth * step);
+            }
+            {
+                let buf = out.buf_mut();
+                buf.push_str("</");
+                buf.push_str(tag);
+                buf.push('>');
+                if !compact {
+                    buf.push('\n');
+                }
+            }
+            out.maybe_flush();
+            Ok(())
+        }
+        Value::Object(entries) => {
+            let mut attrs: Vec<(&str, &Value)> = Vec::new();
+            let mut text_val: Option<&Value> = None;
+            let mut children: Vec<(&str, &Value)> = Vec::new();
+            for (k, v) in entries {
+                if let Some(attr_name) = k.strip_prefix('@') {
+                    if !is_valid_xml_name(attr_name) {
+                        return Err(format!(
+                            "XML attribute name '{attr_name}' is not a valid XML identifier"
+                        ));
+                    }
+                    attrs.push((attr_name, v));
+                } else if k == "#text" {
+                    text_val = Some(v);
+                } else {
+                    if !is_valid_xml_name(k) {
+                        return Err(format!(
+                            "XML element name '{k}' is not a valid XML identifier"
+                        ));
+                    }
+                    children.push((k.as_str(), v));
+                }
+            }
+
+            if !compact {
+                push_spaces(out.buf_mut(), depth * step);
+            }
+            {
+                let buf = out.buf_mut();
+                buf.push('<');
+                buf.push_str(tag);
+                for (attr_name, attr_v) in &attrs {
+                    buf.push(' ');
+                    buf.push_str(attr_name);
+                    buf.push_str("=\"");
+                    write_xml_scalar(attr_v, true, buf).map_err(|_| {
+                        format!("XML attribute '@{attr_name}' must be a scalar value")
+                    })?;
+                    buf.push('"');
+                }
+            }
+
+            if children.is_empty() {
+                match text_val {
+                    None | Some(Value::Null) => {
+                        out.buf_mut().push_str("/>");
+                        if !compact {
+                            out.buf_mut().push('\n');
+                        }
+                    }
+                    Some(Value::Str(s)) if s.is_empty() => {
+                        out.buf_mut().push_str("/>");
+                        if !compact {
+                            out.buf_mut().push('\n');
+                        }
+                    }
+                    Some(tv) => {
+                        let buf = out.buf_mut();
+                        buf.push('>');
+                        write_xml_scalar(tv, false, buf)?;
+                        buf.push_str("</");
+                        buf.push_str(tag);
+                        buf.push('>');
+                        if !compact {
+                            buf.push('\n');
+                        }
+                    }
+                }
+                out.maybe_flush();
+                return Ok(());
+            }
+
+            {
+                let buf = out.buf_mut();
+                buf.push('>');
+                if !compact {
+                    buf.push('\n');
+                }
+            }
+
+            if let Some(tv) = text_val {
+                if !matches!(tv, Value::Null) && !matches!(tv, Value::Str(s) if s.is_empty()) {
+                    if !compact {
+                        push_spaces(out.buf_mut(), (depth + 1) * step);
+                    }
+                    write_xml_scalar(tv, false, out.buf_mut())?;
+                    if !compact {
+                        out.buf_mut().push('\n');
+                    }
+                }
+            }
+
+            for (child_name, child_val) in children {
+                if let Value::Array(items) = child_val {
+                    for item in items {
+                        write_xml_element(child_name, item, depth + 1, step, compact, out)?;
+                    }
+                } else {
+                    write_xml_element(child_name, child_val, depth + 1, step, compact, out)?;
+                }
+            }
+
+            if !compact {
+                push_spaces(out.buf_mut(), depth * step);
+            }
+            {
+                let buf = out.buf_mut();
+                buf.push_str("</");
+                buf.push_str(tag);
+                buf.push('>');
+                if !compact {
+                    buf.push('\n');
+                }
+            }
+            out.maybe_flush();
+            Ok(())
+        }
+    }
+}
+
+// ============================================================================
 // CSV / TSV (RFC 4180)
 // ============================================================================
 
@@ -4926,5 +6296,237 @@ key = value
         let deep_sec = format!("[{}]\nk = 1\n", vec!["a"; 140].join("."));
         assert!(parse_ini(&deep_sec).unwrap_err().contains("nesting depth"));
         assert!(emit_ini(&Value::Array(vec![Value::Int(1)])).is_err());
+    }
+
+    #[test]
+    fn env_parse_emit_roundtrip_quotes_escapes_multiline_comments_flattening_and_errors() {
+        let env_src = "\u{feff}\
+# leading comment\r\n\
+\r\n\
+APP_NAME=convto # inline comment\r\n\
+export PORT=8080\r\n\
+EXPORT_DIR=/var/exports\r\n\
+COLOR=#ff00aa\r\n\
+EMPTY=\r\n\
+ONLY_COMMENT=   # ignored\r\n\
+SINGLE='C:\\Users\\demo\\#keep'\r\n\
+DOUBLE=\"line1\\nline2\\t\\\"quoted\\\"\\\\end\"\r\n\
+MULTI_DOUBLE=\"first\r\nsecond\"\r\n\
+MULTI_SINGLE='alpha\r\nbeta'\r\n\
+DUP=first\r\n\
+DUP=second\r\n\
+";
+        let parsed = parse_env(env_src).unwrap();
+        let expected = obj(vec![
+            ("APP_NAME", Value::Str("convto".into())),
+            ("PORT", Value::Str("8080".into())),
+            ("EXPORT_DIR", Value::Str("/var/exports".into())),
+            ("COLOR", Value::Str("#ff00aa".into())),
+            ("EMPTY", Value::Str(String::new())),
+            ("ONLY_COMMENT", Value::Str(String::new())),
+            ("SINGLE", Value::Str("C:\\Users\\demo\\#keep".into())),
+            ("DOUBLE", Value::Str("line1\nline2\t\"quoted\"\\end".into())),
+            ("MULTI_DOUBLE", Value::Str("first\nsecond".into())),
+            ("MULTI_SINGLE", Value::Str("alpha\nbeta".into())),
+            ("DUP", Value::Str("second".into())),
+        ]);
+        assert_eq!(parsed, expected);
+
+        // ENV -> JSON -> ENV and ENV -> YAML -> ENV round-trip losslessly.
+        let as_json = convert_data(env_src, Format::Env, Format::Json).unwrap();
+        let back_env = convert_data(&as_json, Format::Json, Format::Env).unwrap();
+        assert_eq!(parse_env(&back_env).unwrap(), expected);
+
+        let as_yaml = convert_data(env_src, Format::Env, Format::Yaml).unwrap();
+        let yaml_env = convert_data(&as_yaml, Format::Yaml, Format::Env).unwrap();
+        assert_eq!(parse_env(&yaml_env).unwrap(), expected);
+
+        // Nested objects flatten cleanly with '_' and respect --sort-keys.
+        let sorted_opts = DataFormatOptions {
+            compact: false,
+            sort_keys: true,
+            indent: None,
+        };
+        let flattened = convert_data_with_options(
+            r#"{"z":true,"db":{"port":5432,"host":"localhost"},"tags":["a","b"],"empty":null}"#,
+            Format::Json,
+            Format::Env,
+            &sorted_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            flattened,
+            "db_host=localhost\ndb_port=5432\nempty=\ntags=\"[\\\"a\\\",\\\"b\\\"]\"\nz=true\n"
+        );
+        let reparsed_flat = parse_env(&flattened).unwrap();
+        assert_eq!(
+            reparsed_flat,
+            obj(vec![
+                ("db_host", Value::Str("localhost".into())),
+                ("db_port", Value::Str("5432".into())),
+                ("empty", Value::Str(String::new())),
+                ("tags", Value::Str("[\"a\",\"b\"]".into())),
+                ("z", Value::Str("true".into())),
+            ])
+        );
+
+        // Reject malformed ENV inputs with 1-based line numbers.
+        for (bad, needle) in [
+            ("=missing_key\n", "empty key"),
+            ("NO_EQUALS_HERE\n", "expected 'KEY=VALUE'"),
+            ("BAD KEY=1\n", "invalid key"),
+            ("UNTERM=\"hello\n", "unterminated double-quoted"),
+            ("UNTERM='hello\n", "unterminated single-quoted"),
+            ("TRAIL=\"ok\" junk\n", "unexpected trailing"),
+        ] {
+            let err = parse_env(bad).unwrap_err();
+            assert!(
+                err.contains("ENV line 1:") && err.contains(needle),
+                "bad={bad:?} err={err}"
+            );
+        }
+
+        // Reject non-object roots, invalid keys, and flattened key collisions on emit.
+        assert!(emit_env(&Value::Array(vec![Value::Int(1)])).is_err());
+        assert!(emit_env(&obj(vec![("bad key", Value::Str("x".into()))])).is_err());
+        let collision = obj(vec![
+            ("a_b", Value::Str("1".into())),
+            ("a", obj(vec![("b", Value::Str("2".into()))])),
+        ]);
+        assert!(emit_env(&collision).unwrap_err().contains("collision"));
+    }
+
+    #[test]
+    fn xml_parse_emit_roundtrip_attributes_cdata_entities_repeated_tags_and_errors() {
+        let xml_src = "\u{feff}\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<!-- catalog comment -->\r\n\
+<!DOCTYPE catalog [ <!ENTITY ignored \"never_expanded\"> ]>\r\n\
+<catalog version=\"2.0\">\r\n\
+  <book id=\"b1\" lang='en'>\r\n\
+    <title>Tom &amp; Jerry &lt;1&gt; &#65; &#x1F600;</title>\r\n\
+    <raw><![CDATA[a < b & c > d]]></raw>\r\n\
+    <note>  keep spaces  </note>\r\n\
+    <empty/>\r\n\
+    <tag name=\"classic\"/>\r\n\
+  </book>\r\n\
+  <book id=\"b2\" lang=\"de\">\r\n\
+    <title>&quot;Rust&apos;s&quot; CLI</title>\r\n\
+    <price currency=\"EUR\">19.99</price>\r\n\
+  </book>\r\n\
+</catalog>\r\n\
+<?pi trailing?>\r\n\
+";
+        let parsed = parse_xml(xml_src).unwrap();
+        let expected = obj(vec![(
+            "catalog",
+            obj(vec![
+                ("@version", Value::Str("2.0".into())),
+                (
+                    "book",
+                    Value::Array(vec![
+                        obj(vec![
+                            ("@id", Value::Str("b1".into())),
+                            ("@lang", Value::Str("en".into())),
+                            ("title", Value::Str("Tom & Jerry <1> A \u{1f600}".into())),
+                            ("raw", Value::Str("a < b & c > d".into())),
+                            ("note", Value::Str("  keep spaces  ".into())),
+                            ("empty", Value::Str(String::new())),
+                            ("tag", obj(vec![("@name", Value::Str("classic".into()))])),
+                        ]),
+                        obj(vec![
+                            ("@id", Value::Str("b2".into())),
+                            ("@lang", Value::Str("de".into())),
+                            ("title", Value::Str("\"Rust's\" CLI".into())),
+                            (
+                                "price",
+                                obj(vec![
+                                    ("@currency", Value::Str("EUR".into())),
+                                    ("#text", Value::Str("19.99".into())),
+                                ]),
+                            ),
+                        ]),
+                    ]),
+                ),
+            ]),
+        )]);
+        assert_eq!(parsed, expected);
+
+        // XML -> JSON -> XML and XML -> YAML -> XML preserve full structure losslessly.
+        let as_json = convert_data(xml_src, Format::Xml, Format::Json).unwrap();
+        let back_xml = convert_data(&as_json, Format::Json, Format::Xml).unwrap();
+        assert_eq!(parse_xml(&back_xml).unwrap(), expected);
+
+        let as_yaml = convert_data(xml_src, Format::Xml, Format::Yaml).unwrap();
+        let yaml_xml = convert_data(&as_yaml, Format::Yaml, Format::Xml).unwrap();
+        assert_eq!(parse_xml(&yaml_xml).unwrap(), expected);
+
+        // Compact, --indent 4, and --sort-keys options work cleanly on XML.
+        let compact_sorted = DataFormatOptions {
+            compact: true,
+            sort_keys: true,
+            indent: None,
+        };
+        let xml_compact = convert_data_with_options(
+            r#"{"app":{"@z":"1","@a":"2","b":"two","a":"one"}}"#,
+            Format::Json,
+            Format::Xml,
+            &compact_sorted,
+        )
+        .unwrap();
+        assert_eq!(
+            xml_compact,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><app a=\"2\" z=\"1\"><a>one</a><b>two</b></app>\n"
+        );
+        let indent4 = DataFormatOptions {
+            compact: false,
+            sort_keys: true,
+            indent: Some(4),
+        };
+        let xml_indent4 =
+            convert_data_with_options(r#"{"z":1,"a":2}"#, Format::Json, Format::Xml, &indent4)
+                .unwrap();
+        assert_eq!(
+            xml_indent4,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n    <a>2</a>\n    <z>1</z>\n</root>\n"
+        );
+
+        // Root array wraps cleanly into <root><item>...</item></root>.
+        let arr_xml = emit_xml(&Value::Array(vec![Value::Int(1), Value::Int(2)])).unwrap();
+        assert!(arr_xml.contains("<root>"));
+        assert!(arr_xml.contains("<item>1</item>"));
+        assert!(parse_xml(&arr_xml).is_ok());
+
+        // Reject malformed XML, entity edge cases, and depth bombs.
+        for bad in [
+            "",
+            "   ",
+            "<a/><b/>",
+            "<a><b></a></b>",
+            "<a>unclosed",
+            "<a x=\"1\" x=\"2\"/>",
+            "<a x=\"1\"y=\"2\"/>",
+            "<a x=\"bad<val\"/>",
+            "<!-- unclosed",
+            "<!-- bad -- comment --><a/>",
+            "<a><![CDATA[unclosed</a>",
+            "<a>bad ]]> text</a>",
+            "<a>&unknown;</a>",
+            "<a>stray & ampersand</a>",
+            "<a>&#0;</a>",
+            "<a>&#xD800;</a>",
+            "<a>&#x110000;</a>",
+            "<a>&#;</a>",
+            "<a>&#xZZ;</a>",
+            "<?xml unclosed",
+            "<!DOCTYPE root [ > <root/>",
+            "<1bad/>",
+            "</a>",
+        ] {
+            assert!(parse_xml(bad).is_err(), "expected error for XML: {bad:?}");
+        }
+
+        let deep_xml = format!("{}ok{}", "<a>".repeat(129), "</a>".repeat(129));
+        assert!(parse_xml(&deep_xml).unwrap_err().contains("nesting depth"));
     }
 }

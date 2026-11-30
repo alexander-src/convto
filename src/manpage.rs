@@ -18,7 +18,10 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-format\fR \fBtext\fR|\fBjson\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
 .br
 .B convto query
-[\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIEXPR\fR \fIFILE\fR
+[\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIEXPR\fR \fIFILE\fR
+.br
+.B convto validate
+[\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-fail\-fast\fR] [\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
 .br
 .B convto info
 [\fB\-\-json\fR] [\fB\-r\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-\fR] \fIFILE\fR...
@@ -45,8 +48,8 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .SH DESCRIPTION
 .B convto
 converts, optimizes, and inspects images, audio, video, GIFs, PDFs, documents,
-archives, and structured data files (JSON, JSONL/NDJSON, YAML, TOML, INI, CSV,
-TSV) from the command line or Linux file manager context menus (Dolphin,
+archives, and structured data files (JSON, JSONL/NDJSON, YAML, TOML, INI, ENV,
+XML, CSV, TSV) from the command line or Linux file manager context menus (Dolphin,
 Nautilus, Nemo, Thunar).
 Structured data conversions and header inspection run natively in Rust with zero
 external crate dependencies; media, image, PDF, document, and archive conversions
@@ -65,24 +68,33 @@ perceptual quality level (\fB\-q\fR), or lossless metadata strip (\fB\-\-lossles
 .TP
 .B diff \fIFILE_A\fR \fIFILE_B\fR
 Semantically compare two structured data files (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR,
-\fByaml\fR, \fBtoml\fR, \fBini\fR, \fBcsv\fR, or \fBtsv\fR), including cross\-format
-pairs. Ignores key ordering and formatting, reporting \fBadded\fR, \fBremoved\fR,
-\fBchanged\fR, and \fBtype_changed\fR paths such as \fB$.server.port\fR or
-\fB$.items[2].name\fR.
+\fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR),
+including cross\-format pairs. Ignores key ordering and formatting, reporting
+\fBadded\fR, \fBremoved\fR, \fBchanged\fR, and \fBtype_changed\fR paths such as
+\fB$.server.port\fR or \fB$.items[2].name\fR.
 .TP
 .B query \fIEXPR\fR \fIFILE\fR
 Extract values by path from any structured data file (\fBjson\fR,
-\fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBcsv\fR, or
-\fBtsv\fR). Supports dotted keys (\fBpackage.version\fR, \fB$.server.port\fR),
-quoted bracket keys (\fB$["weird.key"]\fR), array indices including negative
-indices (\fBitems[0].name\fR, \fBitems[\-1]\fR), and wildcard projections
+\fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR,
+\fBxml\fR, \fBcsv\fR, or \fBtsv\fR). Supports dotted keys (\fBpackage.version\fR,
+\fB$.server.port\fR), XML attributes (\fBcatalog.book[0].@id\fR), quoted bracket
+keys (\fB$["weird.key"]\fR), array indices including negative indices
+(\fBitems[0].name\fR, \fBitems[\-1]\fR), and wildcard projections
 (\fBitems[*].name\fR).
+.TP
+.B validate \fIPATH\fR...
+Validate syntax and structure across structured data files (\fBjson\fR,
+\fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR/\fBdotenv\fR,
+\fBxml\fR, \fBcsv\fR, or \fBtsv\fR) without external tools. Auto\-detects formats
+by extension (including \fB.env\fR and \fB.env.*\fR) or forces one with
+\fB\-\-from\fR.
 .TP
 .BR info ", " probe " \fIFILE\fR..."
 Inspect file size, extension vs magic\-byte format (flagging misnamed files),
 image dimensions, JPEG EXIF orientation, audio header specs, PDF version and page
 count, JSONL/NDJSON record counts and first\-record keys, INI section and key
-counts, ZIP entry counts and compression ratios, GZIP flags/filename/mtime/ISIZE,
+counts, ENV variable and export counts, XML root element, element count, and max
+depth, ZIP entry counts and compression ratios, GZIP flags/filename/mtime/ISIZE,
 MP4/MOV/M4A duration, timescale, and dimensions, font container format and table
 counts (TrueType, OpenType, WOFF, WOFF2), shrinkability, and valid conversion
 targets without requiring \fBffprobe\fR.
@@ -153,17 +165,17 @@ Strip EXIF, GPS, and container metadata during conversion or shrinking.
 Preserve EXIF, GPS, and container metadata. Conflicts with \fB\-\-strip\-metadata\fR.
 .TP
 .B \-\-compact
-Emit minified single\-line JSON (and compact YAML, TOML, or INI output). Conflicts
-with \fB\-\-indent\fR. Passing structured\-data formatting flags reformats matching
-inputs without requiring \fB\-\-force\fR.
+Emit minified single\-line JSON (and compact YAML, TOML, INI, or XML output).
+Conflicts with \fB\-\-indent\fR. Passing structured\-data formatting flags
+reformats matching inputs without requiring \fB\-\-force\fR.
 .TP
 .B \-\-sort\-keys
 Deterministically sort object keys recursively for JSON, JSONL/NDJSON, YAML,
-TOML, and INI output, and sort derived CSV/TSV column headers.
+TOML, INI, ENV, and XML output, and sort derived CSV/TSV column headers.
 .TP
 .B \-\-indent \fI1\-8\fR
-Set indentation width in spaces for JSON and YAML output (default 2). Conflicts
-with \fB\-\-compact\fR.
+Set indentation width in spaces for JSON, YAML, and XML output (default 2).
+Conflicts with \fB\-\-compact\fR.
 .TP
 .BR \-j ", " \-\-jobs " \fI1\-128\fR"
 Number of parallel worker threads for batch processing.
@@ -229,12 +241,12 @@ Atomically replace the original file instead of writing a \fB\-shrunk\fR sibling
 .TP
 .B \-\-gui
 Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
-.SS Diff and Query Options
+.SS Diff, Query, and Validate Options
 .TP
 .B \-\-format \fIFMT\fR
 Select output format: \fBtext\fR (default) or \fBjson\fR for \fBconvto diff\fR,
-or \fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, or \fBraw\fR for
-\fBconvto query\fR.
+or \fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBenv\fR,
+\fBxml\fR, or \fBraw\fR for \fBconvto query\fR.
 .TP
 .BR \-r ", " \-\-raw
 For \fBconvto query\fR, print unquoted scalar strings, numbers, and booleans
@@ -243,6 +255,18 @@ directly (one value per line when projecting an array of scalars).
 .B \-\-max\-changes \fIN\fR
 Cap the number of displayed differences (\fIN\fR >= 1) in \fBconvto diff\fR
 while still reporting \fBtotal_changes\fR and \fBtruncated\fR.
+.TP
+.B \-\-from \fIFMT\fR
+Force the structured data parser format in \fBconvto validate\fR (\fBjson\fR,
+\fBjsonl\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR,
+\fBcsv\fR, or \fBtsv\fR).
+.TP
+.B \-\-fail\-fast
+Stop \fBconvto validate\fR immediately after the first invalid file.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress normal output in \fBconvto validate\fR and signal status via exit code
+only.
 .SS Desktop Integration Options
 .TP
 .B \-\-desktop \fIauto|dolphin|nautilus|nemo|thunar|all\fR
@@ -273,12 +297,14 @@ Embed an explicit \fBconvto\fR executable path in generated desktop menus.
 .TP
 .B 0
 Command completed with zero file failures, \fBconvto diff\fR found files
-semantically equal, or \fBconvto query\fR resolved the requested path.
+semantically equal, \fBconvto query\fR resolved the requested path, or
+\fBconvto validate\fR found all files valid.
 .TP
 .B 1
-One or more files failed during conversion, shrinking, inspection, or desktop
-integration, writing the requested manifest failed, \fBconvto diff\fR found
-semantic differences, or \fBconvto query\fR did not find the requested path.
+One or more files failed during conversion, shrinking, inspection, validation,
+or desktop integration, writing the requested manifest failed, \fBconvto diff\fR
+found semantic differences, or \fBconvto query\fR did not find the requested
+path.
 .TP
 .B 2
 Invalid CLI options, unknown subcommand or target format, missing required
@@ -313,11 +339,18 @@ convto diff config.yaml config.json
 convto diff \-\-format json \-\-max\-changes 20 a.toml b.json
 .EE
 .TP
-Extract values from TOML, JSON, YAML, or INI files:
+Extract values from TOML, JSON, YAML, INI, ENV, or XML files:
 .EX
 convto query \-r package.version Cargo.toml
 convto query 'items[*].name' data.json
-convto query \-\-format yaml server settings.ini
+convto query \-r 'catalog.book[0].@id' books.xml
+convto query \-r DATABASE_URL .env
+.EE
+.TP
+Validate structured data files recursively with a JSON report:
+.EX
+convto validate \-r \-\-json ./configs
+convto validate \-\-from xml \-\-fail\-fast \-\-quiet payload.txt
 .EE
 .TP
 Inspect files without external tools:
@@ -376,10 +409,16 @@ mod tests {
             "\\-\\-format",
             "\\-\\-max\\-changes",
             "\\-\\-raw",
+            "\\-\\-from",
+            "\\-\\-fail\\-fast",
+            "\\-\\-quiet",
             "convto diff",
             "convto query",
+            "convto validate",
             "JSONL/NDJSON",
             "INI",
+            "ENV",
+            "XML",
             "WOFF2",
             "powershell",
             "discord\\-nitro",
