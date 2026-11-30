@@ -2,6 +2,17 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.9.0] - 2026-11-30
+
+### Added
+- Pure-Rust `convto flatten <path|->` and `convto unflatten <path|->` subcommands across all 9 structured data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`) and stdin (`-`, with `--from <fmt>`) (#36):
+  - `convto flatten` turns nested objects and arrays into deterministic delimited key-value pairs (`server.ports.0 = 8080`, `db.host = "localhost"`), supporting `--delimiter <str>` (rejecting empty delimiter with exit `2`), `--preserve-empty` (retaining empty `{}` and `[]` for exact round-trips), `--to`/`--format <json|yaml|toml|env|csv|tsv|ini>` (`env` emits flat `KEY=VAL`; `csv`/`tsv` emit `key,value` rows), `--compact`/`--sort-keys`/`--indent`, atomic `-o`/`--out <file>` writes, and `MAX_FLATTEN_DEPTH = 128`.
+  - `convto unflatten` reconstructs nested objects and arrays from flat delimited key-value objects and CSV/TSV `key,value` rows, supporting `--delimiter <str>`, `--no-arrays` (keeping numeric path segments as object keys; leading-zero multi-digit segments such as `"00123"` stay object keys), `--to`/`--format` across all 9 data formats, atomic `-o`/`--out <file>` writes, structural conflict detection (scalar vs container, array index vs object key), `MAX_FLATTEN_DEPTH = 128`, and a `MAX_UNFLATTEN_INDEX = 10_000` sparse-index DoS guard.
+- Pure-Rust transactional RFC 6902 JSON Patch subcommand (`convto patch <doc|-> <patch>`) across all 9 structured data formats and stdin (`-`) (#37):
+  - Implements all 6 RFC 6902 operations (`add`, `remove`, `replace`, `move`, `copy`, `test`) with strict RFC 6901 JSON Pointer decoding (single-pass `~1` to `/` and `~0` to `~`, invalid `~` escape rejection, leading-zero-free array indices, `-` array append, `move` proper-prefix cycle rejection, and `MAX_PATCH_DEPTH = 128`), accepting JSON, YAML, or TOML (`[[ops]]`/`[[patch]]`/`[[items]]`) patch files.
+  - Executes all operations on an isolated working copy so a failing `test` or error never partially modifies `-o`/`--out` or `-i`/`--in-place`, with dry-run `--check`, `--to`/`--format`, `--from <fmt>`, `--compact`/`--sort-keys`/`--indent`, `--json` status output, and exit codes `0` (applied), `1` (`test` mismatch with op index, path, expected, and actual values), and `2` (invalid patch, pointer, missing target, self-move cycle, or CLI error).
+- Updated bash, zsh, fish, and PowerShell completions, `convto man` manual page, and unit, CLI integration, and fuzz tests covering `flatten`, `unflatten`, and `patch` (#36, #37).
+
 ## [0.8.0] - 2026-11-30
 
 ### Added
