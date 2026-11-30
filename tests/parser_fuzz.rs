@@ -15,6 +15,7 @@ use convto::info::{
     probe_wasm_info, probe_xml_info, probe_xz_info, probe_zip_info, probe_zstd_info,
 };
 use convto::merge::{merge_values, ArrayMergeStrategy};
+use convto::patch::{apply_patch, parse_json_pointer, parse_patch_ops};
 use convto::query::{
     apply_query_options, eval_query, parse_query_path, parse_select_fields, parse_where_clause,
     QueryOptions,
@@ -209,6 +210,7 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
             );
         }
         let _ = parse_select_fields(&input);
+        let _ = parse_json_pointer(&input);
 
         let src_fmt = formats[rng.gen_range(formats.len())];
         let dst_fmt = formats[rng.gen_range(formats.len())];
@@ -236,6 +238,7 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         let _ = is_valid_uri(&input);
         let _ = is_valid_email(&input);
         let _ = is_valid_ipv4(&input);
+        let _ = parse_json_pointer(&input);
     }
 
     // 3. Adversarial deep-nesting bombs across JSON, JSONL, YAML (block + flow), TOML, INI, and XML.
@@ -838,6 +841,10 @@ fn fuzz_structured_roundtrip_invariants() {
         let _ = flatten_value(&a, ".", false);
         let _ = unflatten_value(&a, ".", false);
         let _ = unflatten_value(&a, ".", true);
+        // Arbitrary random trees treated as RFC 6902 patch arrays never panic.
+        if let Ok(ops) = parse_patch_ops(&b) {
+            let _ = apply_patch(&a, &ops);
+        }
         let ja = emit_json(&a);
         let jb = emit_json(&b);
         let _ = unified_line_diff(Path::new("fuzz.json"), &ja, &jb);

@@ -23,6 +23,9 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .B convto merge
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
 .br
+.B convto patch
+[\fB\-\-check\fR|\fB\-i\fR|\fB\-\-in\-place\fR|\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIDOC\fR|\fB\-\fR \fIPATCH\fR
+.br
 .B convto flatten
 [\fB\-\-delimiter\fR \fISTR\fR] [\fB\-\-preserve\-empty\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
 .br
@@ -112,6 +115,17 @@ formats (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR
 left\-to\-right with overlay keys winning, while arrays follow
 \fB\-\-array\-strategy\fR (\fBreplace\fR, \fBappend\fR, or \fBunique\fR).
 Writes atomically to \fB\-o\fR/\fB\-\-out\fR or prints to standard output.
+.TP
+.B patch \fIDOC\fR|\fB\-\fR \fIPATCH\fR
+Transactionally apply an RFC 6902 JSON Patch (\fBadd\fR, \fBremove\fR,
+\fBreplace\fR, \fBmove\fR, \fBcopy\fR, \fBtest\fR) with RFC 6901 JSON Pointers
+(\fB~1\fR to \fB/\fR, \fB~0\fR to \fB~\fR, \fB\-\fR array append) to any of
+the 9 structured data formats or standard input (\fB\-\fR). Accepts JSON, YAML,
+or TOML (\fB[[ops]]\fR/\fB[[patch]]\fR/\fB[[items]]\fR) patch files. Writes to
+stdout, atomically to \fB\-o\fR/\fB\-\-out\fR, atomically replaces \fIDOC\fR
+with \fB\-i\fR/\fB\-\-in\-place\fR, or verifies without writing via
+\fB\-\-check\fR. Exits \fB1\fR on \fBtest\fR failure (leaving output untouched)
+and \fB2\fR on malformed patches, invalid pointers, or missing targets.
 .TP
 .B flatten \fIPATH\fR|\fB\-\fR
 Flatten a nested structured data file (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR,
@@ -554,6 +568,14 @@ Deep\-merge YAML, TOML, and ENV overlays into a single sorted JSON file:
 convto merge \-\-array\-strategy unique \-\-sort\-keys base.yaml prod.toml local.env \-o merged.json
 .EE
 .TP
+Apply an RFC 6902 JSON Patch across YAML, TOML, or JSON files atomically:
+.EX
+convto patch config.yaml changes.json \-o config.patched.yaml
+convto patch \-\-in\-place Cargo.toml bump.yaml
+convto patch \-\-check settings.json guard.patch.json
+cat config.yaml | convto patch \-\-from yaml \-\-to json \- changes.json
+.EE
+.TP
 Flatten nested configs to JSON, ENV, or CSV key,value rows and reconstruct with unflatten:
 .EX
 convto flatten \-\-delimiter _ \-\-format env config.yaml
@@ -665,6 +687,7 @@ mod tests {
             "convto diff",
             "convto query",
             "convto merge",
+            "convto patch",
             "convto flatten",
             "convto unflatten",
             "convto fmt",

@@ -5684,3 +5684,234 @@ fn cli_flatten_and_unflatten_across_formats_stdin_and_guards() {
         }
     }
 }
+
+#[test]
+fn cli_rfc6902_json_patch_end_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = TempWorkDir::new("rfc6902-patch");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Cross-format YAML doc patched with JSON patch (all 6 ops + ~0/~1 escapes + `-` append) -> atomic `-o`.
+    let yaml_doc = dir.path().join("config.yaml");
+    fs::write(
+        &yaml_doc,
+        "\"a/b\": 1\n\"c~d\": old\nports:\n  - 80\n  - 443\nmeta:\n  env: staging\n  temp: dropme\n",
+    )
+    .unwrap();
+    let json_patch = dir.path().join("changes.json");
+    fs::write(
+        &json_patch,
+        r#"[
+          {"op": "test",    "path": "/a~1b",       "value": 1},
+          {"op": "replace", "path": "/c~0d",       "value": "new"},
+          {"op": "add",     "path": "/ports/-",    "value": 8080},
+          {"op": "copy",    "path": "/env_backup", "from": "/meta/env"},
+          {"op": "move",    "path": "/moved_temp", "from": "/meta/temp"},
+          {"op": "remove",  "path": "/ports/0"}
+        ]"#,
+    )
+    .unwrap();
+
+    // Dry-run `--check --json` exits 0 without creating any output file.
+    let check_ok = Command::new(bin)
+        .args([
+            "patch",
+            "--check",
+            "--json",
+            yaml_doc.to_str().unwrap(),
+            json_patch.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        check_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    let check_txt = String::from_utf8(check_ok.stdout).unwrap();
+    assert!(check_txt.contains("\"status\":\"ok\""));
+    assert!(check_txt.contains("\"ops_applied\":6"));
+
+    let out_json = dir.path().join("patched.json");
+    let apply_out = Command::new(bin)
+        .args([
+            "patch",
+            yaml_doc.to_str().unwrap(),
+            json_patch.to_str().unwrap(),
+            "-o",
+            out_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        apply_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let patched_val = parse_json(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    assert_eq!(
+        patched_val,
+        parse_json(
+            r#"{
+              "a/b": 1,
+              "c~d": "new",
+              "ports": [443, 8080],
+              "meta": {"env": "staging"},
+              "env_backup": "staging",
+              "moved_temp": "dropme"
+            }"#
+        )
+        .unwrap()
+    );
+
+    // 2. TOML document patched `--in-place` with a YAML patch file.
+    let toml_doc = dir.path().join("app.toml");
+    fs::write(&toml_doc, "name = \"convto\"\nversion = \"0.8.0\"\n").unwrap();
+    let yaml_patch = dir.path().join("bump.yaml");
+    fs::write(
+        &yaml_patch,
+        "- op: test\n  path: /version\n  value: \"0.8.0\"\n- op: replace\n  path: /version\n  value: \"0.9.0\"\n",
+    )
+    .unwrap();
+    let ip_res = Command::new(bin)
+        .args([
+            "patch",
+            "--in-place",
+            toml_doc.to_str().unwrap(),
+            yaml_patch.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ip_res.status.code(), Some(0));
+    let updated_toml = convto::data::parse_toml(&fs::read_to_string(&toml_doc).unwrap()).unwrap();
+    assert_eq!(
+        updated_toml,
+        parse_json(r#"{"name":"convto","version":"0.9.0"}"#).unwrap()
+    );
+
+    // 3. Atomic transactional failure on `test` mismatch: exits 1 and leaves BOTH `--in-place`
+    //    source and `-o` destination untouched even after earlier `replace` ops!
+    let atomic_doc = dir.path().join("atomic.json");
+    let orig_atomic = "{\"ver\":1,\"mode\":\"safe\"}\n";
+    fs::write(&atomic_doc, orig_atomic).unwrap();
+    let dest_sentinel = dir.path().join("dest_untouched.json");
+    let orig_dest = "{\"sentinel\":true}\n";
+    fs::write(&dest_sentinel, orig_dest).unwrap();
+
+    let failing_toml_patch = dir.path().join("fail.toml");
+    fs::write(
+        &failing_toml_patch,
+        "[[ops]]\nop = \"replace\"\npath = \"/ver\"\nvalue = 2\n\n[[ops]]\nop = \"test\"\npath = \"/mode\"\nvalue = \"unsafe\"\n",
+    )
+    .unwrap();
+
+    let fail_out = Command::new(bin)
+        .args([
+            "patch",
+            "--json",
+            atomic_doc.to_str().unwrap(),
+            failing_toml_patch.to_str().unwrap(),
+            "-o",
+            dest_sentinel.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_json = String::from_utf8(fail_out.stdout).unwrap();
+    assert!(fail_json.contains("\"status\":\"test_failed\""));
+    assert!(fail_json.contains("\"path\":\"/mode\""));
+    assert_eq!(fs::read_to_string(&dest_sentinel).unwrap(), orig_dest);
+
+    let fail_ip = Command::new(bin)
+        .args([
+            "patch",
+            "--in-place",
+            atomic_doc.to_str().unwrap(),
+            failing_toml_patch.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_ip.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&atomic_doc).unwrap(), orig_atomic);
+
+    // 4. Stdin `-` with `--from yaml` and `--to json --compact`.
+    let mut stdin_child = Command::new(bin)
+        .args([
+            "patch",
+            "--from",
+            "yaml",
+            "--to",
+            "json",
+            "--compact",
+            "-",
+            yaml_patch.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"name: piped\nversion: \"0.8.0\"\n")
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert_eq!(stdin_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(stdin_out.stdout).unwrap(),
+        "{\"name\":\"piped\",\"version\":\"0.9.0\"}\n"
+    );
+
+    // 5. Exit-2 guards: malformed patch, invalid `~2` escape, leading-zero index, self-move cycle.
+    let bad_escape = dir.path().join("bad_esc.json");
+    fs::write(&bad_escape, r#"[{"op":"add","path":"/a~2b","value":1}]"#).unwrap();
+    let bad_idx = dir.path().join("bad_idx.json");
+    fs::write(&bad_idx, r#"[{"op":"add","path":"/ports/01","value":9}]"#).unwrap();
+    let bad_move = dir.path().join("bad_move.json");
+    fs::write(
+        &bad_move,
+        r#"[{"op":"move","from":"/meta","path":"/meta/sub"}]"#,
+    )
+    .unwrap();
+    let bad_shape = dir.path().join("bad_shape.json");
+    fs::write(&bad_shape, r#"{"op":"add","path":"/x","value":1}"#).unwrap();
+
+    for patch_file_path in [&bad_escape, &bad_idx, &bad_move, &bad_shape] {
+        let res = Command::new(bin)
+            .args([
+                "patch",
+                yaml_doc.to_str().unwrap(),
+                patch_file_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for {}, got {:?} stderr={}",
+            patch_file_path.display(),
+            res.status.code(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 6. All 4 shells expose `patch`.
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        assert!(
+            script.contains("patch"),
+            "{shell} completion missing 'patch'"
+        );
+    }
+}

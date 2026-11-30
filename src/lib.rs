@@ -52,6 +52,7 @@ pub mod gui;
 pub mod info;
 pub mod manpage;
 pub mod merge;
+pub mod patch;
 pub mod query;
 pub mod schema;
 pub mod shrink;
