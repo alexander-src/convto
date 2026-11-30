@@ -1,13 +1,15 @@
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::batch::write_json_quoted;
-use crate::data::parse_data;
+use crate::data::{parse_data, Value};
 use crate::format::{detect_format, Family, Format};
+use crate::schema::{validate_value_against_schema_with_coercion, SchemaViolation};
 use crate::shrink::format_bytes;
 
-/// Validation outcome for a single structured data file.
+/// Validation outcome for a single structured data file (or stdin `-`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationRecord {
     pub path: PathBuf,
@@ -15,6 +17,7 @@ pub struct ValidationRecord {
     pub valid: bool,
     pub error: Option<String>,
     pub bytes: u64,
+    pub violations: Vec<SchemaViolation>,
 }
 
 /// Aggregate result across one or more validated files.
@@ -24,6 +27,7 @@ pub struct ValidationReport {
     pub total: usize,
     pub passed: usize,
     pub failed: usize,
+    pub schema: Option<PathBuf>,
     pub files: Vec<ValidationRecord>,
 }
 
@@ -43,8 +47,128 @@ pub fn parse_data_format(raw: &str) -> Result<Format, String> {
     Ok(fmt)
 }
 
+fn validate_parsed_text(
+    path: PathBuf,
+    fmt: Format,
+    bytes: u64,
+    text: &str,
+    schema: Option<&Value>,
+) -> ValidationRecord {
+    match parse_data(text, fmt) {
+        Ok(val) => match schema {
+            Some(schema_val) => {
+                let coerce_delimited = matches!(fmt, Format::Csv | Format::Tsv);
+                match validate_value_against_schema_with_coercion(
+                    &val,
+                    schema_val,
+                    coerce_delimited,
+                ) {
+                    Ok(violations) if violations.is_empty() => ValidationRecord {
+                        path,
+                        format: Some(fmt),
+                        valid: true,
+                        error: None,
+                        bytes,
+                        violations,
+                    },
+                    Ok(violations) => {
+                        let count = violations.len();
+                        let noun = if count == 1 {
+                            "violation"
+                        } else {
+                            "violations"
+                        };
+                        ValidationRecord {
+                            path,
+                            format: Some(fmt),
+                            valid: false,
+                            error: Some(format!("{count} schema {noun}")),
+                            bytes,
+                            violations,
+                        }
+                    }
+                    Err(err) => ValidationRecord {
+                        path,
+                        format: Some(fmt),
+                        valid: false,
+                        error: Some(err),
+                        bytes,
+                        violations: Vec::new(),
+                    },
+                }
+            }
+            None => ValidationRecord {
+                path,
+                format: Some(fmt),
+                valid: true,
+                error: None,
+                bytes,
+                violations: Vec::new(),
+            },
+        },
+        Err(err) => ValidationRecord {
+            path,
+            format: Some(fmt),
+            valid: false,
+            error: Some(err),
+            bytes,
+            violations: Vec::new(),
+        },
+    }
+}
+
+/// Validate structured data read from `reader` (e.g. stdin `-`), defaulting to JSON when
+/// `forced_format` is `None`, and optionally enforcing a Draft 2020-12 JSON Schema.
+pub fn validate_reader_with_schema<R: Read>(
+    mut reader: R,
+    forced_format: Option<Format>,
+    schema: Option<&Value>,
+) -> ValidationRecord {
+    let fmt = forced_format.unwrap_or(Format::Json);
+    if fmt.family() != Family::Data {
+        return ValidationRecord {
+            path: PathBuf::from("-"),
+            format: Some(fmt),
+            valid: false,
+            error: Some(format!(
+                "Unsupported format '{fmt}' ({}): validate supports json, jsonl, yaml, toml, ini, env, xml, csv, tsv",
+                fmt.family()
+            )),
+            bytes: 0,
+            violations: Vec::new(),
+        };
+    }
+    let mut text = String::new();
+    if let Err(e) = reader.read_to_string(&mut text) {
+        return ValidationRecord {
+            path: PathBuf::from("-"),
+            format: Some(fmt),
+            valid: false,
+            error: Some(format!("Failed to read UTF-8 text from stdin: {e}")),
+            bytes: 0,
+            violations: Vec::new(),
+        };
+    }
+    let bytes = text.len() as u64;
+    validate_parsed_text(PathBuf::from("-"), fmt, bytes, &text, schema)
+}
+
 /// Validate a single file's syntax and structure using `forced_format` or auto-detection.
 pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRecord {
+    validate_file_with_schema(path, forced_format, None)
+}
+
+/// Validate a single file (or stdin when `path == "-"`) for syntax/structure and optionally
+/// against a Draft 2020-12 JSON Schema.
+pub fn validate_file_with_schema(
+    path: &Path,
+    forced_format: Option<Format>,
+    schema: Option<&Value>,
+) -> ValidationRecord {
+    if path == Path::new("-") {
+        return validate_reader_with_schema(std::io::stdin().lock(), forced_format, schema);
+    }
+
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -54,6 +178,7 @@ pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRe
                 valid: false,
                 error: Some(format!("File not found: {}", path.display())),
                 bytes: 0,
+                violations: Vec::new(),
             };
         }
         Err(e) => {
@@ -63,6 +188,7 @@ pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRe
                 valid: false,
                 error: Some(format!("Failed to stat {}: {e}", path.display())),
                 bytes: 0,
+                violations: Vec::new(),
             };
         }
     };
@@ -77,6 +203,7 @@ pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRe
                 path.display()
             )),
             bytes: 0,
+            violations: Vec::new(),
         };
     }
 
@@ -93,6 +220,7 @@ pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRe
                         f.family()
                     )),
                     bytes,
+                    violations: Vec::new(),
                 };
             }
             f
@@ -109,6 +237,7 @@ pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRe
                         f.family()
                     )),
                     bytes,
+                    violations: Vec::new(),
                 };
             }
             None => {
@@ -120,6 +249,7 @@ pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRe
                         "Unrecognized structured data format (use --from <fmt>)".to_string(),
                     ),
                     bytes,
+                    violations: Vec::new(),
                 };
             }
         },
@@ -134,26 +264,12 @@ pub fn validate_file(path: &Path, forced_format: Option<Format>) -> ValidationRe
                 valid: false,
                 error: Some(format!("Failed to read UTF-8 text: {e}")),
                 bytes,
+                violations: Vec::new(),
             };
         }
     };
 
-    match parse_data(&text, fmt) {
-        Ok(_) => ValidationRecord {
-            path: path.to_path_buf(),
-            format: Some(fmt),
-            valid: true,
-            error: None,
-            bytes,
-        },
-        Err(err) => ValidationRecord {
-            path: path.to_path_buf(),
-            format: Some(fmt),
-            valid: false,
-            error: Some(err),
-            bytes,
-        },
-    }
+    validate_parsed_text(path.to_path_buf(), fmt, bytes, &text, schema)
 }
 
 /// Validate a sequence of files, stopping immediately on the first failure when `fail_fast` is true.
@@ -162,12 +278,24 @@ pub fn validate_paths(
     forced_format: Option<Format>,
     fail_fast: bool,
 ) -> ValidationReport {
+    validate_paths_with_schema(paths, forced_format, fail_fast, None)
+}
+
+/// Validate a sequence of files (or stdin `-`) with an optional pre-loaded JSON Schema,
+/// stopping immediately on the first failure when `fail_fast` is true.
+pub fn validate_paths_with_schema(
+    paths: &[PathBuf],
+    forced_format: Option<Format>,
+    fail_fast: bool,
+    schema: Option<(&Path, &Value)>,
+) -> ValidationReport {
     let mut files = Vec::with_capacity(paths.len());
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let schema_val = schema.map(|(_, v)| v);
 
     for path in paths {
-        let rec = validate_file(path, forced_format);
+        let rec = validate_file_with_schema(path, forced_format, schema_val);
         let ok = rec.valid;
         files.push(rec);
         if ok {
@@ -185,19 +313,27 @@ pub fn validate_paths(
         total: files.len(),
         passed,
         failed,
+        schema: schema.map(|(p, _)| p.to_path_buf()),
         files,
     }
 }
 
 /// Format a `ValidationReport` as a deterministic single-document JSON report containing
-/// `path`, `format`, `valid`, `error`, and `bytes` for every validated file.
+/// `path`, `format`, `valid`, `error`, `bytes`, and (when validating against a schema)
+/// `schema` plus per-file `violations: [{path, keyword, message}]`.
 pub fn format_validation_json(report: &ValidationReport) -> String {
-    let mut out = String::with_capacity(128 + report.files.len() * 128);
+    let mut out = String::with_capacity(128 + report.files.len() * 160);
     let _ = write!(
         out,
-        "{{\"valid\":{},\"total\":{},\"passed\":{},\"failed\":{},\"files\":[",
+        "{{\"valid\":{},\"total\":{},\"passed\":{},\"failed\":{}",
         report.valid, report.total, report.passed, report.failed
     );
+    if let Some(ref schema_path) = report.schema {
+        out.push_str(",\"schema\":");
+        write_json_quoted(&schema_path.display().to_string(), &mut out);
+    }
+    out.push_str(",\"files\":[");
+    let include_violations = report.schema.is_some();
     for (idx, rec) in report.files.iter().enumerate() {
         if idx > 0 {
             out.push(',');
@@ -214,7 +350,24 @@ pub fn format_validation_json(report: &ValidationReport) -> String {
             Some(err) => write_json_quoted(err, &mut out),
             None => out.push_str("null"),
         }
-        let _ = write!(out, ",\"bytes\":{}}}", rec.bytes);
+        let _ = write!(out, ",\"bytes\":{}", rec.bytes);
+        if include_violations || !rec.violations.is_empty() {
+            out.push_str(",\"violations\":[");
+            for (v_idx, violation) in rec.violations.iter().enumerate() {
+                if v_idx > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"path\":");
+                write_json_quoted(&violation.path, &mut out);
+                out.push_str(",\"keyword\":");
+                write_json_quoted(&violation.keyword, &mut out);
+                out.push_str(",\"message\":");
+                write_json_quoted(&violation.message, &mut out);
+                out.push('}');
+            }
+            out.push(']');
+        }
+        out.push('}');
     }
     out.push_str("]}\n");
     out
@@ -238,6 +391,13 @@ pub fn format_validation_text(report: &ValidationReport) -> String {
                 "FAIL [{fmt_label}] {} ({size}): {msg}",
                 rec.path.display()
             );
+            for violation in &rec.violations {
+                let _ = writeln!(
+                    out,
+                    "  - {} [{}]: {}",
+                    violation.path, violation.keyword, violation.message
+                );
+            }
         }
     }
     let noun = if report.total == 1 { "file" } else { "files" };
@@ -382,5 +542,92 @@ mod tests {
         assert_eq!(parse_data_format("xml").unwrap(), Format::Xml);
         assert!(parse_data_format("png").is_err());
         assert!(parse_data_format("nope").is_err());
+    }
+
+    #[test]
+    fn validates_files_and_reader_against_schemas_and_formats_reports() {
+        let dir = TempDir::new("schema-enforce");
+        let schema_path = dir.write(
+            "users.schema.json",
+            br#"{
+              "type": "object",
+              "required": ["users"],
+              "properties": {
+                "users": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["id", "email"],
+                    "properties": {
+                      "id": {"type": "integer", "minimum": 1},
+                      "email": {"type": "string", "format": "email"}
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              }
+            }"#,
+        );
+        let schema_val = crate::schema::load_schema_file(&schema_path).unwrap();
+
+        let good_yaml = dir.write(
+            "good.yaml",
+            b"users:\n  - id: 1\n    email: alice@example.com\n",
+        );
+        let bad_json = dir.write(
+            "bad.json",
+            br#"{"users":[{"id":1,"email":"a@example.com"},{"id":0,"email":"bad","extra":true}]}"#,
+        );
+
+        let report = validate_paths_with_schema(
+            &[good_yaml, bad_json],
+            None,
+            false,
+            Some((&schema_path, &schema_val)),
+        );
+        assert!(!report.valid);
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.files[0].violations.len(), 0);
+        assert_eq!(report.files[1].violations.len(), 3);
+        assert_eq!(report.files[1].violations[0].path, "$.users[1].id");
+        assert_eq!(report.files[1].violations[0].keyword, "minimum");
+        assert_eq!(report.files[1].violations[1].path, "$.users[1].email");
+        assert_eq!(report.files[1].violations[1].keyword, "format");
+        assert_eq!(report.files[1].violations[2].path, "$.users[1].extra");
+        assert_eq!(
+            report.files[1].violations[2].keyword,
+            "additionalProperties"
+        );
+
+        let text = format_validation_text(&report);
+        assert!(text.contains("3 schema violations"));
+        assert!(text.contains("$.users[1].email [format]:"));
+        assert!(text.contains("$.users[1].extra [additionalProperties]:"));
+
+        let json_out = format_validation_json(&report);
+        assert!(parse_json(&json_out).is_ok());
+        assert!(json_out.contains("\"schema\":"));
+        assert!(json_out.contains("\"violations\":["));
+        assert!(json_out.contains("\"path\":\"$.users[1].email\""));
+        assert!(json_out.contains("\"keyword\":\"format\""));
+
+        // Reader / stdin helper works cleanly with optional schema and --from override.
+        let ok_reader = validate_reader_with_schema(
+            "users:\n  - id: 2\n    email: bob@example.org\n".as_bytes(),
+            Some(Format::Yaml),
+            Some(&schema_val),
+        );
+        assert!(ok_reader.valid);
+        assert_eq!(ok_reader.path, PathBuf::from("-"));
+
+        let bad_reader = validate_reader_with_schema(
+            br#"{"users":[{"id":2}]}"#.as_slice(),
+            None,
+            Some(&schema_val),
+        );
+        assert!(!bad_reader.valid);
+        assert_eq!(bad_reader.violations[0].path, "$.users[0].email");
+        assert_eq!(bad_reader.violations[0].keyword, "required");
     }
 }

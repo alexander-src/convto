@@ -40,7 +40,7 @@ const OUTPUT_FORMATS: &str = "text json yaml toml jsonl env xml raw";
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --array-strategy --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -79,7 +79,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -d -- "${{cur}}") )
             return 0
             ;;
-        --bin|--manifest|--out)
+        --bin|--manifest|--out|--schema)
             COMPREPLY=( $(compgen -f -- "${{cur}}") )
             return 0
             ;;
@@ -130,7 +130,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--array-strategy|--max-changes|--where|--select|--sort-by|--limit|--offset|--title|--preset|--desktop|--bin|--ext|--exclude|--manifest)
+            -o|--out|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--schema|--array-strategy|--max-changes|--where|--select|--sort-by|--limit|--offset|--title|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -258,6 +258,7 @@ _convto() {{
         '--raw[Print unquoted scalar output for query]' \
         '--format[Output format for diff or query]:format:(text json yaml toml jsonl env xml raw)' \
         '--from[Force structured data parser format for validate, merge, fmt, or stats]:format:({DATA_FORMATS})' \
+        '--schema[Validate against a Draft 2020-12 JSON Schema file]:schema:_files' \
         '--array-strategy[How to merge arrays in merge]:strategy:({ARRAY_STRATEGIES})' \
         '--check[Check canonical formatting without modifying files]' \
         '--diff[Print unified diff without modifying files in fmt]' \
@@ -410,6 +411,7 @@ complete -c convto -l indent -r -f -a "{INDENTS}" -d "Indentation spaces for JSO
 complete -c convto -l raw -d "Print unquoted scalar output for query"
 complete -c convto -l format -r -f -a "{OUTPUT_FORMATS}" -d "Output format for diff or query"
 complete -c convto -l from -r -f -a "{DATA_FORMATS}" -d "Force structured data parser format for validate or merge"
+complete -c convto -l schema -r -F -d "Validate against a Draft 2020-12 JSON Schema file"
 complete -c convto -l array-strategy -r -f -a "{ARRAY_STRATEGIES}" -d "How to merge arrays in merge"
 complete -c convto -l check -d "Check canonical formatting without modifying files"
 complete -c convto -l diff -d "Print unified diff without modifying files in fmt"
@@ -463,7 +465,7 @@ Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
         '-o', '--out', '--out-dir', '-q', '--quality', '-j', '--jobs',
         '-s', '--target-size', '--size', '-p', '--percent',
         '--profile', '--to', '--max-dim', '--resize', '--fps',
-        '--audio-bitrate', '--indent', '--format', '--from', '--array-strategy', '--max-changes',
+        '--audio-bitrate', '--indent', '--format', '--from', '--schema', '--array-strategy', '--max-changes',
         '--where', '--select', '--sort-by', '--limit', '--offset', '--title',
         '--preset', '--desktop', '--bin', '--ext', '--exclude', '--manifest'
     )
@@ -603,6 +605,7 @@ mod tests {
             "ext",
             "exclude",
             "from",
+            "schema",
             "out",
             "array-strategy",
             "check",

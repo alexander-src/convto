@@ -37,14 +37,14 @@ use convto::query::{
     format_query_value, parse_query_path, parse_select_fields, parse_where_clause,
     query_file_with_options, QueryError, QueryOptions, QueryOutputFormat,
 };
-use convto::schema::{schema_file, SchemaOptions, SchemaOutputFormat};
+use convto::schema::{load_schema_file, schema_file, SchemaOptions, SchemaOutputFormat};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
 };
 use convto::stats::{format_stats_json_line, format_stats_text, stats_file};
 use convto::validate::{
-    format_validation_json, format_validation_text, parse_data_format, validate_paths,
+    format_validation_json, format_validation_text, parse_data_format, validate_paths_with_schema,
 };
 use convto::walk::{
     item_out_dir, parse_exclude_pattern, parse_ext_filter, walk_inputs_with_options, InputItem,
@@ -144,6 +144,7 @@ enum CliAction {
     Validate {
         files: Vec<String>,
         from_format: Option<Format>,
+        schema: Option<PathBuf>,
         recursive: bool,
         ext_filter: Vec<String>,
         excludes: Vec<String>,
@@ -217,7 +218,7 @@ USAGE:\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
   convto stats [-r] [--from <fmt>] [--json] <path>...\n\
   convto schema [--title <title>] [--strict] [--no-formats] [--format json|yaml|toml] [--compact] [-o <file>] [--from <fmt>] <path|->\n\
-  convto validate [-r] [--from <fmt>] [--json] [--fail-fast] [--quiet] <path>...\n\
+  convto validate [--schema <file>] [-r] [--from <fmt>] [--json] [--fail-fast] [--quiet] <path|->...\n\
   convto info [--json] <file>...\n\
   convto targets <file>\n\
   convto formats\n\
@@ -524,30 +525,34 @@ EXAMPLES:\n\
         ),
         HelpTopic::Validate => println!(
             "USAGE:\n\
-  convto validate [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--fail-fast] [--quiet] [--] <path>...\n\
+  convto validate [--schema <file>] [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--fail-fast] [--quiet] [--] <path|->...\n\
 \n\
-Validate syntax and structure of structured data files (json, jsonl/ndjson,\n\
-yaml, toml, ini, env, xml, csv, tsv) with zero external tools. Formats are\n\
-auto-detected by extension (including .env and .env.*) or forced with --from.\n\
+Validate syntax, structure, and optional Draft 2020-12 JSON Schema conformance\n\
+across structured data files (json, jsonl/ndjson, yaml, toml, ini, env, xml,\n\
+csv, tsv) or stdin (-) with zero external tools. Formats are auto-detected by\n\
+extension (including .env and .env.*) or forced with --from (stdin defaults to\n\
+json). Schema files may be JSON, YAML, or TOML.\n\
 \n\
 OPTIONS:\n\
+      --schema <file>      Validate against a Draft 2020-12 JSON Schema (json, yaml, or toml)\n\
   -r, --recursive          Recursively validate structured data files in directories\n\
       --from <fmt>         Force parser format (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)\n\
       --ext <exts>         Filter walked files by extension (comma-separated or repeatable)\n\
       --exclude <glob>     Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
-      --json               Print machine-readable JSON report (path, format, valid, error, bytes)\n\
+      --json               Print machine-readable JSON report (includes schema and violations)\n\
       --fail-fast          Stop immediately on the first invalid file\n\
   -q, --quiet              Suppress normal validation output (use exit status only)\n\
 \n\
 EXIT STATUS:\n\
-  0  All validated files are valid\n\
-  1  One or more files failed validation\n\
-  2  Invalid CLI usage or unsupported --from format\n\
+  0  All validated inputs are valid\n\
+  1  One or more inputs failed syntax or schema validation\n\
+  2  Invalid CLI usage, unsupported --from format, or invalid/missing --schema file\n\
 \n\
 EXAMPLES:\n\
   convto validate config.json settings.yaml .env catalog.xml\n\
-  convto validate -r --json ./configs\n\
-  convto validate --from json --quiet payload.txt"
+  convto validate --schema users.schema.json users.yaml\n\
+  convto validate -r --schema config.schema.yaml --json ./configs\n\
+  cat payload.yaml | convto validate --schema event.schema.json --from yaml -"
         ),
         HelpTopic::Info => println!(
             "USAGE:\n\
@@ -712,6 +717,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut schema_title: Option<String> = None;
     let mut schema_strict = false;
     let mut schema_no_formats = false;
+    let mut validate_schema: Option<PathBuf> = None;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
     let mut all_menus = false;
@@ -1214,6 +1220,19 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 reject_bool_value(flag, inline_val)?;
                 schema_no_formats = true;
             }
+            "--schema" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--schema",
+                    "--schema requires a JSON Schema file path (json, yaml, or toml)",
+                )?;
+                if v.trim().is_empty() {
+                    return Err("--schema requires a non-empty schema file path".to_string());
+                }
+                validate_schema = Some(PathBuf::from(v));
+            }
             "--profile" => {
                 let v = take_opt_value(
                     args,
@@ -1639,7 +1658,20 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "validate" => {
             let files = positional[1..].to_vec();
             if files.is_empty() {
-                return Err("'convto validate' requires at least one file or directory".to_string());
+                return Err(
+                    "'convto validate' requires at least one file, directory, or '-' for stdin"
+                        .to_string(),
+                );
+            }
+            let stdin_count = files.iter().filter(|f| f.as_str() == "-").count();
+            if stdin_count > 1 {
+                return Err("stdin '-' may only be specified once in 'convto validate'".to_string());
+            }
+            if stdin_count > 0 && recursive {
+                return Err(
+                    "cannot combine '-r/--recursive' with stdin '-' in 'convto validate'"
+                        .to_string(),
+                );
             }
             let from_format = match from_format_arg.as_deref() {
                 Some(raw) => Some(parse_data_format(raw)?),
@@ -1648,6 +1680,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             Ok(CliAction::Validate {
                 files,
                 from_format,
+                schema: validate_schema,
                 recursive,
                 ext_filter,
                 excludes,
@@ -1913,6 +1946,7 @@ fn main() -> ExitCode {
         CliAction::Validate {
             files,
             from_format,
+            schema,
             recursive,
             ext_filter,
             excludes,
@@ -1922,6 +1956,7 @@ fn main() -> ExitCode {
         } => {
             let cfg = ValidateConfig {
                 from_format,
+                schema: schema.as_deref(),
                 recursive,
                 ext_filter: &ext_filter,
                 excludes: &excludes,
@@ -2456,6 +2491,7 @@ fn cmd_schema(path: &Path, opts: &SchemaOptions<'_>, json_output: bool) -> ExitC
 
 struct ValidateConfig<'a> {
     from_format: Option<Format>,
+    schema: Option<&'a Path>,
     recursive: bool,
     ext_filter: &'a [String],
     excludes: &'a [String],
@@ -2465,44 +2501,84 @@ struct ValidateConfig<'a> {
 }
 
 fn cmd_validate(files: &[String], cfg: &ValidateConfig<'_>) -> ExitCode {
+    let loaded_schema = match cfg.schema {
+        Some(schema_path) => match load_schema_file(schema_path) {
+            Ok(schema_val) => Some((schema_path, schema_val)),
+            Err(msg) => {
+                if !cfg.quiet {
+                    if cfg.json_output {
+                        println!(
+                            "{{\"valid\":false,\"schema\":{},\"error\":{}}}",
+                            json_quote(&schema_path.display().to_string()),
+                            json_quote(&msg)
+                        );
+                    } else {
+                        eprintln!("error: {msg}");
+                    }
+                }
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     let resolved_paths: Vec<PathBuf> =
         if cfg.recursive || !cfg.ext_filter.is_empty() || !cfg.excludes.is_empty() {
-            match walk_inputs_with_options(
-                files,
-                &WalkOptions {
-                    recursive: cfg.recursive,
-                    ext_filter: cfg.ext_filter,
-                    excludes: cfg.excludes,
-                    exclude_dir: None,
-                    exclude_file: None,
-                },
-            ) {
-                Ok(items) => items
-                    .into_iter()
-                    .filter(|it| {
-                        !it.from_dir
-                            || cfg.from_format.is_some()
-                            || !cfg.ext_filter.is_empty()
-                            || format_from_path(&it.path).map(Format::family) == Some(Family::Data)
-                    })
-                    .map(|it| it.path)
-                    .collect(),
-                Err(msg) => {
-                    if !cfg.quiet {
-                        if cfg.json_output {
-                            println!("{{\"valid\":false,\"error\":{}}}", json_quote(&msg));
-                        } else {
-                            eprintln!("error: {msg}");
-                        }
-                    }
-                    return ExitCode::from(2);
+            let mut out = Vec::new();
+            let mut walk_targets = Vec::new();
+            for f in files {
+                if f == "-" {
+                    out.push(PathBuf::from("-"));
+                } else {
+                    walk_targets.push(f.clone());
                 }
             }
+            if !walk_targets.is_empty() {
+                match walk_inputs_with_options(
+                    &walk_targets,
+                    &WalkOptions {
+                        recursive: cfg.recursive,
+                        ext_filter: cfg.ext_filter,
+                        excludes: cfg.excludes,
+                        exclude_dir: None,
+                        exclude_file: cfg.schema,
+                    },
+                ) {
+                    Ok(items) => out.extend(
+                        items
+                            .into_iter()
+                            .filter(|it| {
+                                !it.from_dir
+                                    || cfg.from_format.is_some()
+                                    || !cfg.ext_filter.is_empty()
+                                    || format_from_path(&it.path).map(Format::family)
+                                        == Some(Family::Data)
+                            })
+                            .map(|it| it.path),
+                    ),
+                    Err(msg) => {
+                        if !cfg.quiet {
+                            if cfg.json_output {
+                                println!("{{\"valid\":false,\"error\":{}}}", json_quote(&msg));
+                            } else {
+                                eprintln!("error: {msg}");
+                            }
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            out
         } else {
             files.iter().map(PathBuf::from).collect()
         };
 
-    let report = validate_paths(&resolved_paths, cfg.from_format, cfg.fail_fast);
+    let report = validate_paths_with_schema(
+        &resolved_paths,
+        cfg.from_format,
+        cfg.fail_fast,
+        loaded_schema.as_ref().map(|(p, v)| (*p, v)),
+    );
     if !cfg.quiet {
         if cfg.json_output {
             print!("{}", format_validation_json(&report));
@@ -5224,6 +5300,7 @@ mod tests {
             "validate",
             "-r",
             "--from=xml",
+            "--schema=rules.schema.yaml",
             "--json",
             "--fail-fast",
             "--quiet",
@@ -5237,6 +5314,7 @@ mod tests {
         let CliAction::Validate {
             files,
             from_format,
+            schema,
             recursive,
             ext_filter,
             excludes,
@@ -5249,6 +5327,7 @@ mod tests {
         };
         assert_eq!(files, vec!["./configs"]);
         assert_eq!(from_format, Some(Format::Xml));
+        assert_eq!(schema, Some(PathBuf::from("rules.schema.yaml")));
         assert!(recursive);
         assert_eq!(ext_filter, vec!["xml", "env"]);
         assert_eq!(excludes, vec!["build/**"]);
@@ -5262,8 +5341,28 @@ mod tests {
             CliAction::Validate {
                 quiet: true,
                 from_format: None,
+                schema: None,
                 ..
             }
+        ));
+
+        let v_stdin = parse_args(&svec(&[
+            "validate",
+            "--schema",
+            "event.schema.json",
+            "--from",
+            "yaml",
+            "-",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            v_stdin,
+            CliAction::Validate {
+                ref files,
+                from_format: Some(Format::Yaml),
+                schema: Some(_),
+                ..
+            } if files == &vec!["-".to_string()]
         ));
 
         assert!(matches!(
@@ -5280,6 +5379,10 @@ mod tests {
             vec!["validate", "--from", "png", "a.json"],
             vec!["validate", "--from=unknown", "a.json"],
             vec!["validate", "--from"],
+            vec!["validate", "--schema"],
+            vec!["validate", "--schema=", "a.json"],
+            vec!["validate", "-r", "-"],
+            vec!["validate", "-", "-"],
             vec!["validate", "--fail-fast=1", "a.json"],
             vec!["validate", "--quiet=true", "a.json"],
         ] {

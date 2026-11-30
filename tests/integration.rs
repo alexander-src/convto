@@ -4792,3 +4792,338 @@ fn cli_schema_draft_2020_12_across_all_formats_and_stdin() {
         }
     }
 }
+
+#[test]
+fn cli_validate_json_schema_enforcement_end_to_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = TempWorkDir::new("validate-json-schema");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Round-trip guarantee: `convto schema --strict <file> -o <schema>` -> `convto validate --schema <schema> <file>` exits 0 across 7 formats.
+    let roundtrip_cases: &[(&str, &str)] = &[
+        (
+            "users.json",
+            r#"{
+              "users": [
+                {"id": 1, "email": "alice@example.com", "joined": "2026-01-15", "role": "admin"},
+                {"id": 2, "email": "bob@example.org", "joined": "2026-02-20", "role": "user"},
+                {"id": 3, "email": "carol@example.net", "joined": "2026-03-10", "role": "user"}
+              ]
+            }"#,
+        ),
+        (
+            "service.yaml",
+            "host: 127.0.0.1\nport: 8080\nendpoint: https://api.example.com/v1\n",
+        ),
+        (
+            "pkg.toml",
+            "name = \"convto\"\nport = 8080\nowner = \"ops@example.com\"\n",
+        ),
+        (
+            "events.jsonl",
+            "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"ts\":\"2026-11-30T10:00:00Z\",\"ok\":true}\n{\"id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"ts\":\"2026-11-30T11:00:00Z\",\"ok\":false}\n",
+        ),
+        (
+            "metrics.csv",
+            "id,score,joined\n1,10,2026-01-01\n2,9.5,\n",
+        ),
+        (
+            "catalog.xml",
+            "<catalog><book id=\"1\"><site>https://rust-lang.org</site></book></catalog>",
+        ),
+        (
+            "app.env",
+            "API_URL=https://api.example.com\nADMIN_EMAIL=ops@example.com\nEMPTY_VAL=\n",
+        ),
+    ];
+
+    for (idx, (fname, content)) in roundtrip_cases.iter().enumerate() {
+        let data_path = dir.path().join(fname);
+        let schema_path = dir.path().join(format!("rt_{idx}.schema.json"));
+        fs::write(&data_path, content).unwrap();
+
+        let infer = Command::new(bin)
+            .args([
+                "schema",
+                "--strict",
+                data_path.to_str().unwrap(),
+                "-o",
+                schema_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            infer.status.success(),
+            "schema infer failed for {fname}: {}",
+            String::from_utf8_lossy(&infer.stderr)
+        );
+
+        let check = Command::new(bin)
+            .args([
+                "validate",
+                "--schema",
+                schema_path.to_str().unwrap(),
+                data_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            check.status.code(),
+            Some(0),
+            "round-trip validate failed for {fname}: stdout={} stderr={}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+
+    // 2. Mutating required key, type, extra field under --strict, and format value reports exact JSON paths and exits 1.
+    let users_schema = dir.path().join("rt_0.schema.json");
+    let mutated_users = dir.path().join("users_mutated.json");
+    fs::write(
+        &mutated_users,
+        r#"{
+          "users": [
+            {"id": 1, "email": "alice@example.com", "joined": "2026-01-15", "role": "admin", "extra": 99},
+            {"id": "wrong-type", "email": "bob@example.org", "joined": "2026-02-20"},
+            {"id": 3, "email": "not-an-email", "joined": "2026-03-10", "role": "user"}
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let fail_text = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            users_schema.to_str().unwrap(),
+            mutated_users.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_text.status.code(), Some(1));
+    let text_out = String::from_utf8(fail_text.stdout).unwrap();
+    assert!(
+        text_out.contains("$.users[0].extra [additionalProperties]:"),
+        "missing additionalProperties violation:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("$.users[1].role [required]:"),
+        "missing required violation:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("$.users[1].id [type]:"),
+        "missing type violation:\n{text_out}"
+    );
+    assert!(
+        text_out.contains("$.users[2].email [format]:"),
+        "missing format violation:\n{text_out}"
+    );
+
+    let fail_json = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            users_schema.to_str().unwrap(),
+            "--json",
+            mutated_users.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_json.status.code(), Some(1));
+    let json_out = String::from_utf8(fail_json.stdout).unwrap();
+    assert!(parse_json(&json_out).is_ok(), "invalid JSON:\n{json_out}");
+    assert!(json_out.contains("\"valid\":false"));
+    assert!(json_out.contains("\"schema\":"));
+    assert!(json_out.contains("\"violations\":["));
+    assert!(json_out.contains("\"path\":\"$.users[2].email\",\"keyword\":\"format\""));
+    assert!(json_out.contains("\"path\":\"$.users[0].extra\",\"keyword\":\"additionalProperties\""));
+    assert!(json_out.contains("\"path\":\"$.users[1].role\",\"keyword\":\"required\""));
+    assert!(json_out.contains("\"path\":\"$.users[1].id\",\"keyword\":\"type\""));
+
+    // 3. YAML and TOML schema files enforcing numeric/Unicode string/combinator rules.
+    let yaml_schema = dir.path().join("rules.schema.yaml");
+    fs::write(
+        &yaml_schema,
+        "type: object\nrequired:\n  - tag\n  - count\nproperties:\n  tag:\n    type: string\n    minLength: 2\n    maxLength: 2\n  count:\n    type: integer\n    minimum: 1\n    multipleOf: 5\n  ids:\n    type: array\n    uniqueItems: true\nadditionalProperties: false\n",
+    )
+    .unwrap();
+    let unicode_ok = dir.path().join("unicode_ok.json");
+    fs::write(&unicode_ok, r#"{"tag":"é😀","count":10,"ids":[1,2,3]}"#).unwrap();
+    let y_ok = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            yaml_schema.to_str().unwrap(),
+            unicode_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        y_ok.status.code(),
+        Some(0),
+        "YAML schema failed: {}",
+        String::from_utf8_lossy(&y_ok.stdout)
+    );
+
+    let toml_schema = dir.path().join("rules.schema.toml");
+    fs::write(
+        &toml_schema,
+        "type = \"object\"\nrequired = [\"port\"]\nadditionalProperties = false\n\n[properties.port]\ntype = \"integer\"\nminimum = 1\nmaximum = 65535\n",
+    )
+    .unwrap();
+    let port_bad = dir.path().join("port_bad.yaml");
+    fs::write(&port_bad, "port: 70000\n").unwrap();
+    let t_fail = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            toml_schema.to_str().unwrap(),
+            "--json",
+            port_bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(t_fail.status.code(), Some(1));
+    let t_json = String::from_utf8(t_fail.stdout).unwrap();
+    assert!(t_json.contains("\"path\":\"$.port\",\"keyword\":\"maximum\""));
+
+    // 4. Stdin `-` with `--schema` (default JSON and `--from yaml`).
+    let mut stdin_ok = Command::new(bin)
+        .args(["validate", "--schema", toml_schema.to_str().unwrap(), "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_ok
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"port":8080}"#)
+        .unwrap();
+    let stdin_ok_out = stdin_ok.wait_with_output().unwrap();
+    assert_eq!(stdin_ok_out.status.code(), Some(0));
+
+    let mut stdin_bad = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            yaml_schema.to_str().unwrap(),
+            "--from",
+            "yaml",
+            "--json",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_bad
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("tag: \"é😀!\"\ncount: 7\nids:\n  - 1\n  - 1.0\n".as_bytes())
+        .unwrap();
+    let stdin_bad_out = stdin_bad.wait_with_output().unwrap();
+    assert_eq!(stdin_bad_out.status.code(), Some(1));
+    let stdin_bad_txt = String::from_utf8(stdin_bad_out.stdout).unwrap();
+    assert!(parse_json(&stdin_bad_txt).is_ok());
+    assert!(stdin_bad_txt.contains("\"path\":\"-\""));
+    assert!(stdin_bad_txt.contains("\"path\":\"$.tag\",\"keyword\":\"maxLength\""));
+    assert!(stdin_bad_txt.contains("\"path\":\"$.count\",\"keyword\":\"multipleOf\""));
+    assert!(stdin_bad_txt.contains("\"path\":\"$.ids\",\"keyword\":\"uniqueItems\""));
+
+    // 5. Batch `-r` directory validation against `--schema` placed inside the walked dir (auto-excluded).
+    let batch_dir = dir.path().join("batch_configs");
+    fs::create_dir_all(batch_dir.join("sub")).unwrap();
+    let in_dir_schema = batch_dir.join("schema.json");
+    fs::write(
+        &in_dir_schema,
+        r#"{"type":"object","required":["port"],"properties":{"port":{"type":"integer","minimum":1}},"additionalProperties":false}"#,
+    )
+    .unwrap();
+    fs::write(batch_dir.join("a_ok.json"), r#"{"port":80}"#).unwrap();
+    fs::write(batch_dir.join("sub").join("b_ok.yaml"), "port: 443\n").unwrap();
+    fs::write(batch_dir.join("sub").join("c_bad.toml"), "port = 0\n").unwrap();
+
+    let batch_res = Command::new(bin)
+        .args([
+            "validate",
+            "-r",
+            "--schema",
+            in_dir_schema.to_str().unwrap(),
+            "--json",
+            batch_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(batch_res.status.code(), Some(1));
+    let batch_json = String::from_utf8(batch_res.stdout).unwrap();
+    assert!(parse_json(&batch_json).is_ok());
+    // Schema file itself was excluded automatically -> exactly 3 data files validated: 2 passed, 1 failed.
+    assert!(batch_json.contains("\"total\":3"), "batch:\n{batch_json}");
+    assert!(batch_json.contains("\"passed\":2"), "batch:\n{batch_json}");
+    assert!(batch_json.contains("\"failed\":1"), "batch:\n{batch_json}");
+    assert!(batch_json.contains("\"path\":\"$.port\",\"keyword\":\"minimum\""));
+
+    // 6. Malformed, overly deep, missing, and unsupported --schema files exit 2.
+    let malformed_schema = dir.path().join("bad.schema.json");
+    fs::write(&malformed_schema, r#"{"multipleOf": 0}"#).unwrap();
+    let bad_schema_res = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            malformed_schema.to_str().unwrap(),
+            unicode_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_schema_res.status.code(), Some(2));
+
+    let missing_schema_res = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            dir.path().join("no_such_schema.json").to_str().unwrap(),
+            unicode_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_schema_res.status.code(), Some(2));
+
+    let deep_schema_path = dir.path().join("deep.schema.json");
+    let deep_json = format!("{}{}{}", "{\"not\":".repeat(130), "true", "}".repeat(130));
+    fs::write(&deep_schema_path, deep_json).unwrap();
+    let deep_res = Command::new(bin)
+        .args([
+            "validate",
+            "--schema",
+            deep_schema_path.to_str().unwrap(),
+            unicode_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(deep_res.status.code(), Some(2));
+
+    // 7. All 4 shells expose `--schema` (`-l schema` for fish).
+    for (shell, needle) in [
+        ("bash", "--schema"),
+        ("zsh", "--schema"),
+        ("fish", "-l schema"),
+        ("powershell", "--schema"),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        assert!(
+            script.contains(needle),
+            "{shell} completion missing '{needle}'"
+        );
+    }
+}

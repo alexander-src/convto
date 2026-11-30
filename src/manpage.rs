@@ -33,7 +33,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-title\fR \fITITLE\fR] [\fB\-\-strict\fR] [\fB\-\-no\-formats\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-o\fR|\fB\-\-out\fR \fIFILE\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
 .br
 .B convto validate
-[\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-fail\-fast\fR] [\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
+[\fB\-\-schema\fR \fIFILE\fR] [\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-fail\-fast\fR] [\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR...
 .br
 .B convto info
 [\fB\-\-json\fR] [\fB\-r\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-\fR] \fIFILE\fR...
@@ -129,12 +129,15 @@ unified \fBproperties\fR, exact \fBrequired\fR arrays, union \fBtype\fR arrays
 \fBformat\fR hints (\fBdate\-time\fR, \fBdate\fR, \fBuuid\fR, \fBuri\fR,
 \fBemail\fR, and \fBipv4\fR).
 .TP
-.B validate \fIPATH\fR...
-Validate syntax and structure across structured data files (\fBjson\fR,
-\fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR/\fBdotenv\fR,
-\fBxml\fR, \fBcsv\fR, or \fBtsv\fR) without external tools. Auto\-detects formats
-by extension (including \fB.env\fR and \fB.env.*\fR) or forces one with
-\fB\-\-from\fR.
+.B validate \fIPATH\fR|\fB\-\fR...
+Validate syntax, structure, and optional Draft 2020\-12 JSON Schema conformance
+across structured data files (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR,
+\fBtoml\fR, \fBini\fR, \fBenv\fR/\fBdotenv\fR, \fBxml\fR, \fBcsv\fR, or
+\fBtsv\fR) or standard input (\fB\-\fR) without external tools. Auto\-detects
+formats by extension (including \fB.env\fR and \fB.env.*\fR) or forces one with
+\fB\-\-from\fR (stdin defaults to \fBjson\fR). When \fB\-\-schema\fR is given
+(JSON, YAML, or TOML schema), reports exact violation paths such as
+\fB$.users[2].email\fR.
 .TP
 .BR info ", " probe " \fIFILE\fR..."
 Inspect file size, extension vs magic\-byte format (flagging misnamed files),
@@ -364,9 +367,21 @@ order).
 .TP
 .B \-\-from \fIFMT\fR
 Force the structured data parser format in \fBconvto validate\fR,
-\fBconvto merge\fR, \fBconvto fmt\fR, or \fBconvto stats\fR (\fBjson\fR,
-\fBjsonl\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR,
-\fBcsv\fR, or \fBtsv\fR).
+\fBconvto merge\fR, \fBconvto fmt\fR, \fBconvto stats\fR, or
+\fBconvto schema\fR (\fBjson\fR, \fBjsonl\fR, \fByaml\fR, \fBtoml\fR,
+\fBini\fR, \fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR).
+.TP
+.B \-\-schema \fIFILE\fR
+In \fBconvto validate\fR, enforce a Draft 2020\-12 JSON Schema loaded from a
+JSON, YAML, or TOML file. Supports \fBtype\fR, \fBrequired\fR,
+\fBproperties\fR, \fBadditionalProperties\fR, \fBitems\fR, \fBenum\fR,
+\fBconst\fR, numeric bounds (\fBminimum\fR, \fBmaximum\fR,
+\fBexclusiveMinimum\fR, \fBexclusiveMaximum\fR, \fBmultipleOf\fR), string
+bounds and formats (\fBminLength\fR, \fBmaxLength\fR, \fBformat\fR), array and
+object bounds (\fBminItems\fR, \fBmaxItems\fR, \fBuniqueItems\fR,
+\fBminProperties\fR, \fBmaxProperties\fR), and combinators (\fBallOf\fR,
+\fBanyOf\fR, \fBoneOf\fR, \fBnot\fR). Automatically skipped when walking
+directories with \fB\-r\fR.
 .TP
 .B \-\-check
 In \fBconvto fmt\fR, verify files are already canonically formatted without
@@ -430,8 +445,8 @@ path.
 .TP
 .B 2
 Invalid CLI options, unknown subcommand or target format, missing required
-arguments, invalid query expression, or parse, format, or I/O error in
-\fBconvto diff\fR or \fBconvto query\fR.
+arguments, invalid query expression, missing or malformed \fB\-\-schema\fR
+file, or parse, format, or I/O error in \fBconvto diff\fR or \fBconvto query\fR.
 .SH EXAMPLES
 .TP
 Convert a directory recursively while skipping build caches and writing a manifest:
@@ -484,9 +499,12 @@ convto stats \-\-json metrics.csv events.jsonl
 convto schema \-\-title Users \-\-strict users.jsonl \-o users.schema.json
 .EE
 .TP
-Validate structured data files recursively with a JSON report:
+Validate structured data files recursively or enforce a Draft 2020\-12 JSON Schema:
 .EX
 convto validate \-r \-\-json ./configs
+convto validate \-\-schema users.schema.json users.yaml
+convto validate \-r \-\-schema config.schema.yaml \-\-json ./configs
+cat payload.yaml | convto validate \-\-schema event.schema.json \-\-from yaml \-
 convto validate \-\-from xml \-\-fail\-fast \-\-quiet payload.txt
 .EE
 .TP
@@ -557,6 +575,7 @@ mod tests {
             "\\-\\-strict",
             "\\-\\-no\\-formats",
             "\\-\\-from",
+            "\\-\\-schema",
             "\\-\\-array\\-strategy",
             "\\-\\-out",
             "\\-\\-check",
