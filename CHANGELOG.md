@@ -2,6 +2,24 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.6.0] - 2026-11-30
+
+### Added
+- Pure-Rust ENV/dotenv format (`Format::Env`, detecting `.env`, `.env.<variant>`, `*.env`, and `*.dotenv`, plus `--ext env` directory matching) supporting `KEY=VALUE`, `export KEY=VALUE`, single-quoted literals, double-quoted strings with escapes and multiline CRLF/LF normalization, `#` comments (preserving `#hex` values), nested object flattening with `_` on `.env` output (rejecting non-object roots and flattened key collisions), file-manager menu registration, and `convto info` probing (`env_keys_count`, `env_exports`, `env_keys`) (#26).
+- Pure-Rust XML 1.0 format (`Format::Xml`, `.xml`) supporting elements, `@attr` attributes, `#text` mixed and attributed text, CDATA sections, comments, XML declarations/PIs, DOCTYPE skipping without entity expansion (immune to Billion Laughs/XXE), entity decoding (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, decimal and hex numeric character references), repeated sibling tags promoted to arrays, strict tag matching, 128-level nesting depth guards, pretty (`--indent 1..=8`) and `--compact`/`--sort-keys` emission, file-manager menu registration, `convto info` probing (`xml_root`, `xml_elements`, `xml_max_depth`, `xml_declaration`), and `--format env|xml` output in `convto query` (#26).
+- `convto validate <path>...` zero-dependency syntax and structure validator across all 9 structured data formats (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `ini`, `env`, `xml`, `csv`, `tsv`), auto-detecting extensions or forcing `--from <fmt>`, with `-r`/`--recursive`, `--ext`, `--exclude`, `--json` report (`path`, `format`, `valid`, `error`, `bytes`), `--fail-fast`, and `-q`/`--quiet` (#26).
+- `convto merge <base> <overlay>...` deep multi-format structured-data merger across all 9 built-in formats, recursively merging nested objects left-to-right (overlay wins) with `--array-strategy replace|append|unique` (semantic deduplication in first-seen order), `--to <fmt>`, `--from <fmt>`, `--compact`/`--sort-keys`/`--indent`, and atomic `-o`/`--out <path>` writing via sibling temp file + `sync_all` + `rename` (or stdout when omitted) (#27).
+- Pure-Rust binary container and executable probes in `convto info` without external tools (#27):
+  - Streaming `seek`-based TAR (`ustar` and GNU tar, including GNU base-256 sizes and misnamed TAR magic sniffing via 512-byte header checksum) reporting `tar_entries`, `tar_files`, `tar_dirs`, `tar_symlinks`, and `tar_payload_bytes`.
+  - SQLite 3 100-byte header probe reporting `sqlite_page_size` (mapping `1 -> 65536`), `sqlite_write_version`, `sqlite_read_version`, `sqlite_journal_mode` (`wal` vs `rollback`), `sqlite_page_count`, `sqlite_encoding` (`UTF-8`, `UTF-16le`, `UTF-16be`), `sqlite_schema_cookie`, `sqlite_user_version`, and `sqlite_application_id`.
+  - Native executable and shared-library identification reporting `exec_format`, `exec_arch`, and `exec_endianness` across `ELF32`/`ELF64`, `Mach-O 32-bit`/`Mach-O 64-bit`, `Mach-O Universal Fat (N slices)` (strictly disambiguated from Java `.class` files), and `PE32`/`PE32+`/`PE ROM` (including extended-offset DOS stubs beyond 4 KiB).
+- `convto fmt <path>...` canonical structured-data formatter across all 9 formats: atomic in-place writes by default (`-i`/`--in-place`/`--write`) that skip rewriting already-canonical files to preserve mtime, read-only CI `--check` gate (exit `1` when any file would change), unified line `--diff` preview without modifying disk, single-file `--stdout` mode, `--compact`/`--sort-keys`/`--indent`, `-r`/`--recursive`, `--ext`, `--exclude`, `--json`, and `-q`/`--quiet` (#28).
+- `convto stats <path>...` structured-data schema and numeric summary subcommand reporting record/row or top-level key counts, maximum nesting depth, per-column/per-key inferred types (`null`, `bool`, `int`, `float`, `string`, `array`, `object`, `mixed`, with automatic cell-type inference for CSV/TSV), non-null/null/unique counts (bounded at `100,000`), and exact `min`, `max`, Kahan-summed `mean`, and `median` for numeric columns, with `--json`, `--from <fmt>`, and `-r`/`--recursive` (#28).
+- Updated bash, zsh, fish, and PowerShell completions, `convto man` manual page, and deterministic parser/probe fuzz coverage for ENV, XML, `validate`, `merge`, `fmt`, `stats`, TAR, SQLite 3, and ELF/Mach-O/PE (#26, #27, #28).
+
+### Fixed
+- Fixed a UTF-8 multi-byte character boundary panic inside XML `<!DOCTYPE>` comment scanning surfaced by deterministic fuzzing (`tests/parser_fuzz.rs`) by matching `b"<!--"` on byte slices (#26).
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
