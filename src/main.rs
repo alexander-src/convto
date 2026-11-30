@@ -19,6 +19,7 @@ use convto::convert::{
     convert_file_with_reservations, parse_audio_bitrate, parse_fps, parse_max_dim, ConvertOptions,
     Outcome,
 };
+use convto::data::parse_indent;
 use convto::desktop::{
     dolphin_menu_dir, install_menus, uninstall_menus, DesktopTarget, MENU_GROUPS,
 };
@@ -131,7 +132,7 @@ USAGE:\n\
   convto targets <file>\n\
   convto formats\n\
   convto doctor\n\
-  convto completions <bash|zsh|fish>\n\
+  convto completions <bash|zsh|fish|powershell>\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
@@ -151,6 +152,9 @@ CONVERT OPTIONS:\n\
       --audio-bitrate <r> Set audio bitrate for media conversions (e.g. 128k, 192k, 320k, 1M)\n\
       --strip-metadata   Strip EXIF/GPS/media metadata (alias --strip)\n\
       --keep-metadata    Keep EXIF/GPS/media metadata\n\
+      --compact          Emit minified single-line JSON (and compact YAML/TOML)\n\
+      --sort-keys        Recursively sort object keys and derived CSV/TSV headers\n\
+      --indent <1-8>     Indentation spaces for JSON/YAML output (default: 2)\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
       --delete-source    Delete source file after a successful conversion\n\
       --dry-run          Show planned operations without modifying files\n\
@@ -201,6 +205,9 @@ OPTIONS:\n\
       --audio-bitrate <r> Set audio bitrate for audio/video outputs (e.g. 128k, 192k, 320k, 1M)\n\
       --strip-metadata   Strip EXIF/GPS/media metadata (alias --strip)\n\
       --keep-metadata    Keep EXIF/GPS/media metadata\n\
+      --compact          Emit minified single-line JSON (and compact YAML/TOML)\n\
+      --sort-keys        Recursively sort object keys and derived CSV/TSV headers\n\
+      --indent <1-8>     Indentation spaces for JSON/YAML output (default: 2)\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
   -f, --overwrite        Overwrite existing destination files\n\
       --force            Re-encode even when input is already in the target format\n\
@@ -251,7 +258,7 @@ OTHER OPTIONS:\n\
   convto probe [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
 \n\
 Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
-image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF headers,\n\
+image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL headers,\n\
 media duration/bitrate/audio, shrinkability, and valid conversion targets."
         ),
         HelpTopic::Install => println!(
@@ -279,14 +286,15 @@ Check available external backends, built-in data converters, GUI support, and de
         ),
         HelpTopic::Completions => println!(
             "USAGE:\n\
-  convto completions <bash|zsh|fish>\n\
+  convto completions <bash|zsh|fish|powershell>\n\
 \n\
 Print a shell tab-completion script to stdout.\n\
 \n\
 EXAMPLES:\n\
   eval \"$(convto completions bash)\"\n\
   eval \"$(convto completions zsh)\"\n\
-  convto completions fish | source"
+  convto completions fish | source\n\
+  convto completions powershell | Out-String | Invoke-Expression"
         ),
         HelpTopic::Man => println!(
             "USAGE:\n\
@@ -657,6 +665,31 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 )?;
                 opts.audio_bitrate = Some(parse_audio_bitrate(v)?);
             }
+            "--compact" => {
+                reject_bool_value(flag, inline_val)?;
+                if opts.data_format.indent.is_some() {
+                    return Err("conflicting options '--compact' and '--indent'".to_string());
+                }
+                opts.data_format.compact = true;
+            }
+            "--sort-keys" => {
+                reject_bool_value(flag, inline_val)?;
+                opts.data_format.sort_keys = true;
+            }
+            "--indent" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--indent",
+                    "--indent requires an integer 1..=8",
+                )?;
+                let width = parse_indent(v)?;
+                if opts.data_format.compact {
+                    return Err("conflicting options '--compact' and '--indent'".to_string());
+                }
+                opts.data_format.indent = Some(width);
+            }
             "--profile" => {
                 let v = take_opt_value(
                     args,
@@ -825,18 +858,19 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "completions" => {
             let Some(raw) = positional.get(1) else {
                 return Err(
-                    "'convto completions' requires a shell (bash, zsh, or fish)".to_string()
+                    "'convto completions' requires a shell (bash, zsh, fish, or powershell)"
+                        .to_string(),
                 );
             };
             if positional.len() > 2 {
                 return Err(
-                    "'convto completions' accepts only one shell argument (bash, zsh, or fish)"
+                    "'convto completions' accepts only one shell argument (bash, zsh, fish, or powershell)"
                         .to_string(),
                 );
             }
             let Some(shell) = Shell::parse(raw) else {
                 return Err(format!(
-                    "unknown shell '{raw}' (expected bash, zsh, or fish)"
+                    "unknown shell '{raw}' (expected bash, zsh, fish, or powershell)"
                 ));
             };
             Ok(CliAction::Completions { shell })
@@ -1115,7 +1149,7 @@ fn cmd_formats(json_output: bool) {
             })
             .collect();
         println!(
-            "{{\"groups\":[{}],\"builtin\":[\"json\",\"yaml\",\"toml\",\"csv\",\"tsv\"]}}",
+            "{{\"groups\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"csv\",\"tsv\"]}}",
             groups.join(",")
         );
         return;
@@ -1125,7 +1159,7 @@ fn cmd_formats(json_output: bool) {
         let targets: Vec<&str> = group.actions.iter().map(|a| a.target.ext()).collect();
         println!("  {:10} -> {}", group.slug, targets.join(", "));
     }
-    println!("\nBuilt-in (zero external tools): json, yaml, toml, csv, tsv");
+    println!("\nBuilt-in (zero external tools): json, jsonl (ndjson), yaml, toml, csv, tsv");
     println!(
         "Shrink / optimize: images, GIF, video (2-pass target size), audio, PDF (Ghostscript)"
     );
@@ -1244,6 +1278,38 @@ fn write_info_json(info: &FileInfo, out: &mut String) {
     push_opt_str(info.pdf_version.as_deref(), out);
     out.push_str(",\"pdf_pages\":");
     push_opt_u32(info.pdf_pages, out);
+    out.push_str(",\"jsonl_records\":");
+    push_opt_u64(info.jsonl_records, out);
+    out.push_str(",\"jsonl_invalid_lines\":");
+    push_opt_u64(info.jsonl_invalid_lines, out);
+    out.push_str(",\"jsonl_types\":");
+    match info.jsonl_types {
+        Some(ref types) => {
+            out.push('[');
+            for (idx, ty) in types.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_quoted(ty, out);
+            }
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"jsonl_keys\":");
+    match info.jsonl_keys {
+        Some(ref keys) => {
+            out.push('[');
+            for (idx, key) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_quoted(key, out);
+            }
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
     let _ = write!(out, ",\"shrinkable\":{},\"targets\":[", info.shrinkable);
     for (idx, t) in info.valid_targets.iter().enumerate() {
         if idx > 0 {
@@ -1389,6 +1455,39 @@ fn cmd_info(
                             None => {
                                 let _ = writeln!(out, "pdf:        v{ver}");
                             }
+                        }
+                    }
+                    if info.jsonl_records.is_some() || info.jsonl_types.is_some() {
+                        let mut details: Vec<String> = Vec::new();
+                        if let Some(ref types) = info.jsonl_types {
+                            if !types.is_empty() {
+                                details.push(types.join(", "));
+                            }
+                        }
+                        if let Some(bad) = info.jsonl_invalid_lines {
+                            if bad > 0 {
+                                let noun = if bad == 1 {
+                                    "invalid line"
+                                } else {
+                                    "invalid lines"
+                                };
+                                details.push(format!("{bad} {noun}"));
+                            }
+                        }
+                        let count_str = match info.jsonl_records {
+                            Some(n) => n.to_string(),
+                            None => "unknown".to_string(),
+                        };
+                        if details.is_empty() {
+                            let _ = writeln!(out, "records:    {count_str}");
+                        } else {
+                            let _ =
+                                writeln!(out, "records:    {count_str} ({})", details.join("; "));
+                        }
+                    }
+                    if let Some(ref keys) = info.jsonl_keys {
+                        if !keys.is_empty() {
+                            let _ = writeln!(out, "keys:       {}", keys.join(", "));
                         }
                     }
                     let _ = writeln!(
@@ -1540,7 +1639,7 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
             })
             .collect();
         println!(
-            "{{\"version\":{},\"backends\":[{}],\"builtin\":[\"json\",\"yaml\",\"toml\",\"csv\",\"tsv\"],\"gui\":{}}}",
+            "{{\"version\":{},\"backends\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"csv\",\"tsv\"],\"gui\":{}}}",
             json_quote(VERSION),
             items.join(","),
             json_quote(gui_status)
@@ -1556,7 +1655,10 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
             None => println!("  [missing] {:14} ({desc})", name),
         }
     }
-    println!("  [builtin] {:14} json, yaml, toml, csv, tsv", "data");
+    println!(
+        "  [builtin] {:14} json, jsonl (ndjson), yaml, toml, csv, tsv",
+        "data"
+    );
     println!("  [gui]     {:14} {gui_status}", "shrink-ui");
 
     if let Some(home) = home_dir() {
@@ -2927,6 +3029,8 @@ mod tests {
             ("bash", Shell::Bash),
             ("zsh", Shell::Zsh),
             ("fish", Shell::Fish),
+            ("powershell", Shell::PowerShell),
+            ("pwsh", Shell::PowerShell),
         ] {
             let act = parse_args(&svec(&["completions", raw])).unwrap();
             let CliAction::Completions { shell } = act else {
@@ -3089,6 +3193,59 @@ mod tests {
             assert!(
                 parse_args(&svec(&bad)).is_err(),
                 "expected parse error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_structured_data_formatting_flags_and_rejects_conflicts() {
+        let c1 = parse_args(&svec(&["--compact", "--sort-keys", "json", "events.jsonl"])).unwrap();
+        let CliAction::Convert { opts, .. } = c1 else {
+            panic!("expected Convert action");
+        };
+        assert!(opts.data_format.compact);
+        assert!(opts.data_format.sort_keys);
+        assert_eq!(opts.data_format.indent, None);
+
+        let c2 = parse_args(&svec(&[
+            "--indent=4",
+            "--sort-keys",
+            "to",
+            "yaml",
+            "data.json",
+        ]))
+        .unwrap();
+        let CliAction::Convert { opts, .. } = c2 else {
+            panic!("expected Convert action");
+        };
+        assert!(!opts.data_format.compact);
+        assert!(opts.data_format.sort_keys);
+        assert_eq!(opts.data_format.indent, Some(4));
+
+        for conflict in [
+            vec!["--compact", "--indent", "4", "json", "a.yaml"],
+            vec!["--indent=2", "--compact", "json", "a.yaml"],
+        ] {
+            let err = parse_args(&svec(&conflict)).unwrap_err();
+            assert!(
+                err.contains("conflicting"),
+                "expected conflict error for {conflict:?}, got: {err}"
+            );
+        }
+
+        for bad in [
+            vec!["--compact=1", "json", "a.yaml"],
+            vec!["--sort-keys=true", "json", "a.yaml"],
+            vec!["--indent=0", "json", "a.yaml"],
+            vec!["--indent=9", "json", "a.yaml"],
+            vec!["--indent=-2", "json", "a.yaml"],
+            vec!["--indent=abc", "json", "a.yaml"],
+            vec!["--indent=", "json", "a.yaml"],
+            vec!["--indent"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
             );
         }
     }

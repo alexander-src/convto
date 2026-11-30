@@ -1,9 +1,13 @@
 use convto::data::{
-    convert_data, emit_delimited, emit_json, emit_toml, emit_yaml, parse_delimited, parse_json,
-    parse_toml, parse_yaml, Value,
+    convert_data, convert_data_with_options, emit_delimited, emit_json, emit_json_with_options,
+    emit_jsonl, emit_jsonl_with_options, emit_toml, emit_toml_with_options, emit_yaml,
+    emit_yaml_with_options, parse_delimited, parse_json, parse_jsonl, parse_toml, parse_yaml,
+    sort_value_keys, DataFormatOptions, Value,
 };
 use convto::format::{sniff_magic, Format};
-use convto::info::{probe_audio_header, probe_image_dimensions, probe_jpeg_exif, probe_pdf_info};
+use convto::info::{
+    probe_audio_header, probe_image_dimensions, probe_jpeg_exif, probe_jsonl_info, probe_pdf_info,
+};
 
 struct Xorshift64(u64);
 
@@ -138,6 +142,7 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
     let mut rng = Xorshift64::new(0x00c0_ffee_2026_1130);
     let formats = [
         Format::Json,
+        Format::Jsonl,
         Format::Yaml,
         Format::Toml,
         Format::Csv,
@@ -148,6 +153,7 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
     for _ in 0..1_500 {
         let input = gen_adversarial_text(&mut rng, 28);
         let _ = parse_json(&input);
+        let _ = parse_jsonl(&input);
         let _ = parse_yaml(&input);
         let _ = parse_toml(&input);
         let _ = parse_delimited(&input, ',');
@@ -162,19 +168,22 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
     for _ in 0..1_000 {
         let input = gen_random_utf8(&mut rng, 96);
         let _ = parse_json(&input);
+        let _ = parse_jsonl(&input);
         let _ = parse_yaml(&input);
         let _ = parse_toml(&input);
         let _ = parse_delimited(&input, ',');
         let _ = parse_delimited(&input, '\t');
     }
 
-    // 3. Adversarial deep-nesting bombs across JSON, YAML (block + flow), and TOML.
+    // 3. Adversarial deep-nesting bombs across JSON, JSONL, YAML (block + flow), and TOML.
     for depth in [129usize, 256, 512] {
         let json_arr = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
         assert!(parse_json(&json_arr).is_err());
+        assert!(parse_jsonl(&json_arr).is_err());
 
         let json_obj = format!("{}\"x\":0{}", "{\"a\":".repeat(depth), "}".repeat(depth));
         assert!(parse_json(&json_obj).is_err());
+        assert!(parse_jsonl(&json_obj).is_err());
 
         let mut yaml_map = String::new();
         let mut yaml_seq = String::new();
@@ -247,6 +256,7 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_jpeg_exif(&buf);
         let _ = probe_audio_header(&buf, buf.len() as u64, None);
         let _ = probe_pdf_info(&buf);
+        let _ = probe_jsonl_info(&buf);
     }
 
     // 2. 2,000 mutated / truncated / extended variants of real binary headers.
@@ -281,6 +291,7 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_jpeg_exif(&buf);
         let _ = probe_audio_header(&buf, buf.len() as u64, Some(Format::Mp3));
         let _ = probe_pdf_info(&buf);
+        let _ = probe_jsonl_info(&buf);
     }
 }
 
@@ -346,18 +357,90 @@ fn gen_value(rng: &mut Xorshift64, depth: usize, allow_null: bool) -> Value {
 fn fuzz_structured_roundtrip_invariants() {
     let mut rng = Xorshift64::new(0x1337_babe_4242_9999);
 
-    // 1. 200 random nested Value trees round-trip losslessly through JSON and YAML.
+    // 1. 200 random nested Value trees round-trip losslessly through JSON and YAML
+    //    (including --compact, --sort-keys, and custom --indent widths 1 and 4).
+    let compact_sorted = DataFormatOptions {
+        compact: true,
+        sort_keys: true,
+        indent: None,
+    };
+    let indent4_sorted = DataFormatOptions {
+        compact: false,
+        sort_keys: true,
+        indent: Some(4),
+    };
+    let indent1 = DataFormatOptions {
+        compact: false,
+        sort_keys: false,
+        indent: Some(1),
+    };
     for _ in 0..200 {
         let val = gen_value(&mut rng, 0, true);
+        let mut sorted_val = val.clone();
+        sort_value_keys(&mut sorted_val);
+
         let json = emit_json(&val);
         let from_json = parse_json(&json)
             .unwrap_or_else(|e| panic!("JSON roundtrip parse failed: {e}\n{json}"));
         assert_eq!(from_json, val, "JSON roundtrip mismatch:\n{json}");
 
+        let json_compact = emit_json_with_options(&val, &compact_sorted);
+        assert_eq!(json_compact.lines().count(), 1);
+        assert_eq!(parse_json(&json_compact).unwrap(), sorted_val);
+
+        let json_i4 = emit_json_with_options(&val, &indent4_sorted);
+        assert_eq!(parse_json(&json_i4).unwrap(), sorted_val);
+
         let yaml = emit_yaml(&val);
         let from_yaml = parse_yaml(&yaml)
             .unwrap_or_else(|e| panic!("YAML roundtrip parse failed: {e}\n{yaml}"));
         assert_eq!(from_yaml, val, "YAML roundtrip mismatch:\n{yaml}");
+
+        let yaml_i4 = emit_yaml_with_options(&val, &indent4_sorted);
+        assert_eq!(
+            parse_yaml(&yaml_i4)
+                .unwrap_or_else(|e| panic!("YAML indent=4 parse failed: {e}\n{yaml_i4}")),
+            sorted_val
+        );
+
+        let yaml_i1 = emit_yaml_with_options(&val, &indent1);
+        assert_eq!(
+            parse_yaml(&yaml_i1)
+                .unwrap_or_else(|e| panic!("YAML indent=1 parse failed: {e}\n{yaml_i1}")),
+            val
+        );
+
+        let yaml_compact = emit_yaml_with_options(&val, &compact_sorted);
+        assert_eq!(
+            parse_yaml(&yaml_compact)
+                .unwrap_or_else(|e| panic!("YAML compact parse failed: {e}\n{yaml_compact}")),
+            sorted_val
+        );
+    }
+
+    // 1b. 100 random arrays of mixed JSON values round-trip through JSONL (default + sorted).
+    for _ in 0..100 {
+        let len = rng.gen_range(8);
+        let mut items = Vec::with_capacity(len);
+        for _ in 0..len {
+            items.push(gen_value(&mut rng, 1, true));
+        }
+        let arr = Value::Array(items);
+        let mut sorted_arr = arr.clone();
+        sort_value_keys(&mut sorted_arr);
+
+        let jsonl = emit_jsonl(&arr);
+        assert_eq!(jsonl.lines().count(), len);
+        assert_eq!(parse_jsonl(&jsonl).unwrap(), arr);
+
+        let jsonl_sorted = emit_jsonl_with_options(&arr, &compact_sorted);
+        assert_eq!(jsonl_sorted.lines().count(), len);
+        assert_eq!(parse_jsonl(&jsonl_sorted).unwrap(), sorted_arr);
+
+        let via_convert =
+            convert_data_with_options(&jsonl, Format::Jsonl, Format::Json, &indent4_sorted)
+                .unwrap();
+        assert_eq!(parse_json(&via_convert).unwrap(), sorted_arr);
     }
 
     // 2. 100 random object-rooted null-free trees round-trip JSON -> YAML -> TOML -> JSON.
@@ -421,8 +504,15 @@ fn fuzz_structured_roundtrip_invariants() {
         }
     }
 
-    // Also verify emit_toml directly on a non-empty null-free object.
-    let sample = Value::Object(vec![("ok".to_string(), Value::Bool(true))]);
+    // Also verify emit_toml directly on a non-empty null-free object (normal + compact/sorted).
+    let sample = Value::Object(vec![
+        ("z".to_string(), Value::Int(1)),
+        ("a".to_string(), Value::Bool(true)),
+    ]);
     let toml_text = emit_toml(&sample).unwrap();
     assert_eq!(parse_toml(&toml_text).unwrap(), sample);
+    let toml_compact = emit_toml_with_options(&sample, &compact_sorted).unwrap();
+    let mut sorted_sample = sample.clone();
+    sort_value_keys(&mut sorted_sample);
+    assert_eq!(parse_toml(&toml_compact).unwrap(), sorted_sample);
 }

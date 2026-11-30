@@ -14,11 +14,11 @@ Key details:
 - Interactive Shrink & Optimize dialog (native GTK4 / Libadwaita with `kdialog`/`zenity` fallback) with three modes: Target Size (`10 MB`, `500 KB`, Discord/Email presets), Size % Wheel (slider + scroll-wheel spinbox), and Quality Wheel (`10%` to `100%` + lossless-only toggle), plus GIF target choices (MP4, WebM, WebP, AVIF, MKV), mid-run `Stop` cancellation, and retry on error.
 - Named shrink profiles via `--profile` (or `--preset`): `discord` (10 MB), `discord-nitro` (50 MB), `email` (25 MB), `web` (1 MB, max 1920px), and `thumbnail` (250 KB, max 640px), with `--max-dim` overrides.
 - Binary-search image quality solver (JPEG, WebP, AVIF, JXL, lossless and quantized PNG, optional `jpegoptim` fast path for JPEG) plus two-pass exact-bitrate video/audio shrinking via `ffprobe` + `ffmpeg` and tiered-DPI Ghostscript PDF shrinking that preserves vector text.
-- `convto info` (alias `probe`) inspects PNG, JPEG (including `APP1` EXIF presence and orientation), GIF, WebP, BMP, TIFF, ICO, QOI, PSD, Netpbm (`P1`..`P6`), SVG, AVIF/HEIC, WAV, FLAC, Ogg Opus/Vorbis, MP3 (ID3v2 + MPEG frame headers), and PDF (version and page count) directly in pure Rust without requiring `ffprobe`, while flagging misnamed extensions (for example, WebP saved as `.jpg`) and optionally enriching video streams with `ffprobe`.
+- `convto info` (alias `probe`) inspects PNG, JPEG (including `APP1` EXIF presence and orientation), GIF, WebP, BMP, TIFF, ICO, QOI, PSD, Netpbm (`P1`..`P6`), SVG, AVIF/HEIC, WAV, FLAC, Ogg Opus/Vorbis, MP3 (ID3v2 + MPEG frame headers), PDF (version and page count), and JSONL/NDJSON (record count, top-level value types, and first-record keys) directly in pure Rust without requiring `ffprobe`, while flagging misnamed extensions (for example, WebP saved as `.jpg`) and optionally enriching video streams with `ffprobe`.
 - Recursive directory batching (`-r`/`--recursive`) with `--ext` extension filters, repeatable glob exclusions (`--exclude` supporting `*`, `?`, and `**` with directory subtree pruning), symlink-cycle protection, automatic skipping of nested `--out-dir` and `--manifest` paths, relative subdirectory preservation under `--out-dir`, race-free parallel execution (`-j`), aggregate `--summary` reports, and atomic JSON batch manifests (`--manifest <file>`).
-- Built-in structured data converter (`json`, `yaml`, `toml`, `csv`, `tsv`) with no external tools, 128-level nesting guards across all parsers, YAML block scalars (`|`/`>`) and flow collections, TOML multiline strings and radix integers, and RFC 4180 CSV/TSV.
+- Built-in structured data converter (`json`, `jsonl`/`ndjson`, `yaml`, `toml`, `csv`, `tsv`) with no external tools, streaming CSV/TSV/JSONL conversion paths, 128-level nesting guards across all parsers, YAML block scalars (`|`/`>`) and flow collections, TOML multiline strings and radix integers, RFC 4180 CSV/TSV, and `--compact`, `--sort-keys`, and `--indent <1-8>` formatting options.
 - Archive repacking checks exact extract/pack backend availability before running (including during `--dry-run`), blocks path traversal (`..`, absolute paths, Windows drive prefixes), and rejects symlinks before repacking.
-- Built-in shell completions (`convto completions bash|zsh|fish`) and Unix roff manual page (`convto man`, bundled as `convto.1` in release archives).
+- Built-in shell completions (`convto completions bash|zsh|fish|powershell`) and Unix roff manual page (`convto man`, bundled as `convto.1` in release archives).
 
 ## Supported formats
 
@@ -29,7 +29,7 @@ Key details:
 | Audio | `mp3`, `wav`, `flac`, `ogg`, `opus`, `m4a`, `aac`, `wma`, `aiff`, `mka` | `mp3`, `wav`, `flac`, `ogg`, `opus`, `m4a` | `ffmpeg` |
 | Video | `mp4`, `mkv`, `webm`, `mov`, `avi`, `flv`, `wmv`, `mpg`, `3gp` | `mp4`, `mkv`, `webm`, `mov`, `gif`, `mp3`, `wav`, `opus` | `ffmpeg` |
 | PDF | `pdf` | `png`, `jpg`, `webp`, `txt` | `pdftoppm` (or `magick` / `convert`), `pdftotext` |
-| Data | `json`, `yaml`, `toml`, `csv`, `tsv` | `json`, `yaml`, `toml`, `csv`, `tsv` | Built-in |
+| Data | `json`, `jsonl`, `ndjson`, `yaml`, `toml`, `csv`, `tsv` | `json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv` | Built-in |
 | Archives | `zip`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `7z`, `rar` | `zip`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `tar`, `7z` | `tar`, `bsdtar`, `zip`, `unzip`, `7z`, `unrar`, `zstd` |
 | Documents | `md`, `html`, `docx`, `odt`, `epub`, `rtf`, `txt` | `pdf`, `html`, `md`, `docx`, `odt`, `txt` | `pandoc`, `libreoffice` |
 
@@ -70,6 +70,9 @@ eval "$(convto completions zsh)"
 # Fish
 convto completions fish | source
 
+# PowerShell
+convto completions powershell | Out-String | Invoke-Expression
+
 # View manual page
 convto man | man -l -
 ```
@@ -84,6 +87,9 @@ convto mp4 reaction.gif --fps 24
 convto mp3 podcast.wav --audio-bitrate 192k --strip-metadata
 convto png slides.pdf
 convto yaml config.json
+convto --sort-keys --indent 4 json events.jsonl
+convto --compact --sort-keys json config.yaml
+convto jsonl metrics.csv
 convto tar.zst backup.zip
 
 # Recursively convert a directory tree with exclusions, summary, and JSON manifest
@@ -98,8 +104,8 @@ convto shrink photo.jpg --percent=45
 convto shrink photo.jpg --lossless
 convto shrink --gui photo.png clip.mp4
 
-# Inspect files (dimensions, EXIF, audio/PDF headers, misnamed extensions, targets)
-convto info photo.jpg voice.wav deck.pdf
+# Inspect files (dimensions, EXIF, audio/PDF/JSONL headers, misnamed extensions, targets)
+convto info photo.jpg voice.wav deck.pdf events.jsonl
 convto probe -r --exclude 'build/**' --json photos/
 
 # Pass -- before filenames starting with -, or inspect per-command help
@@ -111,7 +117,7 @@ convto targets photo.webp
 convto doctor
 ```
 
-Useful convert flags: `--out-dir <dir>`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--overwrite`, `--force` (re-encode same format), `--delete-source`, `--quality <1-100>`, `--resize <px>` (`--max-dim`), `--fps <rate>`, `--audio-bitrate <rate>`, `--strip-metadata` (`--strip`), `--keep-metadata`, `-j`/`--jobs <1-128>`, `--dry-run` (side-effect free; does not create `--out-dir`), `--summary`, `--manifest <file>`, `--notify`, `--json`.
+Useful convert flags: `--out-dir <dir>`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--overwrite`, `--force` (re-encode same format), `--delete-source`, `--quality <1-100>`, `--resize <px>` (`--max-dim`), `--fps <rate>`, `--audio-bitrate <rate>`, `--strip-metadata` (`--strip`), `--keep-metadata`, `--compact`, `--sort-keys`, `--indent <1-8>`, `-j`/`--jobs <1-128>`, `--dry-run` (side-effect free; does not create `--out-dir`), `--summary`, `--manifest <file>`, `--notify`, `--json`.
 
 Useful shrink flags: `--target-size <size>`, `--percent <1-99>`, `--quality <1-100>`, `--lossless`, `--profile discord|discord-nitro|email|web|thumbnail`, `--to <fmt>`, `--hevc`, `--max-dim <px>`, `--preset fast|medium|slow|<profile>`, `--no-two-pass`, `--keep-metadata`, `--in-place`, `-r`/`--recursive`, `--ext <exts>`, `--exclude <glob>`, `--summary`, `--manifest <file>`, `--gui`, `--json`.
 

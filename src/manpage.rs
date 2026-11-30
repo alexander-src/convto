@@ -27,7 +27,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-json\fR]
 .br
 .B convto completions
-\fBbash\fR|\fBzsh\fR|\fBfish\fR
+\fBbash\fR|\fBzsh\fR|\fBfish\fR|\fBpowershell\fR
 .br
 .B convto man
 .br
@@ -39,8 +39,9 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .SH DESCRIPTION
 .B convto
 converts, optimizes, and inspects images, audio, video, GIFs, PDFs, documents,
-archives, and structured data files (JSON, YAML, TOML, CSV, TSV) from the command
-line or Linux file manager context menus (Dolphin, Nautilus, Nemo, Thunar).
+archives, and structured data files (JSON, JSONL/NDJSON, YAML, TOML, CSV, TSV)
+from the command line or Linux file manager context menus (Dolphin, Nautilus,
+Nemo, Thunar).
 Structured data conversions and header inspection run natively in Rust with zero
 external crate dependencies; media, image, PDF, document, and archive conversions
 delegate to installed system backends such as ImageMagick, FFmpeg, Ghostscript,
@@ -59,7 +60,8 @@ perceptual quality level (\fB\-q\fR), or lossless metadata strip (\fB\-\-lossles
 .BR info ", " probe " \fIFILE\fR..."
 Inspect file size, extension vs magic\-byte format (flagging misnamed files),
 image dimensions, JPEG EXIF orientation, audio header specs, PDF version and page
-count, shrinkability, and valid conversion targets without requiring \fBffprobe\fR.
+count, JSONL/NDJSON record counts and first\-record keys, shrinkability, and
+valid conversion targets without requiring \fBffprobe\fR.
 .TP
 .B targets \fIFILE\fR
 List valid conversion targets for \fIFILE\fR.
@@ -70,7 +72,7 @@ List supported format families, target extensions, and built\-in converters.
 .B doctor
 Probe installed external backends, GUI support, and file manager menu status.
 .TP
-.B completions \fIbash|zsh|fish\fR
+.B completions \fIbash|zsh|fish|powershell\fR
 Print a self\-contained tab\-completion script for the selected shell.
 .TP
 .B man
@@ -125,6 +127,19 @@ Strip EXIF, GPS, and container metadata during conversion or shrinking.
 .TP
 .B \-\-keep\-metadata
 Preserve EXIF, GPS, and container metadata. Conflicts with \fB\-\-strip\-metadata\fR.
+.TP
+.B \-\-compact
+Emit minified single\-line JSON (and compact YAML/TOML output). Conflicts with
+\fB\-\-indent\fR. Passing structured\-data formatting flags reformats matching
+inputs without requiring \fB\-\-force\fR.
+.TP
+.B \-\-sort\-keys
+Deterministically sort object keys recursively for JSON, JSONL/NDJSON, YAML,
+and TOML output, and sort derived CSV/TSV column headers.
+.TP
+.B \-\-indent \fI1\-8\fR
+Set indentation width in spaces for JSON and YAML output (default 2). Conflicts
+with \fB\-\-compact\fR.
 .TP
 .BR \-j ", " \-\-jobs " \fI1\-128\fR"
 Number of parallel worker threads for batch processing.
@@ -245,9 +260,15 @@ Shrink a clip to fit under the Discord 10 MB limit:
 convto shrink \-\-profile discord clip.mp4
 .EE
 .TP
+Convert JSONL records to sorted, 4\-space indented JSON or CSV:
+.EX
+convto \-\-sort\-keys \-\-indent 4 json events.jsonl
+convto \-\-sort\-keys csv events.ndjson
+.EE
+.TP
 Inspect files without external tools:
 .EX
-convto info \-\-json photo.jpg voice.wav deck.pdf
+convto info \-\-json photo.jpg voice.wav deck.pdf events.jsonl
 .EE
 .TP
 View this manual page directly:
@@ -295,6 +316,11 @@ mod tests {
             "\\-\\-fps",
             "\\-\\-audio\\-bitrate",
             "\\-\\-strip\\-metadata",
+            "\\-\\-compact",
+            "\\-\\-sort\\-keys",
+            "\\-\\-indent",
+            "JSONL/NDJSON",
+            "powershell",
             "discord\\-nitro",
             "convto man",
             "completions",

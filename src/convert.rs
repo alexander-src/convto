@@ -24,6 +24,7 @@ pub struct ConvertOptions {
     pub max_dim: Option<u32>,
     pub fps: Option<f64>,
     pub audio_bitrate: Option<String>,
+    pub data_format: data::DataFormatOptions,
 }
 
 /// Validate a `--resize` / `--max-dim` pixel limit (`>= 32`).
@@ -331,7 +332,9 @@ fn convert_file_inner(
     let src_fmt =
         detect_format(src).ok_or_else(|| format!("Unrecognized file format: {}", src.display()))?;
 
-    if src_fmt == target && !opts.force_same {
+    let reformat_data =
+        src_fmt.family() == Family::Data && opts.data_format.has_explicit_formatting();
+    if src_fmt == target && !opts.force_same && !reformat_data {
         return Ok(Outcome::Skipped {
             source: src.to_path_buf(),
             reason: format!("already {target}"),
@@ -372,7 +375,7 @@ fn convert_file_inner(
 
     let outputs = match (src_fmt.family(), target.family()) {
         (Family::Data, Family::Data) => {
-            convert_data_file(src, src_fmt, target, out_dir, &dest)?;
+            convert_data_file(src, src_fmt, target, out_dir, &dest, &opts.data_format)?;
             vec![dest]
         }
         (Family::Image, Family::Image | Family::Gif | Family::Pdf)
@@ -628,13 +631,14 @@ fn convert_data_file(
     target: Format,
     out_dir: &Path,
     dest: &Path,
+    data_format: &data::DataFormatOptions,
 ) -> Result<(), String> {
     let text =
         fs::read_to_string(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))?;
     let tmp = TempFileGuard::new(out_dir, target.ext());
     let mut file = fs::File::create(tmp.path())
         .map_err(|e| format!("Failed to write {}: {e}", tmp.path().display()))?;
-    data::convert_data_to_writer(text, src_fmt, target, &mut file)?;
+    data::convert_data_to_writer_with_options(text, src_fmt, target, data_format, &mut file)?;
     drop(file);
     tmp.commit(dest)
 }

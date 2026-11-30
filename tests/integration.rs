@@ -655,7 +655,9 @@ fn cli_json_output_across_convert_targets_formats_and_doctor() {
     let doctor_out = String::from_utf8(doctor.stdout).unwrap();
     assert!(doctor_out.trim().starts_with('{'));
     assert!(doctor_out.contains("\"backends\":["));
-    assert!(doctor_out.contains("\"builtin\":[\"json\",\"yaml\",\"toml\",\"csv\",\"tsv\"]"));
+    assert!(
+        doctor_out.contains("\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"csv\",\"tsv\"]")
+    );
 
     // 2. formats --json
     let formats = Command::new(bin)
@@ -2486,6 +2488,240 @@ fn cli_walk_exclude_nested_out_dir_summary_manifest_and_man() {
             .output()
             .unwrap();
         assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}
+
+#[test]
+fn cli_jsonl_ndjson_formatting_flags_info_and_powershell_completions() {
+    let dir = TempWorkDir::new("cli_jsonl_fmt");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. JSONL / NDJSON <-> JSON / CSV / YAML / TOML conversions via CLI.
+    let ndjson_path = dir.path().join("events.ndjson");
+    fs::write(
+        &ndjson_path,
+        "{\"z\":10,\"a\":{\"d\":4,\"b\":2},\"user\":\"alice\"}\n\n{\"z\":20,\"a\":{\"d\":5,\"b\":1},\"user\":\"bob\"}\n",
+    )
+    .unwrap();
+
+    // NDJSON -> sorted, 4-space indented JSON.
+    let to_json = Command::new(bin)
+        .args(["--sort-keys", "--indent", "4", "json"])
+        .arg(&ndjson_path)
+        .output()
+        .unwrap();
+    assert!(
+        to_json.status.success(),
+        "ndjson->json stderr: {}",
+        String::from_utf8_lossy(&to_json.stderr)
+    );
+    let json_path = dir.path().join("events.json");
+    let json_text = fs::read_to_string(&json_path).unwrap();
+    assert!(
+        json_text.contains("    {\n        \"a\": {\n            \"b\": 2,"),
+        "unexpected 4-space sorted json:\n{json_text}"
+    );
+
+    // Same-format reformatting (`--compact --sort-keys`) works without `--force`.
+    let compact_dir = dir.path().join("compact_out");
+    let reformat = Command::new(bin)
+        .args(["--compact", "--sort-keys", "--out-dir"])
+        .arg(&compact_dir)
+        .arg("json")
+        .arg(&json_path)
+        .output()
+        .unwrap();
+    assert!(
+        reformat.status.success(),
+        "compact reformat stderr: {}",
+        String::from_utf8_lossy(&reformat.stderr)
+    );
+    let compact_text = fs::read_to_string(compact_dir.join("events.json")).unwrap();
+    assert_eq!(compact_text.lines().count(), 1);
+    assert_eq!(
+        compact_text,
+        "[{\"a\":{\"b\":2,\"d\":4},\"user\":\"alice\",\"z\":10},{\"a\":{\"b\":1,\"d\":5},\"user\":\"bob\",\"z\":20}]\n"
+    );
+
+    // NDJSON -> sorted CSV (headers derived in alphabetical order: a,user,z).
+    let to_csv = Command::new(bin)
+        .args(["--sort-keys", "csv"])
+        .arg(&ndjson_path)
+        .output()
+        .unwrap();
+    assert!(
+        to_csv.status.success(),
+        "ndjson->csv stderr: {}",
+        String::from_utf8_lossy(&to_csv.stderr)
+    );
+    let csv_text = fs::read_to_string(dir.path().join("events.csv")).unwrap();
+    assert!(
+        csv_text.starts_with("a,user,z\n"),
+        "expected sorted CSV headers:\n{csv_text}"
+    );
+
+    // CSV -> JSONL (streams compact records) and NDJSON -> sorted YAML with --indent 4.
+    let csv_to_jsonl_dir = dir.path().join("from_csv");
+    let csv_to_jsonl = Command::new(bin)
+        .args(["--out-dir"])
+        .arg(&csv_to_jsonl_dir)
+        .args(["jsonl"])
+        .arg(dir.path().join("events.csv"))
+        .output()
+        .unwrap();
+    assert!(csv_to_jsonl.status.success());
+    let csv_jsonl_text = fs::read_to_string(csv_to_jsonl_dir.join("events.jsonl")).unwrap();
+    assert_eq!(csv_jsonl_text.lines().count(), 2);
+
+    let to_yaml = Command::new(bin)
+        .args(["--sort-keys", "--indent=4", "yaml"])
+        .arg(&ndjson_path)
+        .output()
+        .unwrap();
+    assert!(to_yaml.status.success());
+    let yaml_text = fs::read_to_string(dir.path().join("events.yaml")).unwrap();
+    assert!(
+        yaml_text.contains("a:\n      b: 2\n      d: 4"),
+        "{yaml_text}"
+    );
+
+    // 2. Malformed JSONL returns exit code 1 with 1-based line-numbered error.
+    let bad_jsonl = dir.path().join("broken.jsonl");
+    fs::write(&bad_jsonl, "{\"ok\":1}\n\n{not json}\n").unwrap();
+    let bad_res = Command::new(bin)
+        .args(["json"])
+        .arg(&bad_jsonl)
+        .output()
+        .unwrap();
+    assert_eq!(bad_res.status.code(), Some(1));
+    let bad_err = String::from_utf8_lossy(&bad_res.stderr);
+    assert!(
+        bad_err.contains("JSONL line 3:"),
+        "expected line-numbered JSONL error, got: {bad_err}"
+    );
+
+    // 3. `convto info` pure-Rust JSONL / NDJSON inspection (JSON + human output).
+    let info_json = Command::new(bin)
+        .args(["info", "--json"])
+        .arg(&ndjson_path)
+        .arg(&bad_jsonl)
+        .output()
+        .unwrap();
+    assert!(info_json.status.success());
+    let info_stdout = String::from_utf8(info_json.stdout).unwrap();
+    let info_lines: Vec<&str> = info_stdout.lines().collect();
+    assert_eq!(info_lines.len(), 2, "{info_stdout}");
+
+    let rec0 = match convto::data::parse_json(info_lines[0]).unwrap() {
+        convto::data::Value::Object(entries) => entries,
+        other => panic!("expected info object, got {other:?}"),
+    };
+    let get = |obj: &[(String, convto::data::Value)], k: &str| {
+        obj.iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("missing key '{k}' in {obj:?}"))
+    };
+    assert_eq!(
+        get(&rec0, "detected_format"),
+        convto::data::Value::Str("jsonl".into())
+    );
+    assert_eq!(get(&rec0, "jsonl_records"), convto::data::Value::Int(2));
+    assert_eq!(
+        get(&rec0, "jsonl_invalid_lines"),
+        convto::data::Value::Int(0)
+    );
+    assert_eq!(
+        get(&rec0, "jsonl_types"),
+        convto::data::Value::Array(vec![convto::data::Value::Str("object".into())])
+    );
+    assert_eq!(
+        get(&rec0, "jsonl_keys"),
+        convto::data::Value::Array(vec![
+            convto::data::Value::Str("z".into()),
+            convto::data::Value::Str("a".into()),
+            convto::data::Value::Str("user".into()),
+        ])
+    );
+
+    let rec1 = match convto::data::parse_json(info_lines[1]).unwrap() {
+        convto::data::Value::Object(entries) => entries,
+        other => panic!("expected info object, got {other:?}"),
+    };
+    assert_eq!(get(&rec1, "jsonl_records"), convto::data::Value::Int(1));
+    assert_eq!(
+        get(&rec1, "jsonl_invalid_lines"),
+        convto::data::Value::Int(1)
+    );
+
+    let info_human = Command::new(bin)
+        .args(["info"])
+        .arg(&ndjson_path)
+        .output()
+        .unwrap();
+    assert!(info_human.status.success());
+    let human_out = String::from_utf8(info_human.stdout).unwrap();
+    assert!(
+        human_out.contains("format:     jsonl (data)"),
+        "{human_out}"
+    );
+    assert!(human_out.contains("records:    2 (object)"), "{human_out}");
+    assert!(human_out.contains("keys:       z, a, user"), "{human_out}");
+
+    // 4. Invalid formatting flags and `--compact` + `--indent` conflict exit with code 2.
+    for bad_args in [
+        vec!["--indent=0", "json", "a.yaml"],
+        vec!["--indent=9", "json", "a.yaml"],
+        vec!["--compact", "--indent", "4", "json", "a.yaml"],
+        vec!["--indent=2", "--compact", "json", "a.yaml"],
+        vec!["--compact=true", "json", "a.yaml"],
+        vec!["--sort-keys=1", "json", "a.yaml"],
+    ] {
+        let out = Command::new(bin).args(&bad_args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 5. All 4 shells (bash, zsh, fish, powershell/pwsh) expose jsonl/ndjson and formatting flags.
+    for (shell, expected) in [
+        (
+            "bash",
+            ["jsonl", "ndjson", "--compact", "--sort-keys", "--indent"],
+        ),
+        (
+            "zsh",
+            ["jsonl", "ndjson", "--compact", "--sort-keys", "--indent"],
+        ),
+        (
+            "fish",
+            ["jsonl", "ndjson", "-l compact", "-l sort-keys", "-l indent"],
+        ),
+        (
+            "powershell",
+            ["jsonl", "ndjson", "--compact", "--sort-keys", "--indent"],
+        ),
+        (
+            "pwsh",
+            ["jsonl", "ndjson", "--compact", "--sort-keys", "--indent"],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(
+            comp.status.success(),
+            "completions {shell} failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
         let script = String::from_utf8(comp.stdout).unwrap();
         for tok in expected {
             assert!(script.contains(tok), "{shell} completion missing '{tok}'");

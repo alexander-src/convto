@@ -339,6 +339,9 @@ pub const MENU_GROUPS: &[MenuGroup] = &[
         family: Family::Data,
         mime_types: &[
             "application/json",
+            "application/x-ndjson",
+            "application/jsonl",
+            "application/json-lines",
             "application/yaml",
             "application/x-yaml",
             "text/yaml",
@@ -353,6 +356,12 @@ pub const MENU_GROUPS: &[MenuGroup] = &[
                 id: "json",
                 label: "JSON (.json)",
                 target: Format::Json,
+                icon: "application-json",
+            },
+            ActionSpec {
+                id: "jsonl",
+                label: "JSONL (.jsonl)",
+                target: Format::Jsonl,
                 icon: "application-json",
             },
             ActionSpec {
@@ -645,6 +654,7 @@ ALIASES = {{
     "markdown": "md",
     "htm": "html",
     "yml": "yaml",
+    "ndjson": "jsonl",
     "tgz": "tar.gz",
     "tzst": "tar.zst",
     "txz": "tar.xz",
@@ -674,8 +684,8 @@ GROUPS = {{
         [("png", "PNG Images (.png)"), ("jpg", "JPEG Images (.jpg)"), ("webp", "WebP Images (.webp)"), ("txt", "Plain Text (.txt)")],
     ),
     "data": (
-        {{"json", "yaml", "yml", "toml", "csv", "tsv"}},
-        [("json", "JSON (.json)"), ("yaml", "YAML (.yaml)"), ("toml", "TOML (.toml)"), ("csv", "CSV (.csv)"), ("tsv", "TSV (.tsv)")],
+        {{"json", "jsonl", "ndjson", "yaml", "yml", "toml", "csv", "tsv"}},
+        [("json", "JSON (.json)"), ("jsonl", "JSONL (.jsonl)"), ("yaml", "YAML (.yaml)"), ("toml", "TOML (.toml)"), ("csv", "CSV (.csv)"), ("tsv", "TSV (.tsv)")],
     ),
     "archive": (
         {{"zip", "tar", "tar.gz", "tgz", "tar.zst", "tzst", "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "7z", "rar"}},
@@ -1097,7 +1107,7 @@ fn thunar_patterns_for(family: Family) -> &'static str {
         Family::Audio => "*.mp3;*.wav;*.wave;*.flac;*.ogg;*.oga;*.opus;*.m4a;*.aac;*.wma;*.aif;*.aiff;*.mka",
         Family::Video => "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.flv;*.wmv;*.m4v;*.mpg;*.mpeg;*.3gp",
         Family::Pdf => "*.pdf",
-        Family::Data => "*.json;*.yaml;*.yml;*.toml;*.csv;*.tsv",
+        Family::Data => "*.json;*.jsonl;*.ndjson;*.yaml;*.yml;*.toml;*.csv;*.tsv",
         Family::Archive => "*.zip;*.tar;*.tar.gz;*.tgz;*.tar.zst;*.tzst;*.tar.xz;*.txz;*.tar.bz2;*.tbz2;*.tbz;*.7z;*.rar",
         Family::Document => "*.md;*.markdown;*.html;*.htm;*.docx;*.odt;*.epub;*.rtf;*.txt",
     }
@@ -1274,6 +1284,8 @@ mod tests {
         assert!(xml.contains("*.txz"));
         assert!(xml.contains("*.tif"));
         assert!(xml.contains("*.yml"));
+        assert!(xml.contains("*.jsonl"));
+        assert!(xml.contains("*.ndjson"));
     }
 
     #[test]
@@ -1296,6 +1308,8 @@ mod tests {
             "\"jpeg\"",
             "\"tif\"",
             "\"yml\"",
+            "\"jsonl\"",
+            "\"ndjson\"",
             "\"tgz\"",
             "\"tbz2\"",
             "\"txz\"",
@@ -1384,6 +1398,7 @@ for path, expected_hidden, expected_present in [
     ("/tmp/photo.jpeg", "jpg", "webp"),
     ("/tmp/scan.tif", "tiff", "png"),
     ("/tmp/cfg.yml", "yaml", "json"),
+    ("/tmp/events.ndjson", "jsonl", "json"),
     ("/tmp/arc.tgz", "tar.gz", "zip"),
     ("/tmp/arc.txz", "tar.xz", "zip"),
     ("/tmp/arc.tbz2", "tar.bz2", "zip"),

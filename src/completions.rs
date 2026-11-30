@@ -4,6 +4,7 @@ pub enum Shell {
     Bash,
     Zsh,
     Fish,
+    PowerShell,
 }
 
 impl Shell {
@@ -12,6 +13,7 @@ impl Shell {
             "bash" => Some(Self::Bash),
             "zsh" => Some(Self::Zsh),
             "fish" => Some(Self::Fish),
+            "powershell" | "pwsh" => Some(Self::PowerShell),
             _ => None,
         }
     }
@@ -21,6 +23,7 @@ impl Shell {
             Self::Bash => "bash",
             Self::Zsh => "zsh",
             Self::Fish => "fish",
+            Self::PowerShell => "powershell",
         }
     }
 }
@@ -28,18 +31,20 @@ impl Shell {
 const SUBCOMMANDS: &str = "convert to shrink optimize info probe targets formats doctor install uninstall completions man help";
 const HELP_TOPICS: &str = "convert shrink info targets formats doctor install completions man";
 const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
-const SHELLS: &str = "bash zsh fish";
+const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
 const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
-const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json yaml toml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --ext --exclude -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
+const INDENTS: &str = "1 2 3 4 6 8";
+const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --ext --exclude -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
 
-/// Generate a self-contained tab-completion script for `bash`, `zsh`, or `fish`.
+/// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
     match shell {
         Shell::Bash => generate_bash(),
         Shell::Zsh => generate_zsh(),
         Shell::Fish => generate_fish(),
+        Shell::PowerShell => generate_powershell(),
     }
 }
 
@@ -94,6 +99,10 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "${{formats}}" -- "${{cur}}") )
             return 0
             ;;
+        --indent)
+            COMPREPLY=( $(compgen -W "{INDENTS}" -- "${{cur}}") )
+            return 0
+            ;;
         -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude)
             return 0
             ;;
@@ -105,7 +114,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--preset|--desktop|--bin|--ext|--exclude|--manifest)
+            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -219,6 +228,9 @@ _convto() {{
         '--no-two-pass[Use single-pass video bitrate encoding]' \
         '--keep-metadata[Keep media metadata]' \
         '(--strip --strip-metadata)'{{--strip,--strip-metadata}}'[Strip media metadata]' \
+        '(--compact --indent)--compact[Emit compact single-line structured data]' \
+        '--sort-keys[Recursively sort object keys and derived CSV/TSV headers]' \
+        '(--compact --indent)--indent[Indentation spaces for JSON/YAML (1-8)]:spaces:(1 2 3 4 6 8)' \
         '--in-place[Replace original file in-place]' \
         '--gui[Launch interactive Shrink & Optimize dialog]' \
         '--desktop[Desktop file manager target]:desktop:->desktops' \
@@ -339,6 +351,9 @@ complete -c convto -l no-two-pass -d "Use single-pass video bitrate encoding"
 complete -c convto -l keep-metadata -d "Keep EXIF/GPS/media metadata"
 complete -c convto -l strip -d "Strip media metadata"
 complete -c convto -l strip-metadata -d "Strip EXIF/GPS/media metadata"
+complete -c convto -l compact -d "Emit compact single-line structured data"
+complete -c convto -l sort-keys -d "Recursively sort object keys and derived CSV/TSV headers"
+complete -c convto -l indent -r -f -a "{INDENTS}" -d "Indentation spaces for JSON/YAML (1-8)"
 complete -c convto -l in-place -d "Replace original file in-place"
 complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
 
@@ -346,6 +361,99 @@ complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
 complete -c convto -l desktop -r -f -a "$__convto_desktops" -d "Desktop file manager target"
 complete -c convto -l all-menus -d "Install menus even for missing backends"
 complete -c convto -l bin -r -F -d "Custom convto binary path for desktop menus"
+"#
+    )
+}
+
+fn generate_powershell() -> String {
+    format!(
+        r#"# PowerShell completion for convto
+# Load with: convto completions powershell | Out-String | Invoke-Expression
+
+Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $subcommands = "{SUBCOMMANDS}".Split(' ')
+    $formats = "{ALL_FORMATS}".Split(' ')
+    $desktops = "{DESKTOPS}".Split(' ')
+    $shells = "{SHELLS}".Split(' ')
+    $profiles = "{PROFILES}".Split(' ')
+    $presets = "{PRESETS}".Split(' ')
+    $indents = "{INDENTS}".Split(' ')
+    $helpTopics = "{HELP_TOPICS}".Split(' ')
+    $allFlags = "{GLOBAL_FLAGS}".Split(' ')
+    $valueFlags = @(
+        '-o', '--out-dir', '-q', '--quality', '-j', '--jobs',
+        '-s', '--target-size', '--size', '-p', '--percent',
+        '--profile', '--to', '--max-dim', '--resize', '--fps',
+        '--audio-bitrate', '--indent', '--preset', '--desktop',
+        '--bin', '--ext', '--exclude', '--manifest'
+    )
+
+    $elements = $commandAst.CommandElements
+    $tokens = @()
+    for ($i = 1; $i -lt $elements.Count; $i++) {{
+        $tokens += $elements[$i].Extent.Text
+    }}
+
+    $prev = ''
+    if ($wordToComplete -eq '') {{
+        if ($tokens.Count -gt 0) {{
+            $prev = $tokens[$tokens.Count - 1]
+        }}
+    }} elseif ($tokens.Count -gt 1) {{
+        $prev = $tokens[$tokens.Count - 2]
+    }}
+
+    $candidates = $null
+    switch ($prev) {{
+        '--to' {{ $candidates = $formats }}
+        '--ext' {{ $candidates = $formats }}
+        '--profile' {{ $candidates = $profiles }}
+        '--preset' {{ $candidates = $presets }}
+        '--desktop' {{ $candidates = $desktops }}
+        '--indent' {{ $candidates = $indents }}
+    }}
+
+    if ($null -eq $candidates) {{
+        if ($wordToComplete.StartsWith('-')) {{
+            $candidates = $allFlags
+        }} else {{
+            $cmd = ''
+            $i = 0
+            $limit = if ($wordToComplete -eq '') {{ $tokens.Count }} else {{ $tokens.Count - 1 }}
+            while ($i -lt $limit) {{
+                $w = $tokens[$i]
+                if ($valueFlags -contains $w) {{
+                    $i += 2
+                    continue
+                }}
+                if ($w.StartsWith('-')) {{
+                    $i += 1
+                    continue
+                }}
+                $cmd = $w
+                break
+            }}
+
+            if ($cmd -eq '') {{
+                $candidates = $subcommands + $formats
+            }} elseif (($cmd -eq 'to' -or $cmd -eq 'convert') -and ($prev -eq 'to' -or $prev -eq 'convert')) {{
+                $candidates = $formats
+            }} elseif ($cmd -eq 'completions') {{
+                $candidates = $shells
+            }} elseif ($cmd -eq 'help') {{
+                $candidates = $helpTopics
+            }}
+        }}
+    }}
+
+    if ($null -ne $candidates) {{
+        $candidates | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }}
+    }}
+}}
 "#
     )
 }
@@ -360,7 +468,10 @@ mod tests {
         assert_eq!(Shell::parse("BASH"), Some(Shell::Bash));
         assert_eq!(Shell::parse(" zsh "), Some(Shell::Zsh));
         assert_eq!(Shell::parse("Fish"), Some(Shell::Fish));
-        assert_eq!(Shell::parse("powershell"), None);
+        assert_eq!(Shell::parse("powershell"), Some(Shell::PowerShell));
+        assert_eq!(Shell::parse("PowerShell"), Some(Shell::PowerShell));
+        assert_eq!(Shell::parse("pwsh"), Some(Shell::PowerShell));
+        assert_eq!(Shell::parse("cmd"), None);
         assert_eq!(Shell::parse(""), None);
     }
 
@@ -380,6 +491,7 @@ mod tests {
             "uninstall",
             "completions",
             "man",
+            "powershell",
             "discord",
             "discord-nitro",
             "email",
@@ -390,6 +502,8 @@ mod tests {
             "nemo",
             "thunar",
             "webp",
+            "jsonl",
+            "ndjson",
             "tar.zst",
         ];
         let flag_names = [
@@ -409,12 +523,15 @@ mod tests {
             "fps",
             "audio-bitrate",
             "strip-metadata",
+            "compact",
+            "sort-keys",
+            "indent",
             "lossless",
             "in-place",
             "desktop",
         ];
 
-        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
             let script = generate_completions(shell);
             assert!(!script.is_empty(), "empty script for {}", shell.as_str());
             for token in common_tokens {
@@ -426,7 +543,7 @@ mod tests {
             }
             for flag in flag_names {
                 let needle = match shell {
-                    Shell::Bash | Shell::Zsh => format!("--{flag}"),
+                    Shell::Bash | Shell::Zsh | Shell::PowerShell => format!("--{flag}"),
                     Shell::Fish => format!("-l {flag}"),
                 };
                 assert!(
@@ -436,6 +553,9 @@ mod tests {
                 );
             }
         }
+        let ps = generate_completions(Shell::PowerShell);
+        assert!(ps.contains("Register-ArgumentCompleter -Native -CommandName convto"));
+        assert!(ps.contains("CompletionResult"));
     }
 
     #[cfg(unix)]
