@@ -4571,3 +4571,224 @@ fn cli_info_streaming_wasm_zstd_xz_bzip2_and_parquet_probes() {
     );
     assert!(human.contains("parquet:    PAR1 (footer 64 B)"), "{human}");
 }
+
+#[test]
+fn cli_schema_draft_2020_12_across_all_formats_and_stdin() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = TempWorkDir::new("schema-draft-2020-12");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. JSONL with heterogeneous records, nullable field, int+float widening, all 6 format hints,
+    //    --title, --strict, and atomic -o/--out + --json status record.
+    let jsonl_path = dir.path().join("users.jsonl");
+    fs::write(
+        &jsonl_path,
+        concat!(
+            "{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"score\":10,\"email\":\"a@example.com\",\"url\":\"https://example.com/a\",\"ip\":\"10.0.0.1\",\"ts\":\"2026-11-30T10:00:00Z\",\"day\":\"2026-11-30\",\"extra\":\"hi\"}\n",
+            "{\"id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"score\":12.5,\"email\":\"b@example.org\",\"url\":\"https://example.org/b\",\"ip\":\"192.168.0.2\",\"ts\":\"2026-11-30T11:00:00+02:00\",\"day\":null}\n"
+        ),
+    )
+    .unwrap();
+    let out_schema_path = dir.path().join("out/users.schema.json");
+    let out = Command::new(bin)
+        .args([
+            "schema",
+            "--title",
+            "Users",
+            "--strict",
+            "--json",
+            "-o",
+            out_schema_path.to_str().unwrap(),
+            jsonl_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status_json = String::from_utf8(out.stdout).unwrap();
+    assert!(status_json.contains("\"status\":\"ok\""));
+    assert!(status_json.contains("\"format\":\"json\""));
+
+    let written = fs::read_to_string(&out_schema_path).unwrap();
+    let parsed_schema = convto::data::parse_json(&written).unwrap();
+    let expected = convto::data::parse_json(
+        r#"{
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "title": "Users",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "string", "format": "uuid"},
+              "score": {"type": "number"},
+              "email": {"type": "string", "format": "email"},
+              "url": {"type": "string", "format": "uri"},
+              "ip": {"type": "string", "format": "ipv4"},
+              "ts": {"type": "string", "format": "date-time"},
+              "day": {"type": ["string", "null"], "format": "date"},
+              "extra": {"type": "string"}
+            },
+            "required": ["id", "score", "email", "url", "ip", "ts", "day"],
+            "additionalProperties": false
+          }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(parsed_schema, expected);
+
+    // 2. --no-formats + --compact on JSONL.
+    let nf = Command::new(bin)
+        .args([
+            "schema",
+            "--no-formats",
+            "--compact",
+            jsonl_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(nf.status.success());
+    let nf_out = String::from_utf8(nf.stdout).unwrap();
+    assert_eq!(nf_out.lines().count(), 1);
+    assert!(!nf_out.contains("\"format\""));
+    assert!(!nf_out.contains("additionalProperties"));
+
+    // 3. CSV with YAML and TOML outputs.
+    let csv_path = dir.path().join("metrics.csv");
+    fs::write(&csv_path, "id,latency,joined\n1,10,2026-01-01\n2,9.5,\n").unwrap();
+    for fmt in ["yaml", "toml"] {
+        let res = Command::new(bin)
+            .args([
+                "schema",
+                "--format",
+                fmt,
+                "--title",
+                "Metrics",
+                csv_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "format={fmt} stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let txt = String::from_utf8(res.stdout).unwrap();
+        assert!(txt.contains("https://json-schema.org/draft/2020-12/schema"));
+        assert!(txt.contains("Metrics"));
+        assert!(txt.contains("date"));
+    }
+
+    // 4. Remaining structured formats: JSON, YAML, TOML, XML, INI, ENV.
+    let cases = [
+        ("empty.json", "[]", "\"type\": \"array\""),
+        (
+            "cfg.yaml",
+            "host: 127.0.0.1\nport: 8080\n",
+            "\"format\": \"ipv4\"",
+        ),
+        (
+            "pkg.toml",
+            "name = \"convto\"\ncount = 3\n",
+            "\"type\": \"integer\"",
+        ),
+        (
+            "cat.xml",
+            "<catalog><book id=\"1\"><site>https://rust-lang.org</site></book></catalog>",
+            "\"format\": \"uri\"",
+        ),
+        (
+            "app.ini",
+            "[server]\nport = 8080\nenabled = true\n",
+            "\"type\": \"boolean\"",
+        ),
+        (
+            "app.env",
+            "ADMIN_EMAIL=ops@example.com\n",
+            "\"format\": \"email\"",
+        ),
+    ];
+    for (fname, content, needle) in cases {
+        let p = dir.path().join(fname);
+        fs::write(&p, content).unwrap();
+        let res = Command::new(bin)
+            .args(["schema", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{fname} stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let txt = String::from_utf8(res.stdout).unwrap();
+        assert!(convto::data::parse_json(&txt).is_ok(), "{fname}: {txt}");
+        assert!(txt.contains(needle), "{fname} missing {needle}:\n{txt}");
+    }
+
+    // 5. Stdin `-` (default JSON + explicit `--from csv`).
+    let mut child = Command::new(bin)
+        .args(["schema", "--title", "Pipe", "--compact", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"id":1,"email":"pipe@example.com"}"#)
+        .unwrap();
+    let pipe_out = child.wait_with_output().unwrap();
+    assert!(
+        pipe_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+    let pipe_txt = String::from_utf8(pipe_out.stdout).unwrap();
+    assert!(pipe_txt.contains("\"title\":\"Pipe\""));
+    assert!(pipe_txt.contains("\"format\":\"email\""));
+
+    let mut csv_child = Command::new(bin)
+        .args(["schema", "--from", "csv", "--compact", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    csv_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"k,v\na,1\nb,2.5\n")
+        .unwrap();
+    let csv_pipe_out = csv_child.wait_with_output().unwrap();
+    assert!(csv_pipe_out.status.success());
+    let csv_pipe_txt = String::from_utf8(csv_pipe_out.stdout).unwrap();
+    assert!(csv_pipe_txt.contains("\"v\":{\"type\":\"number\"}"));
+
+    // 6. All 4 shell completions include schema and its flags.
+    for (shell, expected) in [
+        ("bash", ["schema", "--title", "--strict", "--no-formats"]),
+        ("zsh", ["schema", "--title", "--strict", "--no-formats"]),
+        ("fish", ["schema", "-l title", "-l strict", "-l no-formats"]),
+        (
+            "powershell",
+            ["schema", "--title", "--strict", "--no-formats"],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}

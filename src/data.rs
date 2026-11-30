@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
@@ -3288,8 +3289,8 @@ fn flatten_env_entries<'a>(
     prefix: &str,
     entries: &'a [(String, Value)],
     depth: usize,
-    seen: &mut HashSet<String>,
-    flat: &mut Vec<(String, &'a Value)>,
+    seen: &mut HashSet<Cow<'a, str>>,
+    flat: &mut Vec<(Cow<'a, str>, &'a Value)>,
 ) -> Result<(), String> {
     if depth > MAX_NESTING_DEPTH {
         return Err(format!(
@@ -3297,10 +3298,14 @@ fn flatten_env_entries<'a>(
         ));
     }
     for (k, v) in entries {
-        let full_key = if prefix.is_empty() {
-            k.clone()
+        let full_key: Cow<'a, str> = if prefix.is_empty() {
+            Cow::Borrowed(k.as_str())
         } else {
-            format!("{prefix}_{k}")
+            let mut s = String::with_capacity(prefix.len() + 1 + k.len());
+            s.push_str(prefix);
+            s.push('_');
+            s.push_str(k);
+            Cow::Owned(s)
         };
         if let Value::Object(sub) = v {
             if sub.is_empty() {
@@ -3335,11 +3340,11 @@ fn write_env_root(val: &Value, sort_keys: bool, out: &mut OutBuf<'_>) -> Result<
     let Value::Object(entries) = val else {
         return Err("ENV output requires an object/map root".to_string());
     };
-    let mut seen = HashSet::with_capacity(entries.len());
-    let mut flat: Vec<(String, &Value)> = Vec::with_capacity(entries.len());
+    let mut seen: HashSet<Cow<'_, str>> = HashSet::with_capacity(entries.len());
+    let mut flat: Vec<(Cow<'_, str>, &Value)> = Vec::with_capacity(entries.len());
     flatten_env_entries("", entries, 0, &mut seen, &mut flat)?;
     if sort_keys {
-        flat.sort_by(|a, b| a.0.cmp(&b.0));
+        flat.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
     }
     for (k, v) in flat {
         let buf = out.buf_mut();
@@ -3374,27 +3379,44 @@ fn write_env_str(s: &str, out: &mut String) {
     if s.is_empty() {
         return;
     }
-    let needs_quote = s.starts_with([' ', '\t', '"', '\'', '#'])
-        || s.ends_with([' ', '\t'])
-        || s.contains(" #")
-        || s.contains("\t#")
-        || s.bytes()
-            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'\\'));
+    let bytes = s.as_bytes();
+    let mut needs_quote = matches!(bytes[0], b' ' | b'\t' | b'"' | b'\'' | b'#')
+        || matches!(bytes[bytes.len() - 1], b' ' | b'\t');
+    if !needs_quote {
+        let mut prev_ws = false;
+        for &b in bytes {
+            if b < 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'\\') || (prev_ws && b == b'#')
+            {
+                needs_quote = true;
+                break;
+            }
+            prev_ws = b == b' ' || b == b'\t';
+        }
+    }
     if !needs_quote {
         out.push_str(s);
         return;
     }
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            c => out.push(c),
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            b'\0' => "\\0",
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -3402,6 +3424,16 @@ fn write_env_str(s: &str, out: &mut String) {
 // ============================================================================
 // XML 1.0 (Structured Elements, Attributes, CDATA, Entities)
 // ============================================================================
+
+#[inline]
+fn is_ascii_xml_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b':'
+}
+
+#[inline]
+fn is_ascii_xml_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-' | b'.')
+}
 
 fn is_xml_name_start(ch: char) -> bool {
     ch.is_ascii_alphabetic()
@@ -3415,11 +3447,33 @@ fn is_xml_name_char(ch: char) -> bool {
 }
 
 fn is_valid_xml_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
         return false;
     };
-    is_xml_name_start(first) && chars.all(is_xml_name_char)
+    if first < 0x80 {
+        if !is_ascii_xml_name_start(first) {
+            return false;
+        }
+        let mut i = 1usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                if !is_ascii_xml_name_char(b) {
+                    return false;
+                }
+                i += 1;
+            } else {
+                return name[i..].chars().all(is_xml_name_char);
+            }
+        }
+        return true;
+    }
+    let mut chars = name.chars();
+    let Some(first_ch) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start(first_ch) && chars.all(is_xml_name_char)
 }
 
 fn is_valid_xml_char_code(cp: u32) -> bool {
@@ -3471,22 +3525,58 @@ impl<'a> XmlParser<'a> {
         }
     }
 
+    #[inline]
     fn parse_name(&mut self) -> Result<&'a str, String> {
         let start = self.pos;
-        let mut chars = self.rest().chars();
-        let Some(first) = chars.next() else {
+        let bytes = self.bytes;
+        let Some(&first) = bytes.get(start) else {
             return Err(format!(
                 "XML line {}: unexpected end of input where name expected",
                 self.line_at(start)
             ));
         };
-        if !is_xml_name_start(first) {
+        if first < 0x80 {
+            if !is_ascii_xml_name_start(first) {
+                return Err(format!(
+                    "XML line {}: invalid XML name starting with '{}'",
+                    self.line_at(start),
+                    first as char
+                ));
+            }
+            let mut p = start + 1;
+            while p < bytes.len() {
+                let b = bytes[p];
+                if b < 0x80 {
+                    if is_ascii_xml_name_char(b) {
+                        p += 1;
+                    } else {
+                        self.pos = p;
+                        return Ok(&self.input[start..p]);
+                    }
+                } else {
+                    for ch in self.input[p..].chars() {
+                        if is_xml_name_char(ch) {
+                            p += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.pos = p;
+                    return Ok(&self.input[start..p]);
+                }
+            }
+            self.pos = p;
+            return Ok(&self.input[start..p]);
+        }
+        let mut chars = self.rest().chars();
+        let first_ch = chars.next().unwrap();
+        if !is_xml_name_start(first_ch) {
             return Err(format!(
-                "XML line {}: invalid XML name starting with '{first}'",
+                "XML line {}: invalid XML name starting with '{first_ch}'",
                 self.line_at(start)
             ));
         }
-        let mut len = first.len_utf8();
+        let mut len = first_ch.len_utf8();
         for ch in chars {
             if is_xml_name_char(ch) {
                 len += ch.len_utf8();
@@ -3499,46 +3589,52 @@ impl<'a> XmlParser<'a> {
     }
 
     fn skip_comment(&mut self) -> Result<(), String> {
-        let start_line = self.line_at(self.pos);
-        debug_assert!(self.rest().starts_with("<!--"));
+        let start_pos = self.pos;
+        debug_assert!(self.bytes[self.pos..].starts_with(b"<!--"));
         self.pos += 4;
         let body_start = self.pos;
         if let Some(rel_end) = self.rest().find("-->") {
             let body = &self.input[body_start..body_start + rel_end];
             if body.contains("--") || body.ends_with('-') {
                 return Err(format!(
-                    "XML line {start_line}: '--' is not allowed inside XML comments"
+                    "XML line {}: '--' is not allowed inside XML comments",
+                    self.line_at(start_pos)
                 ));
             }
             self.pos = body_start + rel_end + 3;
             Ok(())
         } else {
             Err(format!(
-                "XML line {start_line}: unterminated comment '<!--'"
+                "XML line {}: unterminated comment '<!--'",
+                self.line_at(start_pos)
             ))
         }
     }
 
     fn skip_pi(&mut self) -> Result<(), String> {
-        let start_line = self.line_at(self.pos);
-        debug_assert!(self.rest().starts_with("<?"));
+        let start_pos = self.pos;
+        debug_assert!(self.bytes[self.pos..].starts_with(b"<?"));
         self.pos += 2;
-        let _target = self
-            .parse_name()
-            .map_err(|_| format!("XML line {start_line}: invalid processing instruction target"))?;
+        let _target = self.parse_name().map_err(|_| {
+            format!(
+                "XML line {}: invalid processing instruction target",
+                self.line_at(start_pos)
+            )
+        })?;
         if let Some(rel_end) = self.rest().find("?>") {
             self.pos += rel_end + 2;
             Ok(())
         } else {
             Err(format!(
-                "XML line {start_line}: unterminated processing instruction '<?'"
+                "XML line {}: unterminated processing instruction '<?'",
+                self.line_at(start_pos)
             ))
         }
     }
 
     fn skip_doctype(&mut self) -> Result<(), String> {
-        let start_line = self.line_at(self.pos);
-        debug_assert!(self.rest().starts_with("<!DOCTYPE"));
+        let start_pos = self.pos;
+        debug_assert!(self.bytes[self.pos..].starts_with(b"<!DOCTYPE"));
         self.pos += 9;
         let mut angle_depth = 1usize;
         let mut in_subset = false;
@@ -3552,7 +3648,8 @@ impl<'a> XmlParser<'a> {
                 }
                 if self.pos >= self.bytes.len() {
                     return Err(format!(
-                        "XML line {start_line}: unterminated string in DOCTYPE"
+                        "XML line {}: unterminated string in DOCTYPE",
+                        self.line_at(start_pos)
                     ));
                 }
                 self.pos += 1;
@@ -3575,7 +3672,10 @@ impl<'a> XmlParser<'a> {
             }
         }
         if angle_depth != 0 || in_subset {
-            return Err(format!("XML line {start_line}: unterminated DOCTYPE"));
+            return Err(format!(
+                "XML line {}: unterminated DOCTYPE",
+                self.line_at(start_pos)
+            ));
         }
         Ok(())
     }
@@ -3687,22 +3787,23 @@ impl<'a> XmlParser<'a> {
         Ok(())
     }
 
-    fn parse_element(&mut self) -> Result<(String, Value), String> {
-        let open_line = self.line_at(self.pos);
+    fn parse_element(&mut self) -> Result<(&'a str, Value), String> {
+        let open_pos = self.pos;
         self.depth += 1;
         if self.depth > MAX_NESTING_DEPTH {
             return Err(format!(
-                "XML line {open_line}: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"
+                "XML line {}: maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded",
+                self.line_at(open_pos)
             ));
         }
 
         debug_assert_eq!(self.bytes.get(self.pos), Some(&b'<'));
         self.pos += 1;
-        let tag_name = self.parse_name()?.to_string();
+        let tag_name = self.parse_name()?;
 
         // Parse attributes until '>' or '/>'.
-        let mut attrs: Vec<(String, Value)> = Vec::new();
-        let mut seen_attrs: HashSet<String> = HashSet::new();
+        let mut attrs: Vec<(&'a str, Value)> = Vec::new();
+        let mut seen_attrs: Option<HashSet<&'a str>> = None;
         let self_closing;
         loop {
             let ws_before = self.pos;
@@ -3710,7 +3811,8 @@ impl<'a> XmlParser<'a> {
             let had_ws = self.pos > ws_before;
             if self.pos >= self.bytes.len() {
                 return Err(format!(
-                    "XML line {open_line}: unclosed opening tag '<{tag_name}>'"
+                    "XML line {}: unclosed opening tag '<{tag_name}>'",
+                    self.line_at(open_pos)
                 ));
             }
             if self.bytes[self.pos] == b'>' {
@@ -3718,7 +3820,7 @@ impl<'a> XmlParser<'a> {
                 self_closing = false;
                 break;
             }
-            if self.rest().starts_with("/>") {
+            if self.bytes[self.pos..].starts_with(b"/>") {
                 self.pos += 2;
                 self_closing = true;
                 break;
@@ -3729,17 +3831,24 @@ impl<'a> XmlParser<'a> {
                     self.line_at(self.pos)
                 ));
             }
-            let attr_line = self.line_at(self.pos);
-            let attr_name = self.parse_name()?.to_string();
-            if !seen_attrs.insert(attr_name.clone()) {
+            let attr_pos = self.pos;
+            let attr_name = self.parse_name()?;
+            let is_dup = if let Some(ref mut set) = seen_attrs {
+                !set.insert(attr_name)
+            } else {
+                attrs.iter().any(|(existing, _)| *existing == attr_name)
+            };
+            if is_dup {
                 return Err(format!(
-                    "XML line {attr_line}: duplicate attribute '{attr_name}' on '<{tag_name}>'"
+                    "XML line {}: duplicate attribute '{attr_name}' on '<{tag_name}>'",
+                    self.line_at(attr_pos)
                 ));
             }
             self.skip_ws();
             if self.bytes.get(self.pos) != Some(&b'=') {
                 return Err(format!(
-                    "XML line {attr_line}: expected '=' after attribute '{attr_name}'"
+                    "XML line {}: expected '=' after attribute '{attr_name}'",
+                    self.line_at(attr_pos)
                 ));
             }
             self.pos += 1;
@@ -3749,31 +3858,53 @@ impl<'a> XmlParser<'a> {
                 Some(&b'\'') => b'\'',
                 _ => {
                     return Err(format!(
-                        "XML line {attr_line}: expected quoted value for attribute '{attr_name}'"
+                        "XML line {}: expected quoted value for attribute '{attr_name}'",
+                        self.line_at(attr_pos)
                     ));
                 }
             };
             self.pos += 1;
             let val_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos] != quote {
-                if self.bytes[self.pos] == b'<' {
+            let mut has_entity_or_cr = false;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == quote {
+                    break;
+                }
+                if b == b'<' {
                     return Err(format!(
                         "XML line {}: '<' is not allowed in attribute '{attr_name}'",
                         self.line_at(self.pos)
                     ));
                 }
+                if b == b'&' || b == b'\r' {
+                    has_entity_or_cr = true;
+                }
                 self.pos += 1;
             }
             if self.pos >= self.bytes.len() {
                 return Err(format!(
-                    "XML line {attr_line}: unterminated value for attribute '{attr_name}'"
+                    "XML line {}: unterminated value for attribute '{attr_name}'",
+                    self.line_at(attr_pos)
                 ));
             }
             let raw_attr = &self.input[val_start..self.pos];
             self.pos += 1;
-            let mut decoded = String::with_capacity(raw_attr.len());
-            self.decode_entities(raw_attr, val_start, &mut decoded)?;
-            attrs.push((format!("@{attr_name}"), Value::Str(decoded)));
+            let decoded = if !has_entity_or_cr {
+                raw_attr.to_string()
+            } else {
+                let mut s = String::with_capacity(raw_attr.len());
+                self.decode_entities(raw_attr, val_start, &mut s)?;
+                s
+            };
+            attrs.push((attr_name, Value::Str(decoded)));
+            if seen_attrs.is_none() && attrs.len() == 16 {
+                let mut set = HashSet::with_capacity(24);
+                for (existing, _) in &attrs {
+                    set.insert(*existing);
+                }
+                seen_attrs = Some(set);
+            }
         }
 
         if self_closing {
@@ -3781,50 +3912,68 @@ impl<'a> XmlParser<'a> {
             let val = if attrs.is_empty() {
                 Value::Str(String::new())
             } else {
-                Value::Object(attrs)
+                let mut entries = Vec::with_capacity(attrs.len());
+                for (k, v) in attrs {
+                    let mut key = String::with_capacity(1 + k.len());
+                    key.push('@');
+                    key.push_str(k);
+                    entries.push((key, v));
+                }
+                Value::Object(entries)
             };
             return Ok((tag_name, val));
         }
 
         // Parse element children, text, CDATA, comments, and PIs until matching `</tag_name>`.
-        let mut children: Vec<(String, Value)> = Vec::new();
-        let mut child_index: HashMap<String, usize> = HashMap::new();
+        let mut children: Vec<(&'a str, Value)> = Vec::new();
+        let mut child_index: Option<HashMap<&'a str, usize>> = None;
+        let mut single_text: Option<&'a str> = None;
         let mut text_buf = String::new();
         let mut saw_cdata = false;
 
         loop {
             if self.pos >= self.bytes.len() {
                 return Err(format!(
-                    "XML line {open_line}: unclosed element '<{tag_name}>'"
+                    "XML line {}: unclosed element '<{tag_name}>'",
+                    self.line_at(open_pos)
                 ));
             }
             if self.bytes[self.pos] == b'<' {
-                if self.rest().starts_with("</") {
-                    let close_line = self.line_at(self.pos);
+                let rem = &self.bytes[self.pos..];
+                if rem.starts_with(b"</") {
+                    let close_pos = self.pos;
                     self.pos += 2;
                     let close_name = self.parse_name()?;
                     self.skip_ws();
                     if self.bytes.get(self.pos) != Some(&b'>') {
                         return Err(format!(
-                            "XML line {close_line}: expected '>' to close '</{close_name}'"
+                            "XML line {}: expected '>' to close '</{close_name}'",
+                            self.line_at(close_pos)
                         ));
                     }
                     self.pos += 1;
                     if close_name != tag_name {
                         return Err(format!(
-                            "XML line {close_line}: mismatched closing tag '</{close_name}>', expected '</{tag_name}>'"
+                            "XML line {}: mismatched closing tag '</{close_name}>', expected '</{tag_name}>'",
+                            self.line_at(close_pos)
                         ));
                     }
                     break;
-                } else if self.rest().starts_with("<!--") {
+                } else if rem.starts_with(b"<!--") {
                     self.skip_comment()?;
-                } else if self.rest().starts_with("<![CDATA[") {
-                    let cdata_line = self.line_at(self.pos);
+                } else if rem.starts_with(b"<![CDATA[") {
+                    let cdata_pos = self.pos;
                     self.pos += 9;
                     let cdata_start = self.pos;
                     let Some(rel_end) = self.rest().find("]]>") else {
-                        return Err(format!("XML line {cdata_line}: unterminated CDATA section"));
+                        return Err(format!(
+                            "XML line {}: unterminated CDATA section",
+                            self.line_at(cdata_pos)
+                        ));
                     };
+                    if let Some(prev) = single_text.take() {
+                        text_buf.push_str(prev);
+                    }
                     let raw_cdata = &self.input[cdata_start..cdata_start + rel_end];
                     // Normalize CRLF/CR per XML 1.0 section 2.11 without decoding entities.
                     let cb = raw_cdata.as_bytes();
@@ -3851,16 +4000,21 @@ impl<'a> XmlParser<'a> {
                     }
                     saw_cdata = true;
                     self.pos = cdata_start + rel_end + 3;
-                } else if self.rest().starts_with("<?") {
+                } else if rem.starts_with(b"<?") {
                     self.skip_pi()?;
-                } else if self.rest().starts_with("<!") {
+                } else if rem.starts_with(b"<!") {
                     return Err(format!(
                         "XML line {}: unexpected declaration inside '<{tag_name}>'",
                         self.line_at(self.pos)
                     ));
                 } else {
                     let (child_name, child_val) = self.parse_element()?;
-                    if let Some(&idx) = child_index.get(&child_name) {
+                    let found_idx = if let Some(ref map) = child_index {
+                        map.get(child_name).copied()
+                    } else {
+                        children.iter().position(|(k, _)| *k == child_name)
+                    };
+                    if let Some(idx) = found_idx {
                         let slot = &mut children[idx].1;
                         match slot {
                             Value::Array(items) => items.push(child_val),
@@ -3871,47 +4025,133 @@ impl<'a> XmlParser<'a> {
                         }
                     } else {
                         let idx = children.len();
-                        child_index.insert(child_name.clone(), idx);
                         children.push((child_name, child_val));
+                        if let Some(ref mut map) = child_index {
+                            map.insert(child_name, idx);
+                        } else if children.len() == 16 {
+                            let mut map = HashMap::with_capacity(24);
+                            for (i, (k, _)) in children.iter().enumerate() {
+                                map.insert(*k, i);
+                            }
+                            child_index = Some(map);
+                        }
                     }
                 }
             } else {
                 let text_start = self.pos;
-                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'<' {
+                let mut has_entity_or_cr = false;
+                let mut has_non_ws = false;
+                let mut brackets = 0u8;
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if b == b'<' {
+                        break;
+                    }
+                    if b == b']' {
+                        brackets = brackets.saturating_add(1);
+                        has_non_ws = true;
+                    } else if b == b'>' && brackets >= 2 {
+                        return Err(format!(
+                            "XML line {}: ']]>' is not allowed in character data",
+                            self.line_at(text_start)
+                        ));
+                    } else {
+                        brackets = 0;
+                        if b == b'&' || b == b'\r' {
+                            has_entity_or_cr = true;
+                            if b == b'&' {
+                                has_non_ws = true;
+                            }
+                        } else if !matches!(b, b' ' | b'\t' | b'\n') {
+                            has_non_ws = true;
+                        }
+                    }
                     self.pos += 1;
                 }
                 let raw_text = &self.input[text_start..self.pos];
-                if raw_text.contains("]]>") {
-                    return Err(format!(
-                        "XML line {}: ']]>' is not allowed in character data",
-                        self.line_at(text_start)
-                    ));
+                if !has_entity_or_cr {
+                    // Fast path: skip pure indentation whitespace between sibling elements
+                    // when no non-whitespace text has been accumulated.
+                    if !children.is_empty()
+                        && !has_non_ws
+                        && !saw_cdata
+                        && text_buf.is_empty()
+                        && single_text.map_or(true, |s| s.trim().is_empty())
+                    {
+                        continue;
+                    }
+                    if text_buf.is_empty() && single_text.is_none() {
+                        single_text = Some(raw_text);
+                    } else {
+                        if let Some(prev) = single_text.take() {
+                            text_buf.push_str(prev);
+                        }
+                        text_buf.push_str(raw_text);
+                    }
+                } else {
+                    if let Some(prev) = single_text.take() {
+                        text_buf.push_str(prev);
+                    }
+                    self.decode_entities(raw_text, text_start, &mut text_buf)?;
                 }
-                self.decode_entities(raw_text, text_start, &mut text_buf)?;
             }
         }
 
         self.depth -= 1;
 
         let val = if !children.is_empty() {
-            let mut entries = attrs;
-            entries.extend(children);
-            if saw_cdata || !text_buf.trim().is_empty() {
-                let content = if saw_cdata {
-                    text_buf
-                } else {
-                    text_buf.trim().to_string()
-                };
-                if !content.is_empty() || saw_cdata {
-                    entries.push(("#text".to_string(), Value::Str(content)));
+            let mut entries = Vec::with_capacity(attrs.len() + children.len() + 1);
+            for (k, v) in attrs {
+                let mut key = String::with_capacity(1 + k.len());
+                key.push('@');
+                key.push_str(k);
+                entries.push((key, v));
+            }
+            for (k, v) in children {
+                entries.push((k.to_string(), v));
+            }
+            if saw_cdata {
+                if let Some(prev) = single_text {
+                    text_buf.push_str(prev);
+                }
+                entries.push(("#text".to_string(), Value::Str(text_buf)));
+            } else if let Some(s) = single_text {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    entries.push(("#text".to_string(), Value::Str(trimmed.to_string())));
+                }
+            } else {
+                let trimmed = text_buf.trim();
+                if !trimmed.is_empty() {
+                    entries.push(("#text".to_string(), Value::Str(trimmed.to_string())));
                 }
             }
             Value::Object(entries)
         } else if !attrs.is_empty() {
-            if !text_buf.is_empty() || saw_cdata {
-                attrs.push(("#text".to_string(), Value::Str(text_buf)));
+            let text_str = if let Some(s) = single_text {
+                if !s.is_empty() || saw_cdata {
+                    Some(s.to_string())
+                } else {
+                    None
+                }
+            } else if !text_buf.is_empty() || saw_cdata {
+                Some(text_buf)
+            } else {
+                None
+            };
+            let mut entries = Vec::with_capacity(attrs.len() + usize::from(text_str.is_some()));
+            for (k, v) in attrs {
+                let mut key = String::with_capacity(1 + k.len());
+                key.push('@');
+                key.push_str(k);
+                entries.push((key, v));
             }
-            Value::Object(attrs)
+            if let Some(t) = text_str {
+                entries.push(("#text".to_string(), Value::Str(t)));
+            }
+            Value::Object(entries)
+        } else if let Some(s) = single_text {
+            Value::Str(s.to_string())
         } else {
             Value::Str(text_buf)
         };
@@ -3927,11 +4167,12 @@ impl<'a> XmlParser<'a> {
             if self.pos >= self.bytes.len() {
                 return Err("XML: empty document (expected root element)".to_string());
             }
-            if self.rest().starts_with("<?") {
+            let rem = &self.bytes[self.pos..];
+            if rem.starts_with(b"<?") {
                 self.skip_pi()?;
-            } else if self.bytes[self.pos..].starts_with(b"<!--") {
+            } else if rem.starts_with(b"<!--") {
                 self.skip_comment()?;
-            } else if self.rest().starts_with("<!DOCTYPE") {
+            } else if rem.starts_with(b"<!DOCTYPE") {
                 if saw_doctype {
                     return Err(format!(
                         "XML line {}: duplicate DOCTYPE declaration",
@@ -3940,7 +4181,7 @@ impl<'a> XmlParser<'a> {
                 }
                 saw_doctype = true;
                 self.skip_doctype()?;
-            } else if self.rest().starts_with("</") {
+            } else if rem.starts_with(b"</") {
                 return Err(format!(
                     "XML line {}: unexpected closing tag before root element",
                     self.line_at(self.pos)
@@ -3963,9 +4204,10 @@ impl<'a> XmlParser<'a> {
             if self.pos >= self.bytes.len() {
                 break;
             }
-            if self.rest().starts_with("<!--") {
+            let rem = &self.bytes[self.pos..];
+            if rem.starts_with(b"<!--") {
                 self.skip_comment()?;
-            } else if self.rest().starts_with("<?") {
+            } else if rem.starts_with(b"<?") {
                 self.skip_pi()?;
             } else {
                 return Err(format!(
@@ -3975,7 +4217,7 @@ impl<'a> XmlParser<'a> {
             }
         }
 
-        Ok(Value::Object(vec![(root_name, root_val)]))
+        Ok(Value::Object(vec![(root_name.to_string(), root_val)]))
     }
 }
 
@@ -4213,6 +4455,66 @@ fn write_xml_element(
             Ok(())
         }
         Value::Object(entries) => {
+            // Fast path: pure element-only objects (no `@attr` or `#text` keys) avoid temporary Vecs.
+            let has_special = entries
+                .iter()
+                .any(|(k, _)| k.starts_with('@') || k == "#text");
+            if !has_special {
+                for (k, _) in entries {
+                    if !is_valid_xml_name(k) {
+                        return Err(format!(
+                            "XML element name '{k}' is not a valid XML identifier"
+                        ));
+                    }
+                }
+                if !compact {
+                    push_spaces(out.buf_mut(), depth * step);
+                }
+                if entries.is_empty() {
+                    let buf = out.buf_mut();
+                    buf.push('<');
+                    buf.push_str(tag);
+                    buf.push_str("/>");
+                    if !compact {
+                        buf.push('\n');
+                    }
+                    out.maybe_flush();
+                    return Ok(());
+                }
+                {
+                    let buf = out.buf_mut();
+                    buf.push('<');
+                    buf.push_str(tag);
+                    buf.push('>');
+                    if !compact {
+                        buf.push('\n');
+                    }
+                }
+                for (child_name, child_val) in entries {
+                    if let Value::Array(items) = child_val {
+                        for item in items {
+                            write_xml_element(child_name, item, depth + 1, step, compact, out)?;
+                        }
+                    } else {
+                        write_xml_element(child_name, child_val, depth + 1, step, compact, out)?;
+                    }
+                }
+                if !compact {
+                    push_spaces(out.buf_mut(), depth * step);
+                }
+                {
+                    let buf = out.buf_mut();
+                    buf.push_str("</");
+                    buf.push_str(tag);
+                    buf.push('>');
+                    if !compact {
+                        buf.push('\n');
+                    }
+                }
+                out.maybe_flush();
+                return Ok(());
+            }
+
             let mut attrs: Vec<(&str, &Value)> = Vec::new();
             let mut text_val: Option<&Value> = None;
             let mut children: Vec<(&str, &Value)> = Vec::new();
@@ -4337,7 +4639,11 @@ fn write_xml_element(
 // ============================================================================
 
 /// Visit every parsed RFC 4180 CSV/TSV row in order without retaining all rows in memory.
-fn for_each_delimited_row<F>(input: &str, delim: char, mut on_row: F) -> Result<(), String>
+pub(crate) fn for_each_delimited_row<F>(
+    input: &str,
+    delim: char,
+    mut on_row: F,
+) -> Result<(), String>
 where
     F: FnMut(Vec<String>),
 {

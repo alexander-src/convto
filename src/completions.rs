@@ -28,9 +28,9 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge fmt stats validate info probe targets formats doctor install uninstall completions man help";
+const SUBCOMMANDS: &str = "convert to shrink optimize diff query merge fmt stats schema validate info probe targets formats doctor install uninstall completions man help";
 const HELP_TOPICS: &str =
-    "convert shrink diff query merge fmt stats validate info targets formats doctor install completions man";
+    "convert shrink diff query merge fmt stats schema validate info targets formats doctor install completions man";
 const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
 const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
@@ -40,7 +40,7 @@ const OUTPUT_FORMATS: &str = "text json yaml toml jsonl env xml raw";
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --array-strategy --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --select --sort-by --desc --limit --offset --count -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --array-strategy --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -119,7 +119,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "{ARRAY_STRATEGIES}" -- "${{cur}}") )
             return 0
             ;;
-        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes|--where|--select|--sort-by|--limit|--offset)
+        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes|--where|--select|--sort-by|--limit|--offset|--title)
             return 0
             ;;
     esac
@@ -130,7 +130,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--array-strategy|--max-changes|--where|--select|--sort-by|--limit|--offset|--preset|--desktop|--bin|--ext|--exclude|--manifest)
+            -o|--out|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--array-strategy|--max-changes|--where|--select|--sort-by|--limit|--offset|--title|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -201,6 +201,7 @@ _convto() {{
         'merge:Deep-merge two or more structured data files'
         'fmt:Canonically format or check structured data files'
         'stats:Compute schema and numeric summaries for structured data files'
+        'schema:Infer a Draft 2020-12 JSON Schema from structured data'
         'validate:Validate syntax and structure of structured data files'
         'info:Inspect file format, dimensions, and targets'
         'probe:Alias for info'
@@ -272,6 +273,9 @@ _convto() {{
         '--limit[Keep at most N array elements in query]:count:(10 25 50 100)' \
         '--offset[Skip first N array elements in query]:count:(0 10 25 50)' \
         '--count[Emit integer count of matched elements in query]' \
+        '--title[Set top-level JSON Schema title in schema]:title:' \
+        '--strict[Add additionalProperties: false to object schemas in schema]' \
+        '--no-formats[Disable string format hint inference in schema]' \
         '(-i --in-place)'{{-i,--in-place}}'[Replace original file atomically in-place]' \
         '--gui[Launch interactive Shrink & Optimize dialog]' \
         '--desktop[Desktop file manager target]:desktop:->desktops' \
@@ -346,6 +350,7 @@ complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "merge" -d "Deep-merge two or more structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "fmt" -d "Canonically format or check structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "stats" -d "Compute schema and numeric summaries for structured data files"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "schema" -d "Infer a Draft 2020-12 JSON Schema from structured data"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "validate" -d "Validate syntax and structure of structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "info probe" -d "Inspect file format, dimensions, and targets"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "targets" -d "List valid conversion targets for a file"
@@ -420,6 +425,9 @@ complete -c convto -l desc -d "Sort descending in query (requires --sort-by)"
 complete -c convto -l limit -r -d "Keep at most N array elements in query"
 complete -c convto -l offset -r -d "Skip first N array elements in query"
 complete -c convto -l count -d "Emit integer count of matched elements in query"
+complete -c convto -l title -r -d "Set top-level JSON Schema title in schema"
+complete -c convto -l strict -d "Add additionalProperties: false to object schemas in schema"
+complete -c convto -l no-formats -d "Disable string format hint inference in schema"
 complete -c convto -s i -l in-place -d "Replace original file in-place"
 complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
 
@@ -456,7 +464,7 @@ Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
         '-s', '--target-size', '--size', '-p', '--percent',
         '--profile', '--to', '--max-dim', '--resize', '--fps',
         '--audio-bitrate', '--indent', '--format', '--from', '--array-strategy', '--max-changes',
-        '--where', '--select', '--sort-by', '--limit', '--offset',
+        '--where', '--select', '--sort-by', '--limit', '--offset', '--title',
         '--preset', '--desktop', '--bin', '--ext', '--exclude', '--manifest'
     )
 
@@ -560,6 +568,7 @@ mod tests {
             "merge",
             "fmt",
             "stats",
+            "schema",
             "validate",
             "info",
             "probe",
@@ -628,6 +637,9 @@ mod tests {
             "limit",
             "offset",
             "count",
+            "title",
+            "strict",
+            "no-formats",
             "lossless",
             "in-place",
             "desktop",
