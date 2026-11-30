@@ -1,7 +1,8 @@
 [package]
 name = "convto"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
+rust-version = "1.80"
 description = "Linux file-manager context menu and CLI file converter across images, audio, video, PDF, structured data, archives, and documents"
 license = "MIT"
 repository = "https://github.com/alexander-src/convto"

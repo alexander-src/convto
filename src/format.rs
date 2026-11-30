@@ -439,9 +439,7 @@ pub fn sniff_magic(bytes: &[u8]) -> Option<Format> {
             };
             if compat_end > 16
                 && bytes[16..compat_end]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
+                    .chunks_exact(4)
                     .any(|b| b == b"avif" || b == b"avis")
             {
                 return Some(Format::Avif);
