@@ -4,6 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use convto::convert::{convert_file, ConvertOptions, Outcome};
+use convto::data::parse_json;
 use convto::desktop::{install_menus, uninstall_menus, DesktopTarget};
 use convto::detect::Backends;
 use convto::format::{detect_format, Format};
@@ -655,8 +656,9 @@ fn cli_json_output_across_convert_targets_formats_and_doctor() {
     let doctor_out = String::from_utf8(doctor.stdout).unwrap();
     assert!(doctor_out.trim().starts_with('{'));
     assert!(doctor_out.contains("\"backends\":["));
-    assert!(doctor_out
-        .contains("\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"csv\",\"tsv\"]"));
+    assert!(doctor_out.contains(
+        "\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"env\",\"xml\",\"csv\",\"tsv\"]"
+    ));
 
     // 2. formats --json
     let formats = Command::new(bin)
@@ -3268,7 +3270,7 @@ fn cli_ini_format_info_diff_and_query_across_all_data_formats() {
         ],
         vec![
             "query".to_string(),
-            "--format=xml".to_string(),
+            "--format=csv".to_string(),
             "items".to_string(),
             data_json.display().to_string(),
         ],
@@ -3306,6 +3308,324 @@ fn cli_ini_format_info_diff_and_query_across_all_data_formats() {
         ("zsh", ["query", "ini", "--raw"]),
         ("fish", ["query", "ini", "-l raw"]),
         ("powershell", ["query", "ini", "--raw"]),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}
+
+#[test]
+fn cli_dotenv_xml_and_validate_end_to_end() {
+    let dir = TempWorkDir::new("dotenv-xml-validate");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Cross-format conversions: .env / .env.local <-> json <-> yaml <-> toml <-> xml.
+    let env_file = dir.path().join(".env");
+    fs::write(
+        &env_file,
+        "# service config\r\nexport DATABASE_URL=postgres://localhost/app\r\nAPP_NAME=\"convto cli\"\r\nNOTE='raw\\path'\r\n",
+    )
+    .unwrap();
+    let env_local = dir.path().join(".env.local");
+    fs::write(&env_local, "MODE=local\nPORT=3000\n").unwrap();
+
+    let to_json = Command::new(bin)
+        .args(["--sort-keys", "json"])
+        .arg(&env_file)
+        .output()
+        .unwrap();
+    assert!(
+        to_json.status.success(),
+        "env->json failed: {}",
+        String::from_utf8_lossy(&to_json.stderr)
+    );
+    let env_json = dir.path().join(".env.json");
+    assert!(env_json.exists());
+    let env_json_val = parse_json(&fs::read_to_string(&env_json).unwrap()).unwrap();
+    assert_eq!(
+        env_json_val,
+        parse_json(
+            r#"{"APP_NAME":"convto cli","DATABASE_URL":"postgres://localhost/app","NOTE":"raw\\path"}"#
+        )
+        .unwrap()
+    );
+
+    // .env.local preserves its variant stem -> .env.local.json.
+    let local_to_json = Command::new(bin)
+        .arg("json")
+        .arg(&env_local)
+        .output()
+        .unwrap();
+    assert!(local_to_json.status.success());
+    assert!(dir.path().join(".env.local.json").exists());
+
+    // Chain: .env.json -> yaml -> toml -> xml -> json.
+    let env_yaml = dir.path().join(".env.yaml");
+    assert!(Command::new(bin)
+        .args(["yaml"])
+        .arg(&env_json)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(env_yaml.exists());
+    let env_toml = dir.path().join(".env.toml");
+    assert!(Command::new(bin)
+        .args(["toml"])
+        .arg(&env_yaml)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(env_toml.exists());
+    let env_xml = dir.path().join(".env.xml");
+    assert!(Command::new(bin)
+        .args(["--sort-keys", "xml"])
+        .arg(&env_toml)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(env_xml.exists());
+
+    // XML with attributes, CDATA, entities, and repeated siblings roundtrips cleanly.
+    let catalog_xml = dir.path().join("catalog.xml");
+    fs::write(
+        &catalog_xml,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+         <catalog ver=\"1\">\r\n\
+           <book id=\"b1\"><title>A &amp; B</title><raw><![CDATA[<raw>]]></raw></book>\r\n\
+           <book id=\"b2\"><title>Second</title></book>\r\n\
+         </catalog>\r\n",
+    )
+    .unwrap();
+    assert!(Command::new(bin)
+        .args(["json"])
+        .arg(&catalog_xml)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let catalog_json = dir.path().join("catalog.json");
+    assert!(catalog_json.exists());
+
+    // 2. convto info on .env and .xml (JSON + human).
+    let info_json = Command::new(bin)
+        .args(["info", "--json"])
+        .arg(&env_file)
+        .arg(&catalog_xml)
+        .output()
+        .unwrap();
+    assert!(info_json.status.success());
+    let info_lines: Vec<&str> = std::str::from_utf8(&info_json.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(info_lines.len(), 2);
+    assert!(info_lines[0].contains("\"detected_format\":\"env\""));
+    assert!(info_lines[0].contains("\"env_keys_count\":3"));
+    assert!(info_lines[0].contains("\"env_exports\":1"));
+    assert!(info_lines[1].contains("\"detected_format\":\"xml\""));
+    assert!(info_lines[1].contains("\"xml_root\":\"catalog\""));
+    assert!(info_lines[1].contains("\"xml_elements\":6"));
+    assert!(info_lines[1].contains("\"xml_max_depth\":3"));
+    assert!(info_lines[1].contains("\"xml_declaration\":true"));
+
+    let info_human = Command::new(bin)
+        .arg("info")
+        .arg(&env_file)
+        .arg(&catalog_xml)
+        .output()
+        .unwrap();
+    assert!(info_human.status.success());
+    let human_txt = String::from_utf8(info_human.stdout).unwrap();
+    assert!(human_txt.contains("env:        3 keys (1 export)"));
+    assert!(human_txt.contains("xml:        <catalog> (6 elements, depth 3, <?xml?>)"));
+
+    // 3. Cross-format diff and query on .env and .xml.
+    let diff_env_eq = Command::new(bin)
+        .arg("diff")
+        .arg(&env_file)
+        .arg(&env_json)
+        .output()
+        .unwrap();
+    assert_eq!(diff_env_eq.status.code(), Some(0));
+
+    let diff_xml_eq = Command::new(bin)
+        .arg("diff")
+        .arg(&catalog_xml)
+        .arg(&catalog_json)
+        .output()
+        .unwrap();
+    assert_eq!(diff_xml_eq.status.code(), Some(0));
+
+    let q_env = Command::new(bin)
+        .args(["query", "-r", "DATABASE_URL"])
+        .arg(&env_file)
+        .output()
+        .unwrap();
+    assert_eq!(q_env.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(q_env.stdout).unwrap(),
+        "postgres://localhost/app\n"
+    );
+
+    let q_xml_attr = Command::new(bin)
+        .args(["query", "-r", "catalog.book[0].@id"])
+        .arg(&catalog_xml)
+        .output()
+        .unwrap();
+    assert_eq!(q_xml_attr.status.code(), Some(0));
+    assert_eq!(String::from_utf8(q_xml_attr.stdout).unwrap(), "b1\n");
+
+    let q_xml_titles = Command::new(bin)
+        .args(["query", "-r", "catalog.book[*].title"])
+        .arg(&catalog_xml)
+        .output()
+        .unwrap();
+    assert_eq!(q_xml_titles.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(q_xml_titles.stdout).unwrap(),
+        "A & B\nSecond\n"
+    );
+
+    // 4. convto validate across recursive directories, --json, --fail-fast, --quiet, and --from.
+    let tree = dir.path().join("tree");
+    let sub = tree.join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(tree.join("a.json"), r#"{"ok":true}"#).unwrap();
+    fs::write(tree.join("b.yaml"), "ok: true\n").unwrap();
+    fs::write(tree.join("c.toml"), "ok = true\n").unwrap();
+    fs::write(tree.join("d.ini"), "[s]\nk = v\n").unwrap();
+    fs::write(tree.join("e.csv"), "k,v\na,1\n").unwrap();
+    fs::write(tree.join("f.jsonl"), "{\"id\":1}\n{\"id\":2}\n").unwrap();
+    fs::write(tree.join(".env"), "OK=1\n").unwrap();
+    fs::write(sub.join("g.xml"), "<root><ok>1</ok></root>").unwrap();
+    // Non-data file should be ignored by `-r` auto-walk when `--from`/`--ext` are unset.
+    fs::write(sub.join("readme.txt"), "not structured data").unwrap();
+
+    let val_ok = Command::new(bin)
+        .args(["validate", "-r", "--json"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(
+        val_ok.status.code(),
+        Some(0),
+        "validate -r failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&val_ok.stdout),
+        String::from_utf8_lossy(&val_ok.stderr)
+    );
+    let val_ok_out = String::from_utf8(val_ok.stdout).unwrap();
+    let parsed_ok = parse_json(&val_ok_out).unwrap();
+    assert!(val_ok_out.contains("\"valid\":true"));
+    assert!(val_ok_out.contains("\"total\":8"));
+    assert!(val_ok_out.contains("\"passed\":8"));
+    assert!(val_ok_out.contains("\"failed\":0"));
+    let _ = parsed_ok;
+
+    // Quiet mode prints nothing and exits 0.
+    let val_quiet_ok = Command::new(bin)
+        .args(["validate", "-r", "--quiet"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(val_quiet_ok.status.code(), Some(0));
+    assert!(val_quiet_ok.stdout.is_empty());
+    assert!(val_quiet_ok.stderr.is_empty());
+
+    // Add two broken files and test full scan, --fail-fast, and -q.
+    let bad_xml = sub.join("z_bad_1.xml");
+    let bad_env = sub.join("z_bad_2.env");
+    fs::write(&bad_xml, "<root><open></root>").unwrap();
+    fs::write(&bad_env, "=no_key\n").unwrap();
+
+    let val_fail = Command::new(bin)
+        .args(["validate", "-r", "--json"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(val_fail.status.code(), Some(1));
+    let val_fail_out = String::from_utf8(val_fail.stdout).unwrap();
+    assert!(parse_json(&val_fail_out).is_ok());
+    assert!(val_fail_out.contains("\"valid\":false"));
+    assert!(val_fail_out.contains("\"failed\":2"));
+    assert!(val_fail_out.contains("\"bytes\":"));
+
+    let val_fast = Command::new(bin)
+        .args(["validate", "-r", "--fail-fast", "--json"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(val_fast.status.code(), Some(1));
+    let val_fast_out = String::from_utf8(val_fast.stdout).unwrap();
+    assert!(val_fast_out.contains("\"failed\":1"));
+
+    let val_quiet_fail = Command::new(bin)
+        .args(["validate", "-q"])
+        .arg(&bad_xml)
+        .output()
+        .unwrap();
+    assert_eq!(val_quiet_fail.status.code(), Some(1));
+    assert!(val_quiet_fail.stdout.is_empty());
+    assert!(val_quiet_fail.stderr.is_empty());
+
+    // --from overrides format detection cleanly on arbitrary extensions.
+    let custom_blob = dir.path().join("custom_payload.txt");
+    fs::write(&custom_blob, "<?xml version=\"1.0\"?><ok/>").unwrap();
+    let from_xml_ok = Command::new(bin)
+        .args(["validate", "--from", "xml"])
+        .arg(&custom_blob)
+        .output()
+        .unwrap();
+    assert_eq!(from_xml_ok.status.code(), Some(0));
+    let from_json_fail = Command::new(bin)
+        .args(["validate", "--from", "json"])
+        .arg(&custom_blob)
+        .output()
+        .unwrap();
+    assert_eq!(from_json_fail.status.code(), Some(1));
+
+    // Invalid --from format exits 2.
+    let bad_from = Command::new(bin)
+        .args(["validate", "--from", "png"])
+        .arg(&custom_blob)
+        .output()
+        .unwrap();
+    assert_eq!(bad_from.status.code(), Some(2));
+
+    // 5. All 4 shells expose `validate`, `env`, `xml`, `--from`, `--fail-fast`, and `--quiet`.
+    for (shell, expected) in [
+        (
+            "bash",
+            ["validate", "env", "xml", "--from", "--fail-fast", "--quiet"],
+        ),
+        (
+            "zsh",
+            ["validate", "env", "xml", "--from", "--fail-fast", "--quiet"],
+        ),
+        (
+            "fish",
+            [
+                "validate",
+                "env",
+                "xml",
+                "-l from",
+                "-l fail-fast",
+                "-l quiet",
+            ],
+        ),
+        (
+            "powershell",
+            ["validate", "env", "xml", "--from", "--fail-fast", "--quiet"],
+        ),
     ] {
         let comp = Command::new(bin)
             .args(["completions", shell])

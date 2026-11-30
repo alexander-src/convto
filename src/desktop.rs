@@ -349,6 +349,9 @@ pub const MENU_GROUPS: &[MenuGroup] = &[
             "application/toml",
             "text/x-toml",
             "text/x-ini",
+            "text/x-dotenv",
+            "application/xml",
+            "text/xml",
             "text/csv",
             "text/tab-separated-values",
         ],
@@ -382,6 +385,18 @@ pub const MENU_GROUPS: &[MenuGroup] = &[
                 label: "INI (.ini)",
                 target: Format::Ini,
                 icon: "text-plain",
+            },
+            ActionSpec {
+                id: "env",
+                label: "ENV (.env)",
+                target: Format::Env,
+                icon: "text-plain",
+            },
+            ActionSpec {
+                id: "xml",
+                label: "XML (.xml)",
+                target: Format::Xml,
+                icon: "application-xml",
             },
             ActionSpec {
                 id: "csv",
@@ -662,6 +677,7 @@ ALIASES = {{
     "htm": "html",
     "yml": "yaml",
     "ndjson": "jsonl",
+    "dotenv": "env",
     "tgz": "tar.gz",
     "tzst": "tar.zst",
     "txz": "tar.xz",
@@ -691,8 +707,8 @@ GROUPS = {{
         [("png", "PNG Images (.png)"), ("jpg", "JPEG Images (.jpg)"), ("webp", "WebP Images (.webp)"), ("txt", "Plain Text (.txt)")],
     ),
     "data": (
-        {{"json", "jsonl", "ndjson", "yaml", "yml", "toml", "ini", "csv", "tsv"}},
-        [("json", "JSON (.json)"), ("jsonl", "JSONL (.jsonl)"), ("yaml", "YAML (.yaml)"), ("toml", "TOML (.toml)"), ("ini", "INI (.ini)"), ("csv", "CSV (.csv)"), ("tsv", "TSV (.tsv)")],
+        {{"json", "jsonl", "ndjson", "yaml", "yml", "toml", "ini", "env", "dotenv", "xml", "csv", "tsv"}},
+        [("json", "JSON (.json)"), ("jsonl", "JSONL (.jsonl)"), ("yaml", "YAML (.yaml)"), ("toml", "TOML (.toml)"), ("ini", "INI (.ini)"), ("env", "ENV (.env)"), ("xml", "XML (.xml)"), ("csv", "CSV (.csv)"), ("tsv", "TSV (.tsv)")],
     ),
     "archive": (
         {{"zip", "tar", "tar.gz", "tgz", "tar.zst", "tzst", "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "7z", "rar"}},
@@ -709,9 +725,13 @@ def _ext(path):
     for compound in ("tar.gz", "tar.zst", "tar.xz", "tar.bz2"):
         if low.endswith("." + compound):
             return compound
+    if low == ".env":
+        return "env"
     _, e = os.path.splitext(low)
-    ext = e.lstrip(".")
-    return ALIASES.get(ext, ext)
+    ext = ALIASES.get(e.lstrip("."), e.lstrip("."))
+    if low.startswith(".env.") and len(low) > 5 and not any(ext in exts for exts, _ in GROUPS.values()):
+        return "env"
+    return ext
 
 class ConvtoMenuProvider(GObject.GObject, Nautilus.MenuProvider):
     def get_file_items(self, *args):
@@ -1114,7 +1134,7 @@ fn thunar_patterns_for(family: Family) -> &'static str {
         Family::Audio => "*.mp3;*.wav;*.wave;*.flac;*.ogg;*.oga;*.opus;*.m4a;*.aac;*.wma;*.aif;*.aiff;*.mka",
         Family::Video => "*.mp4;*.mkv;*.webm;*.mov;*.avi;*.flv;*.wmv;*.m4v;*.mpg;*.mpeg;*.3gp",
         Family::Pdf => "*.pdf",
-        Family::Data => "*.json;*.jsonl;*.ndjson;*.yaml;*.yml;*.toml;*.ini;*.csv;*.tsv",
+        Family::Data => "*.json;*.jsonl;*.ndjson;*.yaml;*.yml;*.toml;*.ini;*.env;*.dotenv;.env;.env.*;*.xml;*.csv;*.tsv",
         Family::Archive => "*.zip;*.tar;*.tar.gz;*.tgz;*.tar.zst;*.tzst;*.tar.xz;*.txz;*.tar.bz2;*.tbz2;*.tbz;*.7z;*.rar",
         Family::Document => "*.md;*.markdown;*.html;*.htm;*.docx;*.odt;*.epub;*.rtf;*.txt",
     }

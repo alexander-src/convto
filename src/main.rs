@@ -27,7 +27,7 @@ use convto::detect::{find_in_path, Backends};
 use convto::diff::{
     diff_files, format_diff_json, format_diff_text, parse_max_changes, DiffOutputFormat,
 };
-use convto::format::{detect_format, Family, Format};
+use convto::format::{detect_format, format_from_path, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
@@ -35,6 +35,9 @@ use convto::query::{format_query_value, query_file, QueryError, QueryOutputForma
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
+};
+use convto::validate::{
+    format_validation_json, format_validation_text, parse_data_format, validate_paths,
 };
 use convto::walk::{
     item_out_dir, parse_exclude_pattern, parse_ext_filter, walk_inputs_with_options, InputItem,
@@ -51,6 +54,7 @@ enum HelpTopic {
     Shrink,
     Diff,
     Query,
+    Validate,
     Info,
     Install,
     Targets,
@@ -85,6 +89,16 @@ enum CliAction {
         path: PathBuf,
         format: QueryOutputFormat,
         data_format: DataFormatOptions,
+    },
+    Validate {
+        files: Vec<String>,
+        from_format: Option<Format>,
+        recursive: bool,
+        ext_filter: Vec<String>,
+        excludes: Vec<String>,
+        json_output: bool,
+        fail_fast: bool,
+        quiet: bool,
     },
     Info {
         files: Vec<String>,
@@ -147,7 +161,8 @@ USAGE:\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
-  convto query [-r|--raw] [--format json|yaml|toml|jsonl|raw] <expr> <file>\n\
+  convto query [-r|--raw] [--format json|yaml|toml|jsonl|env|xml|raw] <expr> <file>\n\
+  convto validate [-r] [--from <fmt>] [--json] [--fail-fast] [--quiet] <path>...\n\
   convto info [--json] <file>...\n\
   convto targets <file>\n\
   convto formats\n\
@@ -156,7 +171,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|query|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|validate|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -172,9 +187,9 @@ CONVERT OPTIONS:\n\
       --audio-bitrate <r> Set audio bitrate for media conversions (e.g. 128k, 192k, 320k, 1M)\n\
       --strip-metadata   Strip EXIF/GPS/media metadata (alias --strip)\n\
       --keep-metadata    Keep EXIF/GPS/media metadata\n\
-      --compact          Emit minified single-line JSON (and compact YAML/TOML)\n\
+      --compact          Emit minified single-line JSON (and compact YAML/TOML/INI/XML)\n\
       --sort-keys        Recursively sort object keys and derived CSV/TSV headers\n\
-      --indent <1-8>     Indentation spaces for JSON/YAML output (default: 2)\n\
+      --indent <1-8>     Indentation spaces for JSON/YAML/XML output (default: 2)\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
       --delete-source    Delete source file after a successful conversion\n\
       --dry-run          Show planned operations without modifying files\n\
@@ -225,9 +240,9 @@ OPTIONS:\n\
       --audio-bitrate <r> Set audio bitrate for audio/video outputs (e.g. 128k, 192k, 320k, 1M)\n\
       --strip-metadata   Strip EXIF/GPS/media metadata (alias --strip)\n\
       --keep-metadata    Keep EXIF/GPS/media metadata\n\
-      --compact          Emit minified single-line JSON (and compact YAML/TOML)\n\
+      --compact          Emit minified single-line JSON (and compact YAML/TOML/INI/XML)\n\
       --sort-keys        Recursively sort object keys and derived CSV/TSV headers\n\
-      --indent <1-8>     Indentation spaces for JSON/YAML output (default: 2)\n\
+      --indent <1-8>     Indentation spaces for JSON/YAML/XML output (default: 2)\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
   -f, --overwrite        Overwrite existing destination files\n\
       --force            Re-encode even when input is already in the target format\n\
@@ -277,8 +292,8 @@ OTHER OPTIONS:\n\
   convto diff [--format text|json] [--max-changes <N>] [--] <file_a> <file_b>\n\
 \n\
 Semantically compare any two structured data files (json, jsonl/ndjson, yaml,\n\
-toml, ini, csv, tsv), including cross-format pairs. Ignores object key ordering\n\
-and whitespace/formatting, reporting exact added, removed, changed, and\n\
+toml, ini, env, xml, csv, tsv), including cross-format pairs. Ignores object key\n\
+ordering and whitespace/formatting, reporting exact added, removed, changed, and\n\
 type_changed paths (e.g. $.server.port, $.items[2].name).\n\
 \n\
 OPTIONS:\n\
@@ -296,18 +311,18 @@ EXAMPLES:\n\
         ),
         HelpTopic::Query => println!(
             "USAGE:\n\
-  convto query [-r|--raw] [--format json|yaml|toml|jsonl|raw] [--compact] [--sort-keys] [--indent <1-8>] [--] <expr> <file>\n\
+  convto query [-r|--raw] [--format json|yaml|toml|jsonl|env|xml|raw] [--compact] [--sort-keys] [--indent <1-8>] [--] <expr> <file>\n\
 \n\
 Extract values from any structured data file (json, jsonl/ndjson, yaml, toml,\n\
-ini, csv, tsv) using dotted keys, quoted bracket keys, array indices (including\n\
-negative indices from the end), and wildcard projections.\n\
+ini, env, xml, csv, tsv) using dotted keys, quoted bracket keys, array indices\n\
+(including negative indices from the end), and wildcard projections.\n\
 \n\
 OPTIONS:\n\
   -r, --raw                Print unquoted scalar strings/numbers/booleans (one per line for scalar arrays)\n\
-      --format <fmt>       Output format: json (default), yaml, toml, jsonl, or raw\n\
-      --compact            Emit minified single-line JSON (or compact YAML/TOML)\n\
+      --format <fmt>       Output format: json (default), yaml, toml, jsonl, env, xml, or raw\n\
+      --compact            Emit minified single-line JSON (or compact YAML/TOML/XML)\n\
       --sort-keys          Recursively sort object keys in extracted output\n\
-      --indent <1-8>       Indentation spaces for JSON/YAML output (default: 2)\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML/XML output (default: 2)\n\
 \n\
 EXIT STATUS:\n\
   0  Path resolved cleanly\n\
@@ -317,7 +332,35 @@ EXIT STATUS:\n\
 EXAMPLES:\n\
   convto query -r package.version Cargo.toml\n\
   convto query 'items[*].name' data.json\n\
-  convto query -r '$.server[\"tls.enabled\"]' settings.ini"
+  convto query -r 'catalog.book[0].@id' books.xml\n\
+  convto query -r DATABASE_URL .env"
+        ),
+        HelpTopic::Validate => println!(
+            "USAGE:\n\
+  convto validate [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--fail-fast] [--quiet] [--] <path>...\n\
+\n\
+Validate syntax and structure of structured data files (json, jsonl/ndjson,\n\
+yaml, toml, ini, env, xml, csv, tsv) with zero external tools. Formats are\n\
+auto-detected by extension (including .env and .env.*) or forced with --from.\n\
+\n\
+OPTIONS:\n\
+  -r, --recursive          Recursively validate structured data files in directories\n\
+      --from <fmt>         Force parser format (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)\n\
+      --ext <exts>         Filter walked files by extension (comma-separated or repeatable)\n\
+      --exclude <glob>     Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
+      --json               Print machine-readable JSON report (path, format, valid, error, bytes)\n\
+      --fail-fast          Stop immediately on the first invalid file\n\
+  -q, --quiet              Suppress normal validation output (use exit status only)\n\
+\n\
+EXIT STATUS:\n\
+  0  All validated files are valid\n\
+  1  One or more files failed validation\n\
+  2  Invalid CLI usage or unsupported --from format\n\
+\n\
+EXAMPLES:\n\
+  convto validate config.json settings.yaml .env catalog.xml\n\
+  convto validate -r --json ./configs\n\
+  convto validate --from json --quiet payload.txt"
         ),
         HelpTopic::Info => println!(
             "USAGE:\n\
@@ -325,8 +368,8 @@ EXAMPLES:\n\
   convto probe [--json] [-r] [--ext <exts>] [--exclude <glob>] [--] <file>...\n\
 \n\
 Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
-image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL/INI/ZIP/\n\
-GZIP/MP4/MOV/font headers, media duration/bitrate/audio, shrinkability, and\n\
+image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL/INI/ENV/XML/\n\
+ZIP/GZIP/MP4/MOV/font headers, media duration/bitrate/audio, shrinkability, and\n\
 valid conversion targets."
         ),
         HelpTopic::Install => println!(
@@ -382,6 +425,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "shrink" | "optimize" => Some(HelpTopic::Shrink),
         "diff" => Some(HelpTopic::Diff),
         "query" => Some(HelpTopic::Query),
+        "validate" | "check" => Some(HelpTopic::Validate),
         "info" | "probe" => Some(HelpTopic::Info),
         "install" | "uninstall" => Some(HelpTopic::Install),
         "targets" => Some(HelpTopic::Targets),
@@ -456,6 +500,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut launch_gui = false;
     let mut json_output = false;
     let mut format_arg: Option<String> = None;
+    let mut from_format_arg: Option<String> = None;
+    let mut fail_fast = false;
+    let mut quiet = false;
     let mut max_changes: Option<usize> = None;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
@@ -639,27 +686,50 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 shrink_opts.out_dir = Some(PathBuf::from(v));
             }
             "-q" | "--quality" => {
+                if flag == "-q" && positional.first().map(String::as_str) == Some("validate") {
+                    reject_bool_value(flag, inline_val)?;
+                    quiet = true;
+                } else {
+                    let v = take_opt_value(
+                        args,
+                        &mut i,
+                        inline_val,
+                        "--quality",
+                        "--quality requires an integer 1..=100",
+                    )?;
+                    match v.parse::<u8>() {
+                        Ok(q) if (1..=100).contains(&q) => {
+                            opts.quality = Some(q);
+                            set_shrink_goal(
+                                &mut shrink_opts,
+                                &mut shrink_goal_flag,
+                                "--quality",
+                                ShrinkGoal::Quality(q),
+                            )?;
+                        }
+                        _ => {
+                            return Err(format!("invalid quality '{v}' (expected 1..=100)"));
+                        }
+                    }
+                }
+            }
+            "--from" => {
                 let v = take_opt_value(
                     args,
                     &mut i,
                     inline_val,
-                    "--quality",
-                    "--quality requires an integer 1..=100",
+                    "--from",
+                    "--from requires a structured data format (json, jsonl, yaml, toml, ini, env, xml, csv, tsv)",
                 )?;
-                match v.parse::<u8>() {
-                    Ok(q) if (1..=100).contains(&q) => {
-                        opts.quality = Some(q);
-                        set_shrink_goal(
-                            &mut shrink_opts,
-                            &mut shrink_goal_flag,
-                            "--quality",
-                            ShrinkGoal::Quality(q),
-                        )?;
-                    }
-                    _ => {
-                        return Err(format!("invalid quality '{v}' (expected 1..=100)"));
-                    }
-                }
+                from_format_arg = Some(v.to_string());
+            }
+            "--fail-fast" => {
+                reject_bool_value(flag, inline_val)?;
+                fail_fast = true;
+            }
+            "--quiet" => {
+                reject_bool_value(flag, inline_val)?;
+                quiet = true;
             }
             "-s" | "--target-size" | "--size" => {
                 let v = take_opt_value(
@@ -931,7 +1001,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, query, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, validate, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -985,7 +1055,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             let raw_flag = raw_output || short_r;
             let parsed_format = match format_arg.as_deref() {
                 Some(raw) => Some(QueryOutputFormat::parse(raw).ok_or_else(|| {
-                    format!("invalid --format '{raw}' (expected json, yaml, toml, jsonl, or raw)")
+                    format!(
+                        "invalid --format '{raw}' (expected json, yaml, toml, jsonl, env, xml, or raw)"
+                    )
                 })?),
                 None => None,
             };
@@ -1022,6 +1094,26 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 path: PathBuf::from(&positional[2]),
                 format,
                 data_format: opts.data_format,
+            })
+        }
+        "validate" => {
+            let files = positional[1..].to_vec();
+            if files.is_empty() {
+                return Err("'convto validate' requires at least one file or directory".to_string());
+            }
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            Ok(CliAction::Validate {
+                files,
+                from_format,
+                recursive,
+                ext_filter,
+                excludes,
+                json_output,
+                fail_fast,
+                quiet,
             })
         }
         "formats" => Ok(CliAction::Formats { json_output }),
@@ -1197,6 +1289,27 @@ fn main() -> ExitCode {
             format,
             data_format,
         } => cmd_query(&expr, &path, format, &data_format),
+        CliAction::Validate {
+            files,
+            from_format,
+            recursive,
+            ext_filter,
+            excludes,
+            json_output,
+            fail_fast,
+            quiet,
+        } => {
+            let cfg = ValidateConfig {
+                from_format,
+                recursive,
+                ext_filter: &ext_filter,
+                excludes: &excludes,
+                json_output,
+                fail_fast,
+                quiet,
+            };
+            cmd_validate(&files, &cfg)
+        }
         CliAction::Info {
             files,
             recursive,
@@ -1354,7 +1467,7 @@ fn cmd_formats(json_output: bool) {
             })
             .collect();
         println!(
-            "{{\"groups\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"csv\",\"tsv\"]}}",
+            "{{\"groups\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"env\",\"xml\",\"csv\",\"tsv\"]}}",
             groups.join(",")
         );
         return;
@@ -1364,7 +1477,9 @@ fn cmd_formats(json_output: bool) {
         let targets: Vec<&str> = group.actions.iter().map(|a| a.target.ext()).collect();
         println!("  {:10} -> {}", group.slug, targets.join(", "));
     }
-    println!("\nBuilt-in (zero external tools): json, jsonl (ndjson), yaml, toml, ini, csv, tsv");
+    println!(
+        "\nBuilt-in (zero external tools): json, jsonl (ndjson), yaml, toml, ini, env (dotenv), xml, csv, tsv"
+    );
     println!(
         "Shrink / optimize: images, GIF, video (2-pass target size), audio, PDF (Ghostscript)"
     );
@@ -1462,6 +1577,69 @@ fn cmd_query(
             eprintln!("error: {msg}");
             ExitCode::from(2)
         }
+    }
+}
+
+struct ValidateConfig<'a> {
+    from_format: Option<Format>,
+    recursive: bool,
+    ext_filter: &'a [String],
+    excludes: &'a [String],
+    json_output: bool,
+    fail_fast: bool,
+    quiet: bool,
+}
+
+fn cmd_validate(files: &[String], cfg: &ValidateConfig<'_>) -> ExitCode {
+    let resolved_paths: Vec<PathBuf> =
+        if cfg.recursive || !cfg.ext_filter.is_empty() || !cfg.excludes.is_empty() {
+            match walk_inputs_with_options(
+                files,
+                &WalkOptions {
+                    recursive: cfg.recursive,
+                    ext_filter: cfg.ext_filter,
+                    excludes: cfg.excludes,
+                    exclude_dir: None,
+                    exclude_file: None,
+                },
+            ) {
+                Ok(items) => items
+                    .into_iter()
+                    .filter(|it| {
+                        !it.from_dir
+                            || cfg.from_format.is_some()
+                            || !cfg.ext_filter.is_empty()
+                            || format_from_path(&it.path).map(Format::family) == Some(Family::Data)
+                    })
+                    .map(|it| it.path)
+                    .collect(),
+                Err(msg) => {
+                    if !cfg.quiet {
+                        if cfg.json_output {
+                            println!("{{\"valid\":false,\"error\":{}}}", json_quote(&msg));
+                        } else {
+                            eprintln!("error: {msg}");
+                        }
+                    }
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            files.iter().map(PathBuf::from).collect()
+        };
+
+    let report = validate_paths(&resolved_paths, cfg.from_format, cfg.fail_fast);
+    if !cfg.quiet {
+        if cfg.json_output {
+            print!("{}", format_validation_json(&report));
+        } else {
+            print!("{}", format_validation_text(&report));
+        }
+    }
+    if report.valid {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
@@ -1600,6 +1778,55 @@ fn write_info_json(info: &FileInfo, out: &mut String) {
             }
             out.push(']');
         }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"env_keys_count\":");
+    match info.env_keys_count {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"env_exports\":");
+    match info.env_exports {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"env_keys\":");
+    match info.env_keys {
+        Some(ref keys) => {
+            out.push('[');
+            for (idx, key) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_quoted(key, out);
+            }
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"xml_root\":");
+    push_opt_str(info.xml_root.as_deref(), out);
+    out.push_str(",\"xml_elements\":");
+    match info.xml_elements {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"xml_max_depth\":");
+    match info.xml_max_depth {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"xml_declaration\":");
+    match info.xml_declaration {
+        Some(b) => out.push_str(if b { "true" } else { "false" }),
         None => out.push_str("null"),
     }
     out.push_str(",\"zip_entries\":");
@@ -1839,6 +2066,38 @@ fn cmd_info(
                             let _ = writeln!(out, "sections:   {}", names.join(", "));
                         }
                     }
+                    if let Some(count) = info.env_keys_count {
+                        let k_noun = if count == 1 { "key" } else { "keys" };
+                        match info.env_exports {
+                            Some(exp) if exp > 0 => {
+                                let e_noun = if exp == 1 { "export" } else { "exports" };
+                                let _ =
+                                    writeln!(out, "env:        {count} {k_noun} ({exp} {e_noun})");
+                            }
+                            _ => {
+                                let _ = writeln!(out, "env:        {count} {k_noun}");
+                            }
+                        }
+                    }
+                    if let Some(ref keys) = info.env_keys {
+                        if !keys.is_empty() {
+                            let _ = writeln!(out, "env keys:   {}", keys.join(", "));
+                        }
+                    }
+                    if let Some(ref root) = info.xml_root {
+                        let elems = info.xml_elements.unwrap_or(1);
+                        let depth = info.xml_max_depth.unwrap_or(1);
+                        let e_noun = if elems == 1 { "element" } else { "elements" };
+                        let decl = if info.xml_declaration == Some(true) {
+                            ", <?xml?>"
+                        } else {
+                            ""
+                        };
+                        let _ = writeln!(
+                            out,
+                            "xml:        <{root}> ({elems} {e_noun}, depth {depth}{decl})"
+                        );
+                    }
                     if let Some(entries) = info.zip_entries {
                         let noun = if entries == 1 { "entry" } else { "entries" };
                         let comp = info.zip_compressed_bytes.unwrap_or(0);
@@ -2037,7 +2296,7 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
             })
             .collect();
         println!(
-            "{{\"version\":{},\"backends\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"csv\",\"tsv\"],\"gui\":{}}}",
+            "{{\"version\":{},\"backends\":[{}],\"builtin\":[\"json\",\"jsonl\",\"yaml\",\"toml\",\"ini\",\"env\",\"xml\",\"csv\",\"tsv\"],\"gui\":{}}}",
             json_quote(VERSION),
             items.join(","),
             json_quote(gui_status)
@@ -2054,7 +2313,7 @@ fn cmd_doctor(backends: &Backends, json_output: bool) {
         }
     }
     println!(
-        "  [builtin] {:14} json, jsonl (ndjson), yaml, toml, ini, csv, tsv",
+        "  [builtin] {:14} json, jsonl (ndjson), yaml, toml, ini, env (dotenv), xml, csv, tsv",
         "data"
     );
     println!("  [gui]     {:14} {gui_status}", "shrink-ui");
@@ -3775,11 +4034,28 @@ mod tests {
             CliAction::Help(HelpTopic::Query)
         ));
 
+        let q4 = parse_args(&svec(&["query", "--format=xml", "a", "b.json"])).unwrap();
+        assert!(matches!(
+            q4,
+            CliAction::Query {
+                format: QueryOutputFormat::Xml,
+                ..
+            }
+        ));
+        let q5 = parse_args(&svec(&["query", "--format=env", "a", "b.json"])).unwrap();
+        assert!(matches!(
+            q5,
+            CliAction::Query {
+                format: QueryOutputFormat::Env,
+                ..
+            }
+        ));
+
         for bad in [
             vec!["query"],
             vec!["query", "only_expr"],
             vec!["query", "a", "b.json", "extra.json"],
-            vec!["query", "--format=xml", "a", "b.json"],
+            vec!["query", "--format=csv", "a", "b.json"],
             vec!["query", "--format=text", "a", "b.json"],
             vec!["query", "-r", "--format=json", "a", "b.json"],
             vec!["query", "--raw", "--format=yaml", "a", "b.json"],
@@ -3787,6 +4063,78 @@ mod tests {
             vec!["query", "--json", "--format=yaml", "a", "b.json"],
             vec!["query", "--raw=1", "a", "b.json"],
             vec!["query", "--compact", "--indent=2", "a", "b.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_validate_subcommand_flags_and_rejects_invalid_invocations() {
+        let v1 = parse_args(&svec(&[
+            "validate",
+            "-r",
+            "--from=xml",
+            "--json",
+            "--fail-fast",
+            "--quiet",
+            "--ext",
+            "xml,env",
+            "--exclude",
+            "build/**",
+            "./configs",
+        ]))
+        .unwrap();
+        let CliAction::Validate {
+            files,
+            from_format,
+            recursive,
+            ext_filter,
+            excludes,
+            json_output,
+            fail_fast,
+            quiet,
+        } = v1
+        else {
+            panic!("expected Validate action");
+        };
+        assert_eq!(files, vec!["./configs"]);
+        assert_eq!(from_format, Some(Format::Xml));
+        assert!(recursive);
+        assert_eq!(ext_filter, vec!["xml", "env"]);
+        assert_eq!(excludes, vec!["build/**"]);
+        assert!(json_output);
+        assert!(fail_fast);
+        assert!(quiet);
+
+        let v2 = parse_args(&svec(&["validate", "-q", ".env"])).unwrap();
+        assert!(matches!(
+            v2,
+            CliAction::Validate {
+                quiet: true,
+                from_format: None,
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            parse_args(&svec(&["validate", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Validate)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "validate"])).unwrap(),
+            CliAction::Help(HelpTopic::Validate)
+        ));
+
+        for bad in [
+            vec!["validate"],
+            vec!["validate", "--from", "png", "a.json"],
+            vec!["validate", "--from=unknown", "a.json"],
+            vec!["validate", "--from"],
+            vec!["validate", "--fail-fast=1", "a.json"],
+            vec!["validate", "--quiet=true", "a.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

@@ -86,6 +86,8 @@ pub enum Format {
     Yaml,
     Toml,
     Ini,
+    Env,
+    Xml,
     Csv,
     Tsv,
     // Archives
@@ -150,6 +152,8 @@ impl Format {
             "yaml" | "yml" => Some(Self::Yaml),
             "toml" => Some(Self::Toml),
             "ini" => Some(Self::Ini),
+            "env" | "dotenv" => Some(Self::Env),
+            "xml" => Some(Self::Xml),
             "csv" => Some(Self::Csv),
             "tsv" => Some(Self::Tsv),
             "zip" => Some(Self::Zip),
@@ -213,6 +217,8 @@ impl Format {
             Self::Yaml => "yaml",
             Self::Toml => "toml",
             Self::Ini => "ini",
+            Self::Env => "env",
+            Self::Xml => "xml",
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Zip => "zip",
@@ -268,6 +274,8 @@ impl Format {
             | Self::Yaml
             | Self::Toml
             | Self::Ini
+            | Self::Env
+            | Self::Xml
             | Self::Csv
             | Self::Tsv => Family::Data,
             Self::Zip
@@ -335,6 +343,8 @@ impl Format {
                 Self::Yaml,
                 Self::Toml,
                 Self::Ini,
+                Self::Env,
+                Self::Xml,
                 Self::Csv,
                 Self::Tsv,
             ],
@@ -377,6 +387,18 @@ pub fn stem_without_format(path: &Path) -> String {
             return name[..name.len() - compound.len()].to_string();
         }
     }
+    // Preserve `.env.<variant>` stems (e.g. `.env.local` -> `.env.local.json`) unless the
+    // trailing extension is already a known target format (e.g. `.env.json` -> `.env`).
+    if lower.starts_with(".env.") && lower.len() > 5 {
+        let ext_is_known = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Format::parse)
+            .is_some();
+        if !ext_is_known {
+            return name.to_string();
+        }
+    }
     match path.file_stem().and_then(|s| s.to_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => name.to_string(),
@@ -396,8 +418,18 @@ pub fn format_from_path(path: &Path) -> Option<Format> {
             return Some(fmt);
         }
     }
-    let ext = path.extension()?.to_str()?;
-    Format::parse(ext)
+    if lower == ".env" {
+        return Some(Format::Env);
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(fmt) = Format::parse(ext) {
+            return Some(fmt);
+        }
+    }
+    if lower.starts_with(".env.") && lower.len() > 5 {
+        return Some(Format::Env);
+    }
+    None
 }
 
 /// Sniff unambiguous binary magic bytes so misnamed downloads (such as WebP saved as `.jpg`)
@@ -669,6 +701,8 @@ mod tests {
         Format::Yaml,
         Format::Toml,
         Format::Ini,
+        Format::Env,
+        Format::Xml,
         Format::Csv,
         Format::Tsv,
         Format::Zip,
@@ -739,6 +773,43 @@ mod tests {
             format_from_path(Path::new("/tmp/settings.ini")),
             Some(Format::Ini)
         );
+        assert_eq!(Format::parse("env"), Some(Format::Env));
+        assert_eq!(Format::parse("dotenv"), Some(Format::Env));
+        assert_eq!(Format::parse(".ENV"), Some(Format::Env));
+        assert_eq!(format_from_path(Path::new("/tmp/.env")), Some(Format::Env));
+        assert_eq!(
+            format_from_path(Path::new("/tmp/.env.local")),
+            Some(Format::Env)
+        );
+        assert_eq!(
+            format_from_path(Path::new("/tmp/.env.production")),
+            Some(Format::Env)
+        );
+        assert_eq!(
+            format_from_path(Path::new("/tmp/app.env")),
+            Some(Format::Env)
+        );
+        assert_eq!(
+            format_from_path(Path::new("/tmp/app.dotenv")),
+            Some(Format::Env)
+        );
+        assert_eq!(
+            format_from_path(Path::new("/tmp/.env.json")),
+            Some(Format::Json)
+        );
+        assert_eq!(Format::parse("xml"), Some(Format::Xml));
+        assert_eq!(Format::parse(".XML"), Some(Format::Xml));
+        assert_eq!(
+            format_from_path(Path::new("/tmp/catalog.xml")),
+            Some(Format::Xml)
+        );
+        assert_eq!(stem_without_format(Path::new("/tmp/.env")), ".env");
+        assert_eq!(
+            stem_without_format(Path::new("/tmp/.env.local")),
+            ".env.local"
+        );
+        assert_eq!(stem_without_format(Path::new("/tmp/.env.json")), ".env");
+        assert_eq!(stem_without_format(Path::new("/tmp/app.env")), "app");
         assert_eq!(Format::parse("jsonl"), Some(Format::Jsonl));
         assert_eq!(Format::parse("ndjson"), Some(Format::Jsonl));
         assert_eq!(Format::parse(".NDJSON"), Some(Format::Jsonl));
@@ -829,6 +900,8 @@ mod tests {
                 | Format::Yaml
                 | Format::Toml
                 | Format::Ini
+                | Format::Env
+                | Format::Xml
                 | Format::Csv
                 | Format::Tsv
                 | Format::Zip
@@ -884,6 +957,10 @@ mod tests {
         assert!(Format::Json.valid_targets().contains(&Format::Ini));
         assert!(Format::Ini.valid_targets().contains(&Format::Json));
         assert!(Format::Ini.valid_targets().contains(&Format::Toml));
+        assert!(Format::Json.valid_targets().contains(&Format::Env));
+        assert!(Format::Json.valid_targets().contains(&Format::Xml));
+        assert!(Format::Env.valid_targets().contains(&Format::Json));
+        assert!(Format::Xml.valid_targets().contains(&Format::Yaml));
         assert!(Format::Json.valid_targets().contains(&Format::Jsonl));
         assert!(Format::Json.valid_targets().contains(&Format::Toml));
         assert!(Format::Jsonl.valid_targets().contains(&Format::Json));

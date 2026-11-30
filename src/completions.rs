@@ -28,17 +28,18 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "convert to shrink optimize diff query info probe targets formats doctor install uninstall completions man help";
+const SUBCOMMANDS: &str = "convert to shrink optimize diff query validate info probe targets formats doctor install uninstall completions man help";
 const HELP_TOPICS: &str =
-    "convert shrink diff query info targets formats doctor install completions man";
+    "convert shrink diff query validate info targets formats doctor install completions man";
 const DESKTOPS: &str = "auto dolphin nautilus nemo thunar all";
 const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
 const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
 const INDENTS: &str = "1 2 3 4 6 8";
-const OUTPUT_FORMATS: &str = "text json yaml toml jsonl raw";
-const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --raw --ext --exclude -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
+const OUTPUT_FORMATS: &str = "text json yaml toml jsonl env xml raw";
+const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
+const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out-dir -r --recursive --raw --ext --exclude --from --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -109,6 +110,10 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "{OUTPUT_FORMATS}" -- "${{cur}}") )
             return 0
             ;;
+        --from)
+            COMPREPLY=( $(compgen -W "{DATA_FORMATS}" -- "${{cur}}") )
+            return 0
+            ;;
         -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes)
             return 0
             ;;
@@ -120,7 +125,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--max-changes|--preset|--desktop|--bin|--ext|--exclude|--manifest)
+            -o|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--max-changes|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -188,6 +193,7 @@ _convto() {{
         'optimize:Alias for shrink'
         'diff:Semantically diff two structured data files'
         'query:Extract values by path from structured data files'
+        'validate:Validate syntax and structure of structured data files'
         'info:Inspect file format, dimensions, and targets'
         'probe:Alias for info'
         'targets:List valid conversion targets for a file'
@@ -240,7 +246,10 @@ _convto() {{
         '--sort-keys[Recursively sort object keys and derived CSV/TSV headers]' \
         '(--compact --indent)--indent[Indentation spaces for JSON/YAML (1-8)]:spaces:(1 2 3 4 6 8)' \
         '--raw[Print unquoted scalar output for query]' \
-        '--format[Output format for diff or query]:format:(text json yaml toml jsonl raw)' \
+        '--format[Output format for diff or query]:format:(text json yaml toml jsonl env xml raw)' \
+        '--from[Force structured data parser format for validate]:format:({DATA_FORMATS})' \
+        '--fail-fast[Stop validating after the first invalid file]' \
+        '--quiet[Suppress normal validation output]' \
         '--max-changes[Cap displayed diff changes while reporting total count]:count:(10 25 50 100)' \
         '--in-place[Replace original file in-place]' \
         '--gui[Launch interactive Shrink & Optimize dialog]' \
@@ -313,6 +322,7 @@ complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "shrink optimize" -d "Shrink and optimize media or PDF files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "diff" -d "Semantically diff two structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "query" -d "Extract values by path from structured data files"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "validate" -d "Validate syntax and structure of structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "info probe" -d "Inspect file format, dimensions, and targets"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "targets" -d "List valid conversion targets for a file"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "formats" -d "List supported format families and targets"
@@ -369,6 +379,9 @@ complete -c convto -l sort-keys -d "Recursively sort object keys and derived CSV
 complete -c convto -l indent -r -f -a "{INDENTS}" -d "Indentation spaces for JSON/YAML (1-8)"
 complete -c convto -l raw -d "Print unquoted scalar output for query"
 complete -c convto -l format -r -f -a "{OUTPUT_FORMATS}" -d "Output format for diff or query"
+complete -c convto -l from -r -f -a "{DATA_FORMATS}" -d "Force structured data parser format for validate"
+complete -c convto -l fail-fast -d "Stop validating after the first invalid file"
+complete -c convto -l quiet -d "Suppress normal validation output"
 complete -c convto -l max-changes -r -d "Cap displayed diff changes while reporting total count"
 complete -c convto -l in-place -d "Replace original file in-place"
 complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
@@ -397,13 +410,14 @@ Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
     $presets = "{PRESETS}".Split(' ')
     $indents = "{INDENTS}".Split(' ')
     $outputFormats = "{OUTPUT_FORMATS}".Split(' ')
+    $dataFormats = "{DATA_FORMATS}".Split(' ')
     $helpTopics = "{HELP_TOPICS}".Split(' ')
     $allFlags = "{GLOBAL_FLAGS}".Split(' ')
     $valueFlags = @(
         '-o', '--out-dir', '-q', '--quality', '-j', '--jobs',
         '-s', '--target-size', '--size', '-p', '--percent',
         '--profile', '--to', '--max-dim', '--resize', '--fps',
-        '--audio-bitrate', '--indent', '--format', '--max-changes',
+        '--audio-bitrate', '--indent', '--format', '--from', '--max-changes',
         '--preset', '--desktop', '--bin', '--ext', '--exclude', '--manifest'
     )
 
@@ -431,6 +445,7 @@ Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
         '--desktop' {{ $candidates = $desktops }}
         '--indent' {{ $candidates = $indents }}
         '--format' {{ $candidates = $outputFormats }}
+        '--from' {{ $candidates = $dataFormats }}
     }}
 
     if ($null -eq $candidates) {{
@@ -502,6 +517,7 @@ mod tests {
             "optimize",
             "diff",
             "query",
+            "validate",
             "info",
             "probe",
             "targets",
@@ -525,12 +541,18 @@ mod tests {
             "jsonl",
             "ndjson",
             "ini",
+            "env",
+            "dotenv",
+            "xml",
             "tar.zst",
         ];
         let flag_names = [
             "recursive",
             "ext",
             "exclude",
+            "from",
+            "fail-fast",
+            "quiet",
             "summary",
             "manifest",
             "profile",

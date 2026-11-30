@@ -51,4 +51,5 @@ pub mod info;
 pub mod manpage;
 pub mod query;
 pub mod shrink;
+pub mod validate;
 pub mod walk;

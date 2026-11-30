@@ -77,7 +77,7 @@ pub fn parse_exclude_pattern(raw: &str) -> Result<String, String> {
 }
 
 /// Return true if `path` matches any normalized extension in `exts` (or if `exts` is empty).
-/// Supports compound extensions such as `tar.gz` as well as single extensions.
+/// Supports compound extensions such as `tar.gz`, dotenv files (`.env`, `.env.local`), and single extensions.
 pub fn matches_ext_filter(path: &Path, exts: &[String]) -> bool {
     if exts.is_empty() {
         return true;
@@ -87,6 +87,13 @@ pub fn matches_ext_filter(path: &Path, exts: &[String]) -> bool {
     };
     let lower = file_name.to_ascii_lowercase();
     exts.iter().any(|ext| {
+        if (ext == "env" || ext == "dotenv")
+            && (lower == ".env"
+                || (lower.starts_with(".env.")
+                    && crate::format::format_from_path(path) == Some(crate::format::Format::Env)))
+        {
+            return true;
+        }
         lower.len() > ext.len() + 1
             && lower.ends_with(ext.as_str())
             && lower.as_bytes()[lower.len() - ext.len() - 1] == b'.'

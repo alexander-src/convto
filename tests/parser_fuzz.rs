@@ -1,14 +1,15 @@
 use convto::data::{
-    convert_data, convert_data_with_options, emit_delimited, emit_ini, emit_json,
+    convert_data, convert_data_with_options, emit_delimited, emit_env, emit_ini, emit_json,
     emit_json_with_options, emit_jsonl, emit_jsonl_with_options, emit_toml, emit_toml_with_options,
-    emit_yaml, emit_yaml_with_options, parse_delimited, parse_ini, parse_json, parse_jsonl,
-    parse_toml, parse_yaml, sort_value_keys, DataFormatOptions, Value,
+    emit_xml, emit_yaml, emit_yaml_with_options, parse_delimited, parse_env, parse_ini, parse_json,
+    parse_jsonl, parse_toml, parse_xml, parse_yaml, sort_value_keys, DataFormatOptions, Value,
 };
 use convto::diff::diff_values;
 use convto::format::{sniff_magic, Format};
 use convto::info::{
-    probe_audio_header, probe_font_info, probe_gzip_info, probe_image_dimensions, probe_ini_info,
-    probe_jpeg_exif, probe_jsonl_info, probe_mp4_info, probe_pdf_info, probe_zip_info,
+    probe_audio_header, probe_env_info, probe_font_info, probe_gzip_info, probe_image_dimensions,
+    probe_ini_info, probe_jpeg_exif, probe_jsonl_info, probe_mp4_info, probe_pdf_info,
+    probe_xml_info, probe_zip_info,
 };
 use convto::query::{eval_query, parse_query_path};
 
@@ -108,6 +109,21 @@ const SYNTAX_TOKENS: &[&str] = &[
     "inf",
     "a",
     "key",
+    "<",
+    ">",
+    "</",
+    "/>",
+    "<!--",
+    "-->",
+    "<![CDATA[",
+    "]]>",
+    "<?xml",
+    "?>",
+    "<!DOCTYPE",
+    "&amp;",
+    "&#65;",
+    "&#x1F600;",
+    "export ",
     "\x00",
     "\x1f",
     "\u{feff}",
@@ -149,6 +165,8 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         Format::Yaml,
         Format::Toml,
         Format::Ini,
+        Format::Env,
+        Format::Xml,
         Format::Csv,
         Format::Tsv,
     ];
@@ -161,6 +179,8 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         let _ = parse_yaml(&input);
         let _ = parse_toml(&input);
         let _ = parse_ini(&input);
+        let _ = parse_env(&input);
+        let _ = parse_xml(&input);
         let _ = parse_delimited(&input, ',');
         let _ = parse_delimited(&input, '\t');
         if let Ok(qp) = parse_query_path(&input) {
@@ -180,12 +200,14 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         let _ = parse_yaml(&input);
         let _ = parse_toml(&input);
         let _ = parse_ini(&input);
+        let _ = parse_env(&input);
+        let _ = parse_xml(&input);
         let _ = parse_delimited(&input, ',');
         let _ = parse_delimited(&input, '\t');
         let _ = parse_query_path(&input);
     }
 
-    // 3. Adversarial deep-nesting bombs across JSON, JSONL, YAML (block + flow), and TOML.
+    // 3. Adversarial deep-nesting bombs across JSON, JSONL, YAML (block + flow), TOML, INI, and XML.
     for depth in [129usize, 256, 512] {
         let json_arr = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
         assert!(parse_json(&json_arr).is_err());
@@ -221,6 +243,9 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
 
         let ini_dotted = format!("[{}]\nk = 1\n", vec!["s"; depth].join("."));
         assert!(parse_ini(&ini_dotted).is_err());
+
+        let xml_bomb = format!("{}x{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert!(parse_xml(&xml_bomb).is_err());
     }
 }
 
@@ -279,6 +304,8 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_pdf_info(&buf);
         let _ = probe_jsonl_info(&buf);
         let _ = probe_ini_info(&buf);
+        let _ = probe_env_info(&buf);
+        let _ = probe_xml_info(&buf);
         let _ = probe_zip_info(&buf);
         let _ = probe_gzip_info(&buf);
         let _ = probe_mp4_info(&buf);
@@ -319,6 +346,8 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_pdf_info(&buf);
         let _ = probe_jsonl_info(&buf);
         let _ = probe_ini_info(&buf);
+        let _ = probe_env_info(&buf);
+        let _ = probe_xml_info(&buf);
         let _ = probe_zip_info(&buf);
         let _ = probe_gzip_info(&buf);
         let _ = probe_mp4_info(&buf);
@@ -586,5 +615,75 @@ fn fuzz_structured_roundtrip_invariants() {
         let decoded = parse_ini(&encoded)
             .unwrap_or_else(|e| panic!("INI roundtrip parse failed: {e}\n{encoded}"));
         assert_eq!(decoded, obj, "INI roundtrip mismatch:\n{encoded}");
+    }
+
+    // 6. 100 random ENV flat string maps round-trip losslessly through emit_env/parse_env.
+    let env_parts = [
+        "hello",
+        " ",
+        "\t",
+        "\n",
+        "\"",
+        "'",
+        "\\",
+        "#tag",
+        " #comment",
+        "00123",
+        "true",
+        "",
+        "é",
+        "🚀",
+    ];
+    for _ in 0..100 {
+        let mut entries = Vec::new();
+        for idx in 0..(1 + rng.gen_range(5)) {
+            let parts = rng.gen_range(5);
+            let mut val = String::new();
+            for _ in 0..parts {
+                val.push_str(env_parts[rng.gen_range(env_parts.len())]);
+            }
+            entries.push((format!("VAR_{idx}"), Value::Str(val)));
+        }
+        let obj = Value::Object(entries);
+        let encoded = emit_env(&obj).unwrap();
+        let decoded = parse_env(&encoded)
+            .unwrap_or_else(|e| panic!("ENV roundtrip parse failed: {e}\n{encoded}"));
+        assert_eq!(decoded, obj, "ENV roundtrip mismatch:\n{encoded}");
+    }
+
+    // 7. 100 random XML documents with attributes, entities, and repeated siblings round-trip cleanly.
+    let xml_parts = [
+        "alpha", " & ", "<tag>", "\"q\"", "'a'", "  sp  ", "é", "🚀", "",
+    ];
+    for _ in 0..100 {
+        let mk_text = |r: &mut Xorshift64| -> String {
+            let mut s = String::new();
+            for _ in 0..r.gen_range(4) {
+                s.push_str(xml_parts[r.gen_range(xml_parts.len())]);
+            }
+            s
+        };
+        let item_count = 2 + rng.gen_range(3);
+        let mut items = Vec::with_capacity(item_count);
+        for i in 0..item_count {
+            let attr_val = mk_text(&mut rng);
+            let title_val = mk_text(&mut rng);
+            items.push(Value::Object(vec![
+                ("@id".to_string(), Value::Str(format!("i{i}"))),
+                ("@label".to_string(), Value::Str(attr_val)),
+                ("title".to_string(), Value::Str(title_val)),
+            ]));
+        }
+        let doc = Value::Object(vec![(
+            "catalog".to_string(),
+            Value::Object(vec![
+                ("@ver".to_string(), Value::Str("1".to_string())),
+                ("item".to_string(), Value::Array(items)),
+            ]),
+        )]);
+        let encoded = emit_xml(&doc).unwrap();
+        let decoded = parse_xml(&encoded)
+            .unwrap_or_else(|e| panic!("XML roundtrip parse failed: {e}\n{encoded}"));
+        assert_eq!(decoded, doc, "XML roundtrip mismatch:\n{encoded}");
     }
 }
