@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::fmt::Write as _;
+use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex};
@@ -9,7 +11,8 @@ use std::thread;
 use std::time::Instant;
 
 use convto::batch::{
-    format_manifest_json, json_quote, write_manifest_atomic, BatchSummary, ManifestEntry,
+    format_manifest_json, json_quote, write_json_quoted, write_manifest_atomic, BatchSummary,
+    ManifestEntry,
 };
 use convto::completions::{generate_completions, Shell};
 use convto::convert::{
@@ -19,8 +22,8 @@ use convto::convert::{
 use convto::desktop::{
     dolphin_menu_dir, install_menus, uninstall_menus, DesktopTarget, MENU_GROUPS,
 };
-use convto::detect::Backends;
-use convto::format::{detect_format, Format};
+use convto::detect::{find_in_path, Backends};
+use convto::format::{detect_format, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
@@ -962,7 +965,11 @@ fn main() -> ExitCode {
             excludes,
             json_output,
         } => {
-            let backends = Backends::probe();
+            // `inspect_file` only ever invokes `ffprobe`, so avoid probing 29 unrelated tools.
+            let backends = Backends {
+                ffprobe: find_in_path("ffprobe"),
+                ..Default::default()
+            };
             cmd_info(
                 &files,
                 recursive,
@@ -1068,7 +1075,13 @@ fn main() -> ExitCode {
             summary,
             manifest,
         } => {
-            let backends = Backends::probe();
+            // Built-in structured data conversions need zero external tools unless `--notify` is set.
+            let backends =
+                if !notify && Format::parse(&target).map(Format::family) == Some(Family::Data) {
+                    Backends::default()
+                } else {
+                    Backends::probe()
+                };
             let batch = BatchConfig {
                 recursive,
                 ext_filter: &ext_filter,
@@ -1156,61 +1169,89 @@ fn cmd_targets(path: &Path, json_output: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn format_info_json(info: &FileInfo) -> String {
-    let opt_str = |v: Option<&str>| match v {
-        Some(s) => json_quote(s),
-        None => "null".to_string(),
+fn write_info_json(info: &FileInfo, out: &mut String) {
+    let push_opt_str = |v: Option<&str>, out: &mut String| match v {
+        Some(s) => write_json_quoted(s, out),
+        None => out.push_str("null"),
     };
-    let opt_u16 = |v: Option<u16>| match v {
-        Some(n) => n.to_string(),
-        None => "null".to_string(),
+    let push_opt_u16 = |v: Option<u16>, out: &mut String| match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
     };
-    let opt_u32 = |v: Option<u32>| match v {
-        Some(n) => n.to_string(),
-        None => "null".to_string(),
+    let push_opt_u32 = |v: Option<u32>, out: &mut String| match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
     };
-    let opt_u64 = |v: Option<u64>| match v {
-        Some(n) => n.to_string(),
-        None => "null".to_string(),
+    let push_opt_u64 = |v: Option<u64>, out: &mut String| match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
     };
-    let opt_f64 = |v: Option<f64>| match v {
-        Some(f) if f.is_finite() => format!("{f:.3}"),
-        _ => "null".to_string(),
-    };
-    let opt_bool = |v: Option<bool>| match v {
-        Some(b) => b.to_string(),
-        None => "null".to_string(),
-    };
-    let family_owned = info.family.map(|f| f.to_string());
-    let targets: Vec<String> = info
-        .valid_targets
-        .iter()
-        .map(|t| json_quote(t.ext()))
-        .collect();
-    format!(
-        "{{\"status\":\"ok\",\"file\":{},\"size_bytes\":{},\"extension_format\":{},\"sniffed_format\":{},\"detected_format\":{},\"family\":{},\"misnamed\":{},\"width\":{},\"height\":{},\"has_exif\":{},\"exif_orientation\":{},\"sample_rate\":{},\"channels\":{},\"bits_per_sample\":{},\"duration_secs\":{},\"bit_rate\":{},\"has_audio\":{},\"pdf_version\":{},\"pdf_pages\":{},\"shrinkable\":{},\"targets\":[{}]}}",
-        json_quote(&info.path.display().to_string()),
-        info.size_bytes,
-        opt_str(info.extension_format.map(Format::ext)),
-        opt_str(info.sniffed_format.map(Format::ext)),
-        opt_str(info.detected_format.map(Format::ext)),
-        opt_str(family_owned.as_deref()),
-        info.misnamed,
-        opt_u32(info.width),
-        opt_u32(info.height),
-        info.has_exif,
-        opt_u16(info.exif_orientation),
-        opt_u32(info.sample_rate),
-        opt_u16(info.channels),
-        opt_u16(info.bits_per_sample),
-        opt_f64(info.duration_secs),
-        opt_u64(info.bit_rate),
-        opt_bool(info.has_audio),
-        opt_str(info.pdf_version.as_deref()),
-        opt_u32(info.pdf_pages),
-        info.shrinkable,
-        targets.join(",")
-    )
+
+    out.push_str("{\"status\":\"ok\",\"file\":");
+    write_json_quoted(&info.path.display().to_string(), out);
+    let _ = write!(
+        out,
+        ",\"size_bytes\":{},\"extension_format\":",
+        info.size_bytes
+    );
+    push_opt_str(info.extension_format.map(Format::ext), out);
+    out.push_str(",\"sniffed_format\":");
+    push_opt_str(info.sniffed_format.map(Format::ext), out);
+    out.push_str(",\"detected_format\":");
+    push_opt_str(info.detected_format.map(Format::ext), out);
+    out.push_str(",\"family\":");
+    match info.family {
+        Some(fam) => {
+            out.push('"');
+            let _ = write!(out, "{fam}");
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(out, ",\"misnamed\":{},\"width\":", info.misnamed);
+    push_opt_u32(info.width, out);
+    out.push_str(",\"height\":");
+    push_opt_u32(info.height, out);
+    let _ = write!(out, ",\"has_exif\":{},\"exif_orientation\":", info.has_exif);
+    push_opt_u16(info.exif_orientation, out);
+    out.push_str(",\"sample_rate\":");
+    push_opt_u32(info.sample_rate, out);
+    out.push_str(",\"channels\":");
+    push_opt_u16(info.channels, out);
+    out.push_str(",\"bits_per_sample\":");
+    push_opt_u16(info.bits_per_sample, out);
+    out.push_str(",\"duration_secs\":");
+    match info.duration_secs {
+        Some(f) if f.is_finite() => {
+            let _ = write!(out, "{f:.3}");
+        }
+        _ => out.push_str("null"),
+    }
+    out.push_str(",\"bit_rate\":");
+    push_opt_u64(info.bit_rate, out);
+    out.push_str(",\"has_audio\":");
+    match info.has_audio {
+        Some(b) => out.push_str(if b { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"pdf_version\":");
+    push_opt_str(info.pdf_version.as_deref(), out);
+    out.push_str(",\"pdf_pages\":");
+    push_opt_u32(info.pdf_pages, out);
+    let _ = write!(out, ",\"shrinkable\":{},\"targets\":[", info.shrinkable);
+    for (idx, t) in info.valid_targets.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_quoted(t.ext(), out);
+    }
+    out.push_str("]}");
 }
 
 fn cmd_info(
@@ -1254,18 +1295,25 @@ fn cmd_info(
         return ExitCode::SUCCESS;
     }
 
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut json_buf = String::with_capacity(512);
     let mut had_error = false;
     for (idx, path) in resolved_paths.iter().enumerate() {
         match inspect_file(path, backends) {
             Ok(info) => {
                 if json_output {
-                    println!("{}", format_info_json(&info));
+                    json_buf.clear();
+                    write_info_json(&info, &mut json_buf);
+                    json_buf.push('\n');
+                    let _ = out.write_all(json_buf.as_bytes());
                 } else {
                     if idx > 0 {
-                        println!();
+                        let _ = writeln!(out);
                     }
-                    println!("file:       {}", info.path.display());
-                    println!(
+                    let _ = writeln!(out, "file:       {}", info.path.display());
+                    let _ = writeln!(
+                        out,
                         "size:       {} ({} B)",
                         format_bytes(info.size_bytes),
                         info.size_bytes
@@ -1275,28 +1323,35 @@ fn cmd_info(
                             if info.misnamed {
                                 let ext_name =
                                     info.extension_format.map(Format::ext).unwrap_or("unknown");
-                                println!(
+                                let _ = writeln!(
+                                    out,
                                     "format:     {fmt} ({fam}) [WARNING: misnamed .{ext_name} extension]"
                                 );
                             } else {
-                                println!("format:     {fmt} ({fam})");
+                                let _ = writeln!(out, "format:     {fmt} ({fam})");
                             }
                         }
-                        _ => println!("format:     unknown"),
+                        _ => {
+                            let _ = writeln!(out, "format:     unknown");
+                        }
                     }
                     if let Some(ext) = info.extension_format {
-                        println!("extension:  {}", ext.ext());
+                        let _ = writeln!(out, "extension:  {}", ext.ext());
                     }
                     if let Some(sniff) = info.sniffed_format {
-                        println!("magic:      {}", sniff.ext());
+                        let _ = writeln!(out, "magic:      {}", sniff.ext());
                     }
                     if let (Some(w), Some(h)) = (info.width, info.height) {
-                        println!("dimensions: {w}x{h}");
+                        let _ = writeln!(out, "dimensions: {w}x{h}");
                     }
                     if info.has_exif {
                         match info.exif_orientation {
-                            Some(o) => println!("exif:       present (orientation {o})"),
-                            None => println!("exif:       present"),
+                            Some(o) => {
+                                let _ = writeln!(out, "exif:       present (orientation {o})");
+                            }
+                            None => {
+                                let _ = writeln!(out, "exif:       present");
+                            }
                         }
                     }
                     if let Some(sr) = info.sample_rate {
@@ -1312,45 +1367,59 @@ fn cmd_info(
                         if let Some(bps) = info.bits_per_sample {
                             parts.push(format!("{bps}-bit"));
                         }
-                        println!("audio spec: {}", parts.join(", "));
+                        let _ = writeln!(out, "audio spec: {}", parts.join(", "));
                     }
                     if let Some(dur) = info.duration_secs {
-                        println!("duration:   {dur:.2}s");
+                        let _ = writeln!(out, "duration:   {dur:.2}s");
                     }
                     if let Some(br) = info.bit_rate {
-                        println!("bitrate:    {} kbps", br / 1000);
+                        let _ = writeln!(out, "bitrate:    {} kbps", br / 1000);
                     }
                     if let Some(audio) = info.has_audio {
-                        println!("audio:      {}", if audio { "yes" } else { "no" });
+                        let _ = writeln!(out, "audio:      {}", if audio { "yes" } else { "no" });
                     }
                     if let Some(ref ver) = info.pdf_version {
                         match info.pdf_pages {
-                            Some(1) => println!("pdf:        v{ver} (1 page)"),
-                            Some(pages) => println!("pdf:        v{ver} ({pages} pages)"),
-                            None => println!("pdf:        v{ver}"),
+                            Some(1) => {
+                                let _ = writeln!(out, "pdf:        v{ver} (1 page)");
+                            }
+                            Some(pages) => {
+                                let _ = writeln!(out, "pdf:        v{ver} ({pages} pages)");
+                            }
+                            None => {
+                                let _ = writeln!(out, "pdf:        v{ver}");
+                            }
                         }
                     }
-                    println!("shrinkable: {}", if info.shrinkable { "yes" } else { "no" });
+                    let _ = writeln!(
+                        out,
+                        "shrinkable: {}",
+                        if info.shrinkable { "yes" } else { "no" }
+                    );
                     if !info.valid_targets.is_empty() {
                         let names: Vec<&str> = info.valid_targets.iter().map(|t| t.ext()).collect();
-                        println!("targets:    {}", names.join(", "));
+                        let _ = writeln!(out, "targets:    {}", names.join(", "));
                     }
                 }
             }
             Err(e) => {
                 had_error = true;
                 if json_output {
-                    println!(
-                        "{{\"status\":\"error\",\"file\":{},\"error\":{}}}",
-                        json_quote(&path.display().to_string()),
-                        json_quote(&e)
-                    );
+                    json_buf.clear();
+                    json_buf.push_str("{\"status\":\"error\",\"file\":");
+                    write_json_quoted(&path.display().to_string(), &mut json_buf);
+                    json_buf.push_str(",\"error\":");
+                    write_json_quoted(&e, &mut json_buf);
+                    json_buf.push_str("}\n");
+                    let _ = out.write_all(json_buf.as_bytes());
                 } else {
+                    let _ = out.flush();
                     eprintln!("error: {e}");
                 }
             }
         }
     }
+    let _ = out.flush();
     if had_error {
         ExitCode::from(1)
     } else {

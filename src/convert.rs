@@ -631,10 +631,11 @@ fn convert_data_file(
 ) -> Result<(), String> {
     let text =
         fs::read_to_string(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))?;
-    let converted = data::convert_data(&text, src_fmt, target)?;
     let tmp = TempFileGuard::new(out_dir, target.ext());
-    fs::write(tmp.path(), converted.as_bytes())
+    let mut file = fs::File::create(tmp.path())
         .map_err(|e| format!("Failed to write {}: {e}", tmp.path().display()))?;
+    data::convert_data_to_writer(text, src_fmt, target, &mut file)?;
+    drop(file);
     tmp.commit(dest)
 }
 
