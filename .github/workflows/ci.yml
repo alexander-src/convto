@@ -31,8 +31,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Check Python GUI syntax
-        run: python3 -m py_compile src/gui.py
+      - name: Check Python GUI syntax and tests
+        run: |
+          python3 -m py_compile src/gui.py tests/test_gui.py
+          python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Check formatting
         run: cargo fmt --all -- --check

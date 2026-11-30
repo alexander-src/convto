@@ -19,6 +19,49 @@ pub fn has_gtk4_gui(backends: &Backends) -> bool {
         .unwrap_or(false)
 }
 
+/// Parse an interactive fallback dialog input (from kdialog or zenity) into
+/// `convto shrink` CLI arguments.
+///
+/// Supports percentages (`50%`), `lossless`, direct quality (`q=80` or
+/// `quality=80`), and target sizes (`10MB`, `500 KB`). Returns `None` when the
+/// user input is empty or whitespace-only.
+pub fn build_fallback_shrink_args(
+    choice: &str,
+    notify: bool,
+    files: &[String],
+) -> Option<Vec<String>> {
+    let trimmed = choice.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut args = vec!["shrink".to_string()];
+    if notify {
+        args.push("--notify".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "lossless" {
+        args.push("--lossless".to_string());
+    } else if let Some(q) = lower
+        .strip_prefix("quality=")
+        .or_else(|| lower.strip_prefix("q="))
+    {
+        args.push("--quality".to_string());
+        args.push(q.trim().to_string());
+    } else if let Some(pct) = trimmed.strip_suffix('%') {
+        args.push("--percent".to_string());
+        args.push(pct.trim().to_string());
+    } else {
+        args.push("--target-size".to_string());
+        args.push(trimmed.to_string());
+    }
+
+    args.push("--".to_string());
+    args.extend(files.iter().cloned());
+    Some(args)
+}
+
 /// Launch the interactive shrink dialog. Prefers native GTK4 (+ Libadwaita when installed)
 /// and falls back cleanly to kdialog or zenity on minimal setups.
 pub fn launch_shrink_gui(
@@ -53,7 +96,7 @@ pub fn launch_shrink_gui(
                 "--title",
                 "convto - Shrink & Optimize",
                 "--inputbox",
-                "Enter target size (e.g. 10MB, 500KB) or percentage (e.g. 50%):",
+                "Enter target size (10MB, 500KB), percentage (50%), quality (q=80), or lossless:",
                 "50%",
             ])
             .output()
@@ -67,7 +110,7 @@ pub fn launch_shrink_gui(
             .args([
                 "--entry",
                 "--title=convto - Shrink & Optimize",
-                "--text=Enter target size (e.g. 10MB, 500KB) or percentage (e.g. 50%):",
+                "--text=Enter target size (10MB, 500KB), percentage (50%), quality (q=80), or lossless:",
                 "--entry-text=50%",
             ])
             .output()
@@ -83,27 +126,132 @@ pub fn launch_shrink_gui(
         );
     };
 
-    if choice.is_empty() {
+    let Some(args) = build_fallback_shrink_args(&choice, notify, files) else {
         return Ok(());
-    }
+    };
 
-    let mut cmd = Command::new(convto_bin);
-    cmd.arg("shrink");
-    if notify {
-        cmd.arg("--notify");
-    }
-    if let Some(pct) = choice.strip_suffix('%') {
-        cmd.args(["--percent", pct.trim()]);
-    } else {
-        cmd.args(["--target-size", &choice]);
-    }
-    cmd.arg("--").args(files);
-    let st = cmd
+    let st = Command::new(convto_bin)
+        .args(&args)
         .status()
         .map_err(|e| format!("Failed to run convto shrink: {e}"))?;
     if st.success() {
         Ok(())
     } else {
         Err("Shrink failed".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_fallback_shrink_args;
+
+    #[test]
+    fn empty_or_whitespace_choice_returns_none() {
+        let files = vec!["photo.png".to_string()];
+        assert_eq!(build_fallback_shrink_args("", false, &files), None);
+        assert_eq!(build_fallback_shrink_args("   \t\n ", true, &files), None);
+    }
+
+    #[test]
+    fn parses_percentage_choice() {
+        let files = vec!["clip.mp4".to_string()];
+        assert_eq!(
+            build_fallback_shrink_args("50%", false, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--percent".to_string(),
+                "50".to_string(),
+                "--".to_string(),
+                "clip.mp4".to_string(),
+            ])
+        );
+        assert_eq!(
+            build_fallback_shrink_args(" 75 % ", true, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--notify".to_string(),
+                "--percent".to_string(),
+                "75".to_string(),
+                "--".to_string(),
+                "clip.mp4".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn parses_lossless_choice_case_insensitively() {
+        let files = vec!["banner.png".to_string()];
+        assert_eq!(
+            build_fallback_shrink_args("LOSSLESS", false, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--lossless".to_string(),
+                "--".to_string(),
+                "banner.png".to_string(),
+            ])
+        );
+        assert_eq!(
+            build_fallback_shrink_args("  lossless  ", true, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--notify".to_string(),
+                "--lossless".to_string(),
+                "--".to_string(),
+                "banner.png".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn parses_quality_shorthand_and_long_form() {
+        let files = vec!["photo.jpg".to_string()];
+        assert_eq!(
+            build_fallback_shrink_args("q=80", false, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--quality".to_string(),
+                "80".to_string(),
+                "--".to_string(),
+                "photo.jpg".to_string(),
+            ])
+        );
+        assert_eq!(
+            build_fallback_shrink_args("Q= 65 ", false, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--quality".to_string(),
+                "65".to_string(),
+                "--".to_string(),
+                "photo.jpg".to_string(),
+            ])
+        );
+        assert_eq!(
+            build_fallback_shrink_args("quality=75", true, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--notify".to_string(),
+                "--quality".to_string(),
+                "75".to_string(),
+                "--".to_string(),
+                "photo.jpg".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn parses_target_size_and_preserves_leading_dash_filenames_after_sentinel() {
+        let files = vec!["-weird.jpg".to_string(), "second.jpg".to_string()];
+        assert_eq!(
+            build_fallback_shrink_args(" 2.5 MiB ", true, &files),
+            Some(vec![
+                "shrink".to_string(),
+                "--notify".to_string(),
+                "--target-size".to_string(),
+                "2.5 MiB".to_string(),
+                "--".to_string(),
+                "-weird.jpg".to_string(),
+                "second.jpg".to_string(),
+            ])
+        );
     }
 }
