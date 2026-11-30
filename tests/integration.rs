@@ -4149,3 +4149,425 @@ fn cli_fmt_and_stats_end_to_end() {
         }
     }
 }
+
+#[test]
+fn cli_query_where_select_sort_slice_count_across_formats() {
+    let dir = TempWorkDir::new("query-pipeline-e2e");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. JSONL logs: all 7 --where operators, repeated AND, dotted paths, --sort-by/--desc,
+    //    --offset/--limit, --select (order preserved), and --count (json + raw).
+    let jsonl_path = dir.path().join("logs.jsonl");
+    fs::write(
+        &jsonl_path,
+        concat!(
+            "{\"id\":1,\"status\":200,\"latency_ms\":120,\"path\":\"/api/users\",\"user\":{\"name\":\"carol\",\"role\":\"admin\"}}\n",
+            "{\"id\":2,\"status\":200,\"latency_ms\":45,\"path\":\"/health\",\"user\":{\"name\":\"bob\",\"role\":\"guest\"}}\n",
+            "{\"id\":3,\"status\":500,\"latency_ms\":95,\"path\":\"/api/orders\",\"user\":{\"name\":\"alice\",\"role\":\"admin\"}}\n",
+            "{\"id\":4,\"status\":200,\"latency_ms\":50,\"path\":\"/api/items\",\"user\":{\"name\":\"dave\",\"role\":\"editor\"}}\n",
+            "{\"id\":5,\"status\":200,\"latency_ms\":null,\"path\":\"/api/null\",\"user\":{\"name\":\"erin\",\"role\":\"admin\"}}\n",
+            "{\"id\":6,\"status\":200,\"latency_ms\":80,\"path\":\"/api/edge\",\"user\":{\"name\":\"frank\",\"role\":\"admin\"}}\n",
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(bin)
+        .args([
+            "query",
+            "$",
+            jsonl_path.to_str().unwrap(),
+            "--where",
+            "status==200",
+            "--where",
+            "latency_ms>=50",
+            "--where",
+            "latency_ms<=120",
+            "--where",
+            "user.role!=guest",
+            "--where",
+            "path~=/api/",
+            "--sort-by",
+            "latency_ms",
+            "--desc",
+            "--offset",
+            "1",
+            "--limit",
+            "2",
+            "--select",
+            "user.name,id,latency_ms",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    // Matched rows sorted desc by latency_ms: id 1 (120), id 6 (80), id 4 (50).
+    // Offset 1, limit 2 -> id 6 (frank), id 4 (dave), preserving exact --select key order!
+    assert_eq!(
+        stdout,
+        "[{\"user.name\":\"frank\",\"id\":6,\"latency_ms\":80},{\"user.name\":\"dave\",\"id\":4,\"latency_ms\":50}]\n"
+    );
+
+    // --count with --format json and -r/--raw
+    let cnt_json = Command::new(bin)
+        .args([
+            "query",
+            "$",
+            jsonl_path.to_str().unwrap(),
+            "--where",
+            "status==200",
+            "--where",
+            "latency_ms>45",
+            "--where",
+            "latency_ms<120",
+            "--count",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cnt_json.status.success());
+    assert_eq!(String::from_utf8(cnt_json.stdout).unwrap(), "2\n");
+
+    let cnt_raw = Command::new(bin)
+        .args([
+            "query",
+            "$",
+            jsonl_path.to_str().unwrap(),
+            "--where",
+            "latency_ms==null",
+            "--count",
+            "-r",
+        ])
+        .output()
+        .unwrap();
+    assert!(cnt_raw.status.success());
+    assert_eq!(String::from_utf8(cnt_raw.stdout).unwrap(), "1\n");
+
+    // 2. CSV: numeric filtering & sorting on string-encoded numeric cells + --select.
+    let csv_path = dir.path().join("metrics.csv");
+    fs::write(
+        &csv_path,
+        "service,status,latency_ms\napi,200,9\nauth,200,120\nedge,200,45\nworker,500,300\n",
+    )
+    .unwrap();
+    let csv_out = Command::new(bin)
+        .args([
+            "query",
+            "$",
+            csv_path.to_str().unwrap(),
+            "--where",
+            "status==200",
+            "--where",
+            "latency_ms>=45",
+            "--sort-by",
+            "latency_ms",
+            "--desc",
+            "--select",
+            "service,latency_ms",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(csv_out.status.success());
+    assert_eq!(
+        String::from_utf8(csv_out.stdout).unwrap(),
+        "[{\"service\":\"auth\",\"latency_ms\":\"120\"},{\"service\":\"edge\",\"latency_ms\":\"45\"}]\n"
+    );
+
+    // 3. YAML + JSON single-object projection preserving field order.
+    let yaml_path = dir.path().join("service.yaml");
+    fs::write(
+        &yaml_path,
+        "name: billing\nserver:\n  host: 127.0.0.1\n  port: 8080\nreplicas: 3\n",
+    )
+    .unwrap();
+    let yaml_proj = Command::new(bin)
+        .args([
+            "query",
+            "$",
+            yaml_path.to_str().unwrap(),
+            "--select",
+            "server.port,name,replicas",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(yaml_proj.status.success());
+    assert_eq!(
+        String::from_utf8(yaml_proj.stdout).unwrap(),
+        "{\"server.port\":8080,\"name\":\"billing\",\"replicas\":3}\n"
+    );
+
+    // 4. XML repeated elements filtered by numeric text & attribute + sorted.
+    let xml_path = dir.path().join("catalog.xml");
+    fs::write(
+        &xml_path,
+        "<catalog><book id=\"10\"><title>Rust</title><price>45</price></book><book id=\"2\"><title>Go</title><price>30</price></book><book id=\"3\"><title>C</title><price>9</price></book></catalog>",
+    )
+    .unwrap();
+    let xml_out = Command::new(bin)
+        .args([
+            "query",
+            "catalog.book",
+            xml_path.to_str().unwrap(),
+            "--where",
+            "price>=20",
+            "--sort-by",
+            "@id",
+            "--select",
+            "@id,title",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        xml_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&xml_out.stderr)
+    );
+    // Numeric sort on XML @id puts "2" before "10"!
+    assert_eq!(
+        String::from_utf8(xml_out.stdout).unwrap(),
+        "[{\"@id\":\"2\",\"title\":\"Go\"},{\"@id\":\"10\",\"title\":\"Rust\"}]\n"
+    );
+
+    // 5. Invalid --where operator and --desc without --sort-by exit 2 cleanly.
+    let bad_op = Command::new(bin)
+        .args([
+            "query",
+            "$",
+            jsonl_path.to_str().unwrap(),
+            "--where",
+            "status=200",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_op.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_op.stderr).contains("invalid operator"));
+
+    let bad_desc = Command::new(bin)
+        .args(["query", "$", jsonl_path.to_str().unwrap(), "--desc"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_desc.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_desc.stderr).contains("--sort-by"));
+
+    // 6. Shell completions expose all new query pipeline flags.
+    for (shell, expected) in [
+        (
+            "bash",
+            [
+                "--where",
+                "--select",
+                "--sort-by",
+                "--desc",
+                "--limit",
+                "--offset",
+                "--count",
+            ],
+        ),
+        (
+            "zsh",
+            [
+                "--where",
+                "--select",
+                "--sort-by",
+                "--desc",
+                "--limit",
+                "--offset",
+                "--count",
+            ],
+        ),
+        (
+            "fish",
+            [
+                "-l where",
+                "-l select",
+                "-l sort-by",
+                "-l desc",
+                "-l limit",
+                "-l offset",
+                "-l count",
+            ],
+        ),
+        (
+            "powershell",
+            [
+                "--where",
+                "--select",
+                "--sort-by",
+                "--desc",
+                "--limit",
+                "--offset",
+                "--count",
+            ],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}
+
+#[test]
+fn cli_info_streaming_wasm_zstd_xz_bzip2_and_parquet_probes() {
+    let dir = TempWorkDir::new("binary-probes-round6");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // Helper for IEEE CRC32 (for synthetic valid XZ header + footer)
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c: u32 = 0xffff_ffff;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    // 1. Large (> 4 KiB) WebAssembly binary with Code + Custom (`name`, `producers`) sections.
+    let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+    wasm.extend_from_slice(&[1, 1, 0]); // Type
+    wasm.extend_from_slice(&[7, 1, 0]); // Export
+    wasm.push(10); // Code (5000 bytes -> LEB128 0x88, 0x27)
+    wasm.extend_from_slice(&[0x88, 0x27]);
+    wasm.resize(wasm.len() + 5000, 0x0b);
+    wasm.extend_from_slice(&[0, 6, 4]);
+    wasm.extend_from_slice(b"name");
+    wasm.push(0);
+    wasm.extend_from_slice(&[0, 11, 9]);
+    wasm.extend_from_slice(b"producers");
+    wasm.push(0);
+    let wasm_path = dir.path().join("module.wasm");
+    fs::write(&wasm_path, &wasm).unwrap();
+
+    // 2. Zstandard frame (single_segment=true, checksum=true, 4-byte dict_id=0x42, content_size=300)
+    let mut zst = vec![0x28, 0xb5, 0x2f, 0xfd, 0x67]; // fcs=1, single=1, checksum=1, dict=3
+    zst.extend_from_slice(&0x0000_0042u32.to_le_bytes());
+    zst.extend_from_slice(&44u16.to_le_bytes()); // +256 = 300
+    let zst_path = dir.path().join("payload.zst");
+    fs::write(&zst_path, &zst).unwrap();
+
+    // 3. XZ stream (SHA-256 check, > 4 KiB, valid footer + 4 bytes aligned NUL padding)
+    let mut xz = Vec::new();
+    xz.extend_from_slice(b"\xfd7zXZ\x00");
+    let flags = [0x00u8, 0x0a]; // SHA-256
+    xz.extend_from_slice(&flags);
+    xz.extend_from_slice(&crc32(&flags).to_le_bytes());
+    xz.resize(xz.len() + 5000, 0x00); // multiple of 4
+    let mut footer_body = [0u8; 6];
+    footer_body[0..4].copy_from_slice(&1u32.to_le_bytes());
+    footer_body[4..6].copy_from_slice(&flags);
+    xz.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+    xz.extend_from_slice(&footer_body);
+    xz.extend_from_slice(b"YZ");
+    xz.extend_from_slice(&[0, 0, 0, 0]); // 4 bytes aligned padding
+    let xz_path = dir.path().join("backup.xz");
+    fs::write(&xz_path, &xz).unwrap();
+
+    // 4. Bzip2 stream (level 6 -> 600 KB block size)
+    let bz2_path = dir.path().join("notes.bz2");
+    fs::write(&bz2_path, b"BZh61AY&SY\x00\x00\x00\x00").unwrap();
+
+    // 5. Large (> 4 KiB) Parquet file with leading & trailing PAR1 and 64-byte footer metadata
+    let mut pq = Vec::new();
+    pq.extend_from_slice(b"PAR1");
+    pq.resize(4 + 5000 + 64, 0x22);
+    pq.extend_from_slice(&64u32.to_le_bytes());
+    pq.extend_from_slice(b"PAR1");
+    let pq_path = dir.path().join("records.parquet");
+    fs::write(&pq_path, &pq).unwrap();
+
+    let json_out = Command::new(bin)
+        .args([
+            "info",
+            "--json",
+            wasm_path.to_str().unwrap(),
+            zst_path.to_str().unwrap(),
+            xz_path.to_str().unwrap(),
+            bz2_path.to_str().unwrap(),
+            pq_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let stdout = String::from_utf8(json_out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 5, "stdout:\n{stdout}");
+
+    for line in &lines {
+        assert!(convto::data::parse_json(line).is_ok(), "bad json: {line}");
+    }
+    assert!(lines[0].contains("\"wasm_version\":1"));
+    assert!(
+        lines[0].contains("\"wasm_sections\":{\"Type\":1,\"Export\":1,\"Code\":1,\"Custom\":2}")
+    );
+    assert!(lines[0].contains("\"wasm_custom_sections\":[\"name\",\"producers\"]"));
+
+    assert!(lines[1].contains("\"zstd_content_size\":300"));
+    assert!(lines[1].contains("\"zstd_window_size\":300"));
+    assert!(lines[1].contains("\"zstd_single_segment\":true"));
+    assert!(lines[1].contains("\"zstd_checksum\":true"));
+    assert!(lines[1].contains("\"zstd_dict_id\":66"));
+
+    assert!(lines[2].contains("\"xz_check\":\"SHA-256\""));
+    assert!(lines[2].contains("\"xz_footer_valid\":true"));
+    assert!(lines[2].contains("\"xz_padding_bytes\":4"));
+
+    assert!(lines[3].contains("\"bzip2_level\":6"));
+    assert!(lines[3].contains("\"bzip2_block_size_kb\":600"));
+
+    assert!(lines[4].contains("\"parquet_footer_bytes\":64"));
+
+    let text_out = Command::new(bin)
+        .args([
+            "info",
+            wasm_path.to_str().unwrap(),
+            zst_path.to_str().unwrap(),
+            xz_path.to_str().unwrap(),
+            bz2_path.to_str().unwrap(),
+            pq_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(text_out.status.success());
+    let human = String::from_utf8(text_out.stdout).unwrap();
+    assert!(
+        human.contains("wasm:       v1 (5 sections: Type, Export, Code, Custom x2)"),
+        "{human}"
+    );
+    assert!(human.contains("wasm custom: name, producers"), "{human}");
+    assert!(
+        human.contains("zstd:       content_size=300 B (300 B), window=300 B, single_segment=yes, checksum=yes, dict_id=0x00000042"),
+        "{human}"
+    );
+    assert!(
+        human.contains("xz:         check=SHA-256, footer=valid (padding 4 B)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("bzip2:      block_size=600 KB (level 6)"),
+        "{human}"
+    );
+    assert!(human.contains("parquet:    PAR1 (footer 64 B)"), "{human}");
+}

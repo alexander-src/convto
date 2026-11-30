@@ -40,7 +40,7 @@ const OUTPUT_FORMATS: &str = "text json yaml toml jsonl env xml raw";
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --array-strategy --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --out-dir -r --recursive --raw --ext --exclude --from --array-strategy --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --select --sort-by --desc --limit --offset --count -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -119,7 +119,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "{ARRAY_STRATEGIES}" -- "${{cur}}") )
             return 0
             ;;
-        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes)
+        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes|--where|--select|--sort-by|--limit|--offset)
             return 0
             ;;
     esac
@@ -130,7 +130,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--array-strategy|--max-changes|--preset|--desktop|--bin|--ext|--exclude|--manifest)
+            -o|--out|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--array-strategy|--max-changes|--where|--select|--sort-by|--limit|--offset|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -265,6 +265,13 @@ _convto() {{
         '--fail-fast[Stop validating after the first invalid file]' \
         '--quiet[Suppress normal validation or formatting output]' \
         '--max-changes[Cap displayed diff changes while reporting total count]:count:(10 25 50 100)' \
+        '*--where[Filter array elements in query (AND-combined; == != < <= > >= ~=)]:expr:' \
+        '*--select[Project selected top-level or dotted fields in query]:fields:' \
+        '--sort-by[Stable-sort array elements by dotted field path in query]:field:' \
+        '--desc[Sort descending in query (requires --sort-by)]' \
+        '--limit[Keep at most N array elements in query]:count:(10 25 50 100)' \
+        '--offset[Skip first N array elements in query]:count:(0 10 25 50)' \
+        '--count[Emit integer count of matched elements in query]' \
         '(-i --in-place)'{{-i,--in-place}}'[Replace original file atomically in-place]' \
         '--gui[Launch interactive Shrink & Optimize dialog]' \
         '--desktop[Desktop file manager target]:desktop:->desktops' \
@@ -406,6 +413,13 @@ complete -c convto -l write -d "Write canonical formatting atomically in place"
 complete -c convto -l fail-fast -d "Stop validating after the first invalid file"
 complete -c convto -l quiet -d "Suppress normal validation or formatting output"
 complete -c convto -l max-changes -r -d "Cap displayed diff changes while reporting total count"
+complete -c convto -l where -r -d "Filter array elements in query (repeatable, AND-combined)"
+complete -c convto -l select -r -d "Project selected top-level or dotted fields in query"
+complete -c convto -l sort-by -r -d "Stable-sort array elements by dotted field path in query"
+complete -c convto -l desc -d "Sort descending in query (requires --sort-by)"
+complete -c convto -l limit -r -d "Keep at most N array elements in query"
+complete -c convto -l offset -r -d "Skip first N array elements in query"
+complete -c convto -l count -d "Emit integer count of matched elements in query"
 complete -c convto -s i -l in-place -d "Replace original file in-place"
 complete -c convto -l gui -d "Launch interactive Shrink & Optimize dialog"
 
@@ -442,6 +456,7 @@ Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
         '-s', '--target-size', '--size', '-p', '--percent',
         '--profile', '--to', '--max-dim', '--resize', '--fps',
         '--audio-bitrate', '--indent', '--format', '--from', '--array-strategy', '--max-changes',
+        '--where', '--select', '--sort-by', '--limit', '--offset',
         '--preset', '--desktop', '--bin', '--ext', '--exclude', '--manifest'
     )
 
@@ -606,6 +621,13 @@ mod tests {
             "raw",
             "format",
             "max-changes",
+            "where",
+            "select",
+            "sort-by",
+            "desc",
+            "limit",
+            "offset",
+            "count",
             "lossless",
             "in-place",
             "desktop",

@@ -18,7 +18,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-format\fR \fBtext\fR|\fBjson\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
 .br
 .B convto query
-[\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIEXPR\fR \fIFILE\fR
+[\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIEXPR\fR \fIFILE\fR
 .br
 .B convto merge
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
@@ -83,13 +83,15 @@ including cross\-format pairs. Ignores key ordering and formatting, reporting
 \fB$.server.port\fR or \fB$.items[2].name\fR.
 .TP
 .B query \fIEXPR\fR \fIFILE\fR
-Extract values by path from any structured data file (\fBjson\fR,
-\fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR, \fBenv\fR,
-\fBxml\fR, \fBcsv\fR, or \fBtsv\fR). Supports dotted keys (\fBpackage.version\fR,
-\fB$.server.port\fR), XML attributes (\fBcatalog.book[0].@id\fR), quoted bracket
-keys (\fB$["weird.key"]\fR), array indices including negative indices
-(\fBitems[0].name\fR, \fBitems[\-1]\fR), and wildcard projections
-(\fBitems[*].name\fR).
+Extract, filter, sort, slice, project, or count values from any structured data
+file (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR,
+\fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR). Supports dotted keys
+(\fBpackage.version\fR, \fB$.server.port\fR), XML attributes
+(\fBcatalog.book[0].@id\fR), quoted bracket keys (\fB$["weird.key"]\fR), array
+indices including negative indices (\fBitems[0].name\fR, \fBitems[\-1]\fR),
+wildcard projections (\fBitems[*].name\fR), and composable pipeline stages
+(\fB\-\-where\fR, \fB\-\-sort\-by\fR, \fB\-\-desc\fR, \fB\-\-offset\fR,
+\fB\-\-limit\fR, \fB\-\-select\fR, and \fB\-\-count\fR).
 .TP
 .B merge \fIBASE\fR \fIOVERLAY\fR...
 Deep\-merge two or more structured data files across any of the 9 built\-in data
@@ -127,13 +129,17 @@ image dimensions, JPEG EXIF orientation, audio header specs, PDF version and pag
 count, JSONL/NDJSON record counts and first\-record keys, INI section and key
 counts, ENV variable and export counts, XML root element, element count, and max
 depth, ZIP entry counts and compression ratios, TAR entry/file/directory/symlink
-counts and payload bytes, GZIP flags/filename/mtime/ISIZE, MP4/MOV/M4A duration,
-timescale, and dimensions, SQLite 3 header metadata (page size, journal mode,
-page count, encoding, schema cookie, user version, application ID), native
-executable container, architecture, and endianness (ELF32/ELF64, Mach\-O,
-Universal Fat, PE32/PE32+), font container format and table counts (TrueType,
-OpenType, WOFF, WOFF2), shrinkability, and valid conversion targets without
-requiring \fBffprobe\fR.
+counts and payload bytes, GZIP flags/filename/mtime/ISIZE, Zstandard frame
+headers (content size, window size, single\-segment flag, checksum, dict ID),
+XZ check type and stream footer/padding sanity, Bzip2 block size (100 KB to
+900 KB), WebAssembly version, LEB128 section counts, and custom section names,
+Apache Parquet leading/trailing \fBPAR1\fR magic and footer metadata length,
+MP4/MOV/M4A duration, timescale, and dimensions, SQLite 3 header metadata (page
+size, journal mode, page count, encoding, schema cookie, user version,
+application ID), native executable container, architecture, and endianness
+(ELF32/ELF64, Mach\-O, Universal Fat, PE32/PE32+), font container format and
+table counts (TrueType, OpenType, WOFF, WOFF2), shrinkability, and valid
+conversion targets without requiring \fBffprobe\fR.
 .TP
 .B targets \fIFILE\fR
 List valid conversion targets for \fIFILE\fR.
@@ -288,6 +294,37 @@ or \fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBenv\fR,
 For \fBconvto query\fR, print unquoted scalar strings, numbers, and booleans
 directly (one value per line when projecting an array of scalars).
 .TP
+.B \-\-where \fIPRED\fR
+In \fBconvto query\fR, filter array elements matching \fIPRED\fR (repeatable,
+AND\-combined). Supports \fB==\fR, \fB!=\fR, \fB<\fR, \fB<=\fR, \fB>\fR,
+\fB>=\fR, and \fB~=\fR (substring or array\-contains match) on dotted field
+paths against string, numeric, boolean, or \fBnull\fR literals.
+.TP
+.B \-\-select \fIF1,F2,...\fR
+In \fBconvto query\fR, project selected top\-level or dotted fields from each
+object in an array (or from a single object), preserving field order
+(repeatable).
+.TP
+.B \-\-sort\-by \fIFIELD\fR
+In \fBconvto query\fR, stably sort array elements by a dotted field path
+(nulls and missing fields last, numeric order for numbers, lexicographic order
+for strings).
+.TP
+.B \-\-desc
+In \fBconvto query\fR, sort descending with \fB\-\-sort\-by\fR (nulls remain
+last).
+.TP
+.B \-\-offset \fIN\fR
+In \fBconvto query\fR, skip the first \fIN\fR array elements after filtering
+and sorting.
+.TP
+.B \-\-limit \fIN\fR
+In \fBconvto query\fR, keep at most \fIN\fR array elements after filtering,
+sorting, and \fB\-\-offset\fR.
+.TP
+.B \-\-count
+In \fBconvto query\fR, emit the integer count of matched elements.
+.TP
 .B \-\-max\-changes \fIN\fR
 Cap the number of displayed differences (\fIN\fR >= 1) in \fBconvto diff\fR
 while still reporting \fBtotal_changes\fR and \fBtruncated\fR.
@@ -400,10 +437,13 @@ convto diff config.yaml config.json
 convto diff \-\-format json \-\-max\-changes 20 a.toml b.json
 .EE
 .TP
-Extract values from TOML, JSON, YAML, INI, ENV, or XML files:
+Extract, filter, project, sort, and count values from TOML, JSON, JSONL, CSV, YAML, INI, ENV, or XML files:
 .EX
 convto query \-r package.version Cargo.toml
 convto query 'items[*].name' data.json
+convto query '$' logs.jsonl \-\-where status==200 \-\-where latency_ms>=50 \-\-sort\-by latency_ms \-\-desc \-\-limit 10
+convto query '$' users.csv \-\-where user.role!=guest \-\-select id,user.name,status
+convto query '$' events.jsonl \-\-where path~=/api \-\-count
 convto query \-r 'catalog.book[0].@id' books.xml
 convto query \-r DATABASE_URL .env
 .EE
@@ -481,6 +521,13 @@ mod tests {
             "\\-\\-format",
             "\\-\\-max\\-changes",
             "\\-\\-raw",
+            "\\-\\-where",
+            "\\-\\-select",
+            "\\-\\-sort\\-by",
+            "\\-\\-desc",
+            "\\-\\-limit",
+            "\\-\\-offset",
+            "\\-\\-count",
             "\\-\\-from",
             "\\-\\-array\\-strategy",
             "\\-\\-out",
@@ -498,6 +545,10 @@ mod tests {
             "convto validate",
             "SQLite",
             "ELF64",
+            "WebAssembly",
+            "Zstandard",
+            "Parquet",
+            "Bzip2",
             "JSONL/NDJSON",
             "INI",
             "ENV",
