@@ -3638,3 +3638,258 @@ fn cli_dotenv_xml_and_validate_end_to_end() {
         }
     }
 }
+
+#[test]
+fn cli_merge_and_tar_sqlite_binary_info_probes() {
+    let dir = TempWorkDir::new("merge-tar-sqlite-exec");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Multi-format deep merge: base.yaml + prod.toml + .env -> atomic -o merged.json
+    let base_yaml = dir.path().join("base.yaml");
+    let prod_toml = dir.path().join("prod.toml");
+    let local_env = dir.path().join(".env");
+    fs::write(
+        &base_yaml,
+        "app: convto\nserver:\n  host: 127.0.0.1\n  port: 8080\ntags:\n  - core\n  - base\n",
+    )
+    .unwrap();
+    fs::write(
+        &prod_toml,
+        "tags = [\"base\", \"prod\"]\n[server]\nport = 443\ntls = true\n",
+    )
+    .unwrap();
+    fs::write(&local_env, "DEPLOY_ENV=production\n").unwrap();
+
+    let merged_json = dir.path().join("nested").join("merged.json");
+    let m_out = Command::new(bin)
+        .args(["merge", "--array-strategy", "unique", "--sort-keys", "-o"])
+        .arg(&merged_json)
+        .arg(&base_yaml)
+        .arg(&prod_toml)
+        .arg(&local_env)
+        .output()
+        .unwrap();
+    assert!(
+        m_out.status.success(),
+        "merge failed: {}",
+        String::from_utf8_lossy(&m_out.stderr)
+    );
+    assert!(merged_json.exists());
+    let merged_val = parse_json(&fs::read_to_string(&merged_json).unwrap()).unwrap();
+    assert_eq!(
+        merged_val,
+        parse_json(
+            r#"{
+                "DEPLOY_ENV": "production",
+                "app": "convto",
+                "server": {"host": "127.0.0.1", "port": 443, "tls": true},
+                "tags": ["core", "base", "prod"]
+            }"#
+        )
+        .unwrap()
+    );
+
+    // 2. Merge to stdout with replace and append array strategies + --to json --compact.
+    let m_append = Command::new(bin)
+        .args([
+            "merge",
+            "--array-strategy=append",
+            "--compact",
+            "--sort-keys",
+            "--to",
+            "json",
+        ])
+        .arg(&base_yaml)
+        .arg(&prod_toml)
+        .output()
+        .unwrap();
+    assert!(m_append.status.success());
+    let append_stdout = String::from_utf8(m_append.stdout).unwrap();
+    assert_eq!(
+        parse_json(&append_stdout).unwrap(),
+        parse_json(
+            r#"{"app":"convto","server":{"host":"127.0.0.1","port":443,"tls":true},"tags":["core","base","base","prod"]}"#
+        )
+        .unwrap()
+    );
+
+    let m_replace = Command::new(bin)
+        .args(["merge", "--to=json"])
+        .arg(&base_yaml)
+        .arg(&prod_toml)
+        .output()
+        .unwrap();
+    assert!(m_replace.status.success());
+    let replace_val = parse_json(&String::from_utf8(m_replace.stdout).unwrap()).unwrap();
+    assert_eq!(
+        replace_val,
+        parse_json(
+            r#"{"app":"convto","server":{"host":"127.0.0.1","port":443,"tls":true},"tags":["base","prod"]}"#
+        )
+        .unwrap()
+    );
+
+    // Invalid merge invocations return exit code 2.
+    for bad in [
+        vec!["merge".to_string(), base_yaml.display().to_string()],
+        vec![
+            "merge".to_string(),
+            "--to".to_string(),
+            "png".to_string(),
+            base_yaml.display().to_string(),
+            prod_toml.display().to_string(),
+        ],
+        vec![
+            "merge".to_string(),
+            "--array-strategy".to_string(),
+            "invalid".to_string(),
+            base_yaml.display().to_string(),
+            prod_toml.display().to_string(),
+        ],
+    ] {
+        let out = Command::new(bin).args(&bad).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
+    }
+
+    // 3. Synthetic TAR, SQLite 3 (WAL + 65536 page size), ELF64, Mach-O Fat, and PE32+ via `convto info`.
+    let make_tar_hdr = |name: &str, size: u64, tf: u8| -> [u8; 512] {
+        let mut h = [0u8; 512];
+        let nb = name.as_bytes();
+        h[..nb.len()].copy_from_slice(nb);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[148..156].copy_from_slice(b"        ");
+        h[156] = tf;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    };
+    let mut tar_bytes = Vec::new();
+    tar_bytes.extend_from_slice(&make_tar_hdr("dir/", 0, b'5'));
+    tar_bytes.extend_from_slice(&make_tar_hdr("dir/hello.txt", 11, b'0'));
+    let mut payload = [0u8; 512];
+    payload[..11].copy_from_slice(b"hello world");
+    tar_bytes.extend_from_slice(&payload);
+    tar_bytes.extend_from_slice(&make_tar_hdr("link", 0, b'2'));
+    tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+    let tar_path = dir.path().join("archive.tar");
+    let tar_misnamed = dir.path().join("disguised_tar.jpg");
+    fs::write(&tar_path, &tar_bytes).unwrap();
+    fs::write(&tar_misnamed, &tar_bytes).unwrap();
+
+    let mut sqlite_bytes = vec![0u8; 100];
+    sqlite_bytes[..16].copy_from_slice(b"SQLite format 3\0");
+    sqlite_bytes[16..18].copy_from_slice(&1u16.to_be_bytes()); // 65536
+    sqlite_bytes[18] = 2; // WAL
+    sqlite_bytes[19] = 2; // WAL
+    sqlite_bytes[28..32].copy_from_slice(&12u32.to_be_bytes());
+    sqlite_bytes[40..44].copy_from_slice(&5u32.to_be_bytes());
+    sqlite_bytes[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+    sqlite_bytes[60..64].copy_from_slice(&9u32.to_be_bytes());
+    sqlite_bytes[68..72].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+    let sqlite_path = dir.path().join("store.sqlite3");
+    fs::write(&sqlite_path, &sqlite_bytes).unwrap();
+
+    let mut elf_bytes = [0u8; 64];
+    elf_bytes[0..4].copy_from_slice(b"\x7fELF");
+    elf_bytes[4] = 2;
+    elf_bytes[5] = 1;
+    elf_bytes[18..20].copy_from_slice(&0x00b7u16.to_le_bytes()); // aarch64
+    let elf_path = dir.path().join("tool_aarch64.bin");
+    fs::write(&elf_path, elf_bytes).unwrap();
+
+    let mut fat_bytes = vec![0u8; 8 + 2 * 20];
+    fat_bytes[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+    fat_bytes[4..8].copy_from_slice(&2u32.to_be_bytes());
+    fat_bytes[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+    fat_bytes[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes());
+    let fat_path = dir.path().join("universal.macho");
+    fs::write(&fat_path, &fat_bytes).unwrap();
+
+    let mut pe_bytes = vec![0u8; 256];
+    pe_bytes[0..2].copy_from_slice(b"MZ");
+    pe_bytes[60..64].copy_from_slice(&128u32.to_le_bytes());
+    pe_bytes[128..132].copy_from_slice(b"PE\0\0");
+    pe_bytes[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe_bytes[148..150].copy_from_slice(&0x00f0u16.to_le_bytes());
+    pe_bytes[152..154].copy_from_slice(&0x020bu16.to_le_bytes());
+    let pe_path = dir.path().join("sample.exe");
+    fs::write(&pe_path, &pe_bytes).unwrap();
+
+    let info_json = Command::new(bin)
+        .args(["info", "--json"])
+        .arg(&tar_path)
+        .arg(&tar_misnamed)
+        .arg(&sqlite_path)
+        .arg(&elf_path)
+        .arg(&fat_path)
+        .arg(&pe_path)
+        .output()
+        .unwrap();
+    assert!(info_json.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&info_json.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 6);
+    for l in &lines {
+        assert!(parse_json(l).is_ok(), "invalid NDJSON line: {l}");
+    }
+    assert!(lines[0].contains("\"tar_entries\":3"));
+    assert!(lines[0].contains("\"tar_files\":1"));
+    assert!(lines[0].contains("\"tar_dirs\":1"));
+    assert!(lines[0].contains("\"tar_symlinks\":1"));
+    assert!(lines[0].contains("\"tar_payload_bytes\":11"));
+    assert!(lines[1].contains("\"misnamed\":true"));
+    assert!(lines[1].contains("\"detected_format\":\"tar\""));
+    assert!(lines[1].contains("\"tar_entries\":3"));
+    assert!(lines[2].contains("\"sqlite_page_size\":65536"));
+    assert!(lines[2].contains("\"sqlite_journal_mode\":\"wal\""));
+    assert!(lines[2].contains("\"sqlite_page_count\":12"));
+    assert!(lines[2].contains("\"sqlite_encoding\":\"UTF-8\""));
+    assert!(lines[2].contains("\"sqlite_schema_cookie\":5"));
+    assert!(lines[2].contains("\"sqlite_user_version\":9"));
+    assert!(lines[2].contains("\"sqlite_application_id\":287454020"));
+    assert!(lines[3].contains("\"exec_format\":\"ELF64\""));
+    assert!(lines[3].contains("\"exec_arch\":\"aarch64\""));
+    assert!(lines[3].contains("\"exec_endianness\":\"little\""));
+    assert!(lines[4].contains("\"exec_format\":\"Mach-O Universal Fat (2 slices)\""));
+    assert!(lines[4].contains("\"exec_arch\":\"x86_64, aarch64\""));
+    assert!(lines[5].contains("\"exec_format\":\"PE32+\""));
+    assert!(lines[5].contains("\"exec_arch\":\"x86_64\""));
+
+    // Human output smoke check across TAR, SQLite, and ELF.
+    let info_human = Command::new(bin)
+        .arg("info")
+        .arg(&tar_path)
+        .arg(&sqlite_path)
+        .arg(&elf_path)
+        .output()
+        .unwrap();
+    assert!(info_human.status.success());
+    let human = String::from_utf8(info_human.stdout).unwrap();
+    assert!(human.contains("tar:        3 entries (1 file, 1 dir, 1 symlink, 11 B payload)"));
+    assert!(human.contains("sqlite:     page_size=65536, journal=wal (v2/v2), pages=12, encoding=UTF-8, schema=5, user_version=9, app_id=0x11223344"));
+    assert!(human.contains("binary:     ELF64 (aarch64, little-endian)"));
+
+    // 4. All 4 shells expose `merge`, `--out`, and `--array-strategy`.
+    for (shell, expected) in [
+        ("bash", ["merge", "--out", "--array-strategy"]),
+        ("zsh", ["merge", "--out", "--array-strategy"]),
+        ("fish", ["merge", "-l out", "-l array-strategy"]),
+        ("powershell", ["merge", "--out", "--array-strategy"]),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}

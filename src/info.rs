@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use crate::data::Value;
 use crate::detect::Backends;
-use crate::format::{detect_format_from_prefix, format_from_path, sniff_magic, Family, Format};
+use crate::format::{
+    detect_format_from_prefix, format_from_path, sniff_magic, tar_header_checksum_valid, Family,
+    Format,
+};
 use crate::shrink::{probe_media, validate_shrink_pair};
 
 const INITIAL_HEADER_PROBE_BYTES: usize = 4096;
@@ -22,6 +25,8 @@ const MAX_ZIP_CD_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZIP_CD_ENTRIES: usize = 1_000_000;
 const MAX_MP4_TOP_LEVEL_BOXES: usize = 256;
 const MAX_MP4_MOOV_BYTES: u64 = 8 * 1024 * 1024;
+const TAR_BLOCK_SIZE: u64 = 512;
+const MAX_TAR_ENTRIES: u64 = 1_000_000;
 
 /// Structured metadata returned by `inspect_file` (`convto info` / `convto probe`).
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +75,23 @@ pub struct FileInfo {
     pub gzip_uncompressed_size_mod32: Option<u32>,
     pub font_format: Option<String>,
     pub font_tables: Option<u16>,
+    pub tar_entries: Option<u64>,
+    pub tar_files: Option<u64>,
+    pub tar_dirs: Option<u64>,
+    pub tar_symlinks: Option<u64>,
+    pub tar_payload_bytes: Option<u64>,
+    pub sqlite_page_size: Option<u32>,
+    pub sqlite_write_version: Option<u8>,
+    pub sqlite_read_version: Option<u8>,
+    pub sqlite_journal_mode: Option<String>,
+    pub sqlite_page_count: Option<u32>,
+    pub sqlite_encoding: Option<String>,
+    pub sqlite_schema_cookie: Option<u32>,
+    pub sqlite_user_version: Option<u32>,
+    pub sqlite_application_id: Option<u32>,
+    pub exec_format: Option<String>,
+    pub exec_arch: Option<String>,
+    pub exec_endianness: Option<String>,
     pub valid_targets: Vec<Format>,
     pub shrinkable: bool,
 }
@@ -164,6 +186,38 @@ pub struct Mp4Info {
 pub struct FontInfo {
     pub format: &'static str,
     pub table_count: u16,
+}
+
+/// TAR archive metadata extracted by walking 512-byte POSIX ustar / GNU tar headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarInfo {
+    pub entry_count: u64,
+    pub regular_files: u64,
+    pub directories: u64,
+    pub symlinks: u64,
+    pub total_payload_bytes: u64,
+}
+
+/// SQLite 3 database header metadata extracted from the 100-byte database header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteInfo {
+    pub page_size: u32,
+    pub write_version: u8,
+    pub read_version: u8,
+    pub journal_mode: &'static str,
+    pub page_count: u32,
+    pub text_encoding: &'static str,
+    pub schema_cookie: u32,
+    pub user_version: u32,
+    pub application_id: u32,
+}
+
+/// Native executable or shared library metadata extracted from ELF, Mach-O / Fat, or PE headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryExecInfo {
+    pub format: String,
+    pub arch: String,
+    pub endianness: &'static str,
 }
 
 /// Pure-Rust binary and text header dimension parser for PNG, JPEG (SOF0/SOF1/SOF2+),
@@ -2675,6 +2729,482 @@ pub fn probe_font_info(bytes: &[u8]) -> Option<FontInfo> {
     }
 }
 
+// ============================================================================
+// Pure-Rust TAR, SQLite 3, and Native Executable (ELF / Mach-O / PE) Probes
+// ============================================================================
+
+fn is_tar_zero_block(block: &[u8]) -> bool {
+    block.len() >= 512 && block[..512].iter().all(|&b| b == 0)
+}
+
+fn is_ustar_magic(block: &[u8]) -> bool {
+    block.len() >= 263 && (&block[257..263] == b"ustar\0" || &block[257..263] == b"ustar ")
+}
+
+fn parse_tar_size(field: &[u8]) -> Option<u64> {
+    if field.len() != 12 {
+        return None;
+    }
+    // GNU tar base-256 binary size encoding (MSB set on byte 0).
+    if (field[0] & 0x80) != 0 {
+        if (field[0] & 0x40) != 0 {
+            return None; // Negative base-256 size is invalid.
+        }
+        if (field[0] & 0x7f) != 0 || field[1] != 0 || field[2] != 0 || field[3] != 0 {
+            return None; // Exceeds u64.
+        }
+        return Some(u64::from_be_bytes([
+            field[4], field[5], field[6], field[7], field[8], field[9], field[10], field[11],
+        ]));
+    }
+    let nul_end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..nul_end]).ok()?.trim();
+    if s.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(s, 8).ok()
+}
+
+fn tar_padded_size(size: u64) -> Option<u64> {
+    let rem = size % TAR_BLOCK_SIZE;
+    if rem == 0 {
+        Some(size)
+    } else {
+        size.checked_add(TAR_BLOCK_SIZE - rem)
+    }
+}
+
+fn record_tar_header(block: &[u8], info: &mut TarInfo) -> Option<u64> {
+    let entry_size = parse_tar_size(&block[124..136])?;
+    let typeflag = block[156];
+    // Skip internal GNU/PAX metadata pseudo-headers from user-visible entry counts.
+    match typeflag {
+        b'L' | b'K' | b'x' | b'g' | b'X' => {}
+        b'5' => {
+            info.entry_count += 1;
+            info.directories += 1;
+        }
+        b'2' => {
+            info.entry_count += 1;
+            info.symlinks += 1;
+        }
+        b'0' | 0 | b'7' | b'S' => {
+            info.entry_count += 1;
+            info.regular_files += 1;
+            info.total_payload_bytes = info.total_payload_bytes.saturating_add(entry_size);
+        }
+        _ => {
+            info.entry_count += 1;
+            info.total_payload_bytes = info.total_payload_bytes.saturating_add(entry_size);
+        }
+    }
+    Some(entry_size)
+}
+
+/// Pure-Rust POSIX `ustar` / GNU TAR archive header walker over an in-memory byte slice.
+/// Returns `None` cleanly on non-TAR, corrupted, or empty buffers without panicking.
+pub fn probe_tar_info(bytes: &[u8]) -> Option<TarInfo> {
+    if bytes.len() < TAR_BLOCK_SIZE as usize {
+        return None;
+    }
+    if !is_ustar_magic(bytes) || !tar_header_checksum_valid(&bytes[..512]) {
+        return None;
+    }
+
+    let mut info = TarInfo {
+        entry_count: 0,
+        regular_files: 0,
+        directories: 0,
+        symlinks: 0,
+        total_payload_bytes: 0,
+    };
+    let mut pos = 0usize;
+    let max_headers = (MAX_TAR_ENTRIES * 2) as usize;
+    let mut saw_header = false;
+
+    for _ in 0..max_headers {
+        let Some(end_hdr) = pos.checked_add(TAR_BLOCK_SIZE as usize) else {
+            break;
+        };
+        if end_hdr > bytes.len() {
+            break;
+        }
+        let block = &bytes[pos..end_hdr];
+        if is_tar_zero_block(block) {
+            break;
+        }
+        if !tar_header_checksum_valid(block) {
+            break;
+        }
+        let Some(entry_size) = record_tar_header(block, &mut info) else {
+            break;
+        };
+        saw_header = true;
+        if info.entry_count >= MAX_TAR_ENTRIES {
+            break;
+        }
+        let Some(padded) = tar_padded_size(entry_size) else {
+            break;
+        };
+        let Ok(padded_usize) = usize::try_from(padded) else {
+            break;
+        };
+        let Some(next_pos) = end_hdr.checked_add(padded_usize) else {
+            break;
+        };
+        if next_pos <= pos || next_pos > bytes.len() {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if saw_header {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+fn probe_tar_file(
+    path: &Path,
+    size_bytes: u64,
+    prefix: &[u8],
+    allow_v7_without_ustar: bool,
+) -> Option<TarInfo> {
+    if size_bytes < TAR_BLOCK_SIZE || prefix.len() < TAR_BLOCK_SIZE as usize {
+        return None;
+    }
+    let first_valid = if is_ustar_magic(prefix) {
+        tar_header_checksum_valid(&prefix[..512])
+    } else if allow_v7_without_ustar {
+        !is_tar_zero_block(prefix) && tar_header_checksum_valid(&prefix[..512])
+    } else {
+        false
+    };
+    if !first_valid {
+        return None;
+    }
+    if size_bytes <= prefix.len() as u64 && is_ustar_magic(prefix) {
+        return probe_tar_info(prefix);
+    }
+
+    // Stream 512-byte headers by seeking over entry payloads without buffering file data.
+    let mut file = File::open(path).ok()?;
+    let mut block = [0u8; 512];
+    let mut pos = 0u64;
+    let mut info = TarInfo {
+        entry_count: 0,
+        regular_files: 0,
+        directories: 0,
+        symlinks: 0,
+        total_payload_bytes: 0,
+    };
+    let mut saw_header = false;
+    let max_headers = MAX_TAR_ENTRIES.saturating_mul(2);
+
+    for _ in 0..max_headers {
+        let Some(end_hdr) = pos.checked_add(TAR_BLOCK_SIZE) else {
+            break;
+        };
+        if end_hdr > size_bytes {
+            break;
+        }
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut got = 0usize;
+        while got < block.len() {
+            match file.read(&mut block[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return if saw_header { Some(info) } else { None },
+            }
+        }
+        if got < block.len() || is_tar_zero_block(&block) {
+            break;
+        }
+        if !tar_header_checksum_valid(&block) {
+            break;
+        }
+        let Some(entry_size) = record_tar_header(&block, &mut info) else {
+            break;
+        };
+        saw_header = true;
+        if info.entry_count >= MAX_TAR_ENTRIES {
+            break;
+        }
+        let Some(padded) = tar_padded_size(entry_size) else {
+            break;
+        };
+        let Some(next_pos) = end_hdr.checked_add(padded) else {
+            break;
+        };
+        if next_pos <= pos || next_pos > size_bytes {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if saw_header {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust SQLite 3 database header probe parsing the 100-byte header (`"SQLite format 3\0"`):
+/// page size (`1` mapped to `65536`), write/read format versions (`2` = WAL vs `1` = rollback),
+/// page count, text encoding, schema cookie, user version, and application ID.
+pub fn probe_sqlite_info(bytes: &[u8]) -> Option<SqliteInfo> {
+    if bytes.len() < 100 || &bytes[0..16] != b"SQLite format 3\0" {
+        return None;
+    }
+    let raw_page = u16::from_be_bytes([bytes[16], bytes[17]]);
+    let page_size: u32 = if raw_page == 1 {
+        65_536
+    } else if raw_page >= 512 && raw_page.is_power_of_two() {
+        raw_page as u32
+    } else {
+        return None;
+    };
+    let write_version = bytes[18];
+    let read_version = bytes[19];
+    if write_version == 0 || read_version == 0 {
+        return None;
+    }
+    let journal_mode = if write_version == 2 || read_version == 2 {
+        "wal"
+    } else {
+        "rollback"
+    };
+    let page_count = u32::from_be_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let schema_cookie = u32::from_be_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+    let text_encoding = match u32::from_be_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]) {
+        1 => "UTF-8",
+        2 => "UTF-16le",
+        3 => "UTF-16be",
+        _ => "unknown",
+    };
+    let user_version = u32::from_be_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]);
+    let application_id = u32::from_be_bytes([bytes[68], bytes[69], bytes[70], bytes[71]]);
+
+    Some(SqliteInfo {
+        page_size,
+        write_version,
+        read_version,
+        journal_mode,
+        page_count,
+        text_encoding,
+        schema_cookie,
+        user_version,
+        application_id,
+    })
+}
+
+fn macho_cputype_info(cputype: u32) -> Option<(&'static str, &'static str)> {
+    match cputype {
+        0x0100_0007 => Some(("x86_64", "little")),
+        0x0000_0007 => Some(("x86", "little")),
+        0x0100_000c => Some(("aarch64", "little")),
+        0x0200_000c => Some(("arm64_32", "little")),
+        0x0000_000c => Some(("arm", "little")),
+        0x0100_0012 => Some(("ppc64", "big")),
+        0x0000_0012 => Some(("ppc", "big")),
+        _ => None,
+    }
+}
+
+/// Pure-Rust native executable and shared-library probe identifying ELF32/ELF64,
+/// Mach-O 32/64-bit, Mach-O Universal Fat (disambiguated from Java `.class`),
+/// and PE32/PE32+ (`MZ` + `PE\0\0`) containers with architecture and endianness.
+pub fn probe_binary_exec_info(bytes: &[u8]) -> Option<BinaryExecInfo> {
+    if bytes.len() < 4 {
+        return None;
+    }
+
+    // 1. ELF (`\x7fELF`)
+    if &bytes[0..4] == b"\x7fELF" {
+        if bytes.len() < 20 {
+            return None;
+        }
+        let format = match bytes[4] {
+            1 => "ELF32",
+            2 => "ELF64",
+            _ => return None,
+        };
+        let (endianness, e_machine) = match bytes[5] {
+            1 => ("little", u16::from_le_bytes([bytes[18], bytes[19]])),
+            2 => ("big", u16::from_be_bytes([bytes[18], bytes[19]])),
+            _ => return None,
+        };
+        let arch = match e_machine {
+            0x0003 => "x86".to_string(),
+            0x0008 => "mips".to_string(),
+            0x0014 => "ppc".to_string(),
+            0x0015 => "ppc64".to_string(),
+            0x0016 => "s390x".to_string(),
+            0x0028 => "arm".to_string(),
+            0x003e => "x86_64".to_string(),
+            0x00b7 => "aarch64".to_string(),
+            0x00f3 => {
+                if bytes[4] == 2 {
+                    "riscv64".to_string()
+                } else {
+                    "riscv32".to_string()
+                }
+            }
+            0x0102 => {
+                if bytes[4] == 2 {
+                    "loongarch64".to_string()
+                } else {
+                    "loongarch32".to_string()
+                }
+            }
+            other => format!("unknown(0x{other:04x})"),
+        };
+        return Some(BinaryExecInfo {
+            format: format.to_string(),
+            arch,
+            endianness,
+        });
+    }
+
+    // 2. Mach-O single-architecture and Universal Fat headers
+    match &bytes[0..4] {
+        [0xfe, 0xed, 0xfa, 0xce] | [0xce, 0xfa, 0xed, 0xfe] => {
+            if bytes.len() < 12 {
+                return None;
+            }
+            let big = bytes[0] == 0xfe;
+            let cputype = if big {
+                u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+            } else {
+                u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+            };
+            let arch = macho_cputype_info(cputype)
+                .map(|(a, _)| a.to_string())
+                .unwrap_or_else(|| format!("unknown(0x{cputype:08x})"));
+            return Some(BinaryExecInfo {
+                format: "Mach-O 32-bit".to_string(),
+                arch,
+                endianness: if big { "big" } else { "little" },
+            });
+        }
+        [0xfe, 0xed, 0xfa, 0xcf] | [0xcf, 0xfa, 0xed, 0xfe] => {
+            if bytes.len() < 12 {
+                return None;
+            }
+            let big = bytes[0] == 0xfe;
+            let cputype = if big {
+                u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+            } else {
+                u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+            };
+            let arch = macho_cputype_info(cputype)
+                .map(|(a, _)| a.to_string())
+                .unwrap_or_else(|| format!("unknown(0x{cputype:08x})"));
+            return Some(BinaryExecInfo {
+                format: "Mach-O 64-bit".to_string(),
+                arch,
+                endianness: if big { "big" } else { "little" },
+            });
+        }
+        [0xca, 0xfe, 0xba, 0xbe] | [0xca, 0xfe, 0xba, 0xbf] => {
+            // Strictly disambiguate Mach-O Universal Fat from Java `.class` files (whose
+            // major version in bytes 6..8 is >= 45) by capping slice count and validating
+            // every fat_arch cputype.
+            if bytes.len() < 8 {
+                return None;
+            }
+            let is_fat64 = bytes[3] == 0xbf;
+            let entry_size = if is_fat64 { 32usize } else { 20usize };
+            let nfat = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            if nfat == 0 || nfat > 32 {
+                return None;
+            }
+            let needed = 8usize.checked_add(nfat.checked_mul(entry_size)?)?;
+            if bytes.len() < needed {
+                return None;
+            }
+            let mut arches: Vec<&'static str> = Vec::with_capacity(nfat);
+            let mut saw_little = false;
+            let mut saw_big = false;
+            for i in 0..nfat {
+                let off = 8 + i * entry_size;
+                let cputype = u32::from_be_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]);
+                let (arch_name, slice_endian) = macho_cputype_info(cputype)?;
+                if !arches.contains(&arch_name) {
+                    arches.push(arch_name);
+                }
+                if slice_endian == "little" {
+                    saw_little = true;
+                } else {
+                    saw_big = true;
+                }
+            }
+            let endianness = match (saw_little, saw_big) {
+                (true, false) => "little",
+                (false, true) => "big",
+                _ => "mixed",
+            };
+            let noun = if nfat == 1 { "slice" } else { "slices" };
+            return Some(BinaryExecInfo {
+                format: format!("Mach-O Universal Fat ({nfat} {noun})"),
+                arch: arches.join(", "),
+                endianness,
+            });
+        }
+        _ => {}
+    }
+
+    // 3. PE / COFF (`MZ` DOS header + `e_lfanew` -> `PE\0\0`)
+    if &bytes[0..2] == b"MZ" && bytes.len() >= 64 {
+        let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+        let coff_end = pe_off.checked_add(24)?;
+        if pe_off < 4 || coff_end > bytes.len() {
+            return None;
+        }
+        if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+            return None;
+        }
+        let machine = u16::from_le_bytes([bytes[pe_off + 4], bytes[pe_off + 5]]);
+        let arch = match machine {
+            0x8664 => "x86_64".to_string(),
+            0x014c => "x86".to_string(),
+            0xaa64 => "aarch64".to_string(),
+            0x01c0 | 0x01c4 => "arm".to_string(),
+            0x5032 => "riscv32".to_string(),
+            0x5064 => "riscv64".to_string(),
+            0x6264 => "loongarch64".to_string(),
+            other => format!("unknown(0x{other:04x})"),
+        };
+        let opt_size = u16::from_le_bytes([bytes[pe_off + 20], bytes[pe_off + 21]]) as usize;
+        let format = if opt_size >= 2 && pe_off + 26 <= bytes.len() {
+            match u16::from_le_bytes([bytes[pe_off + 24], bytes[pe_off + 25]]) {
+                0x020b => "PE32+",
+                0x010b => "PE32",
+                0x0107 => "PE ROM",
+                _ => "PE",
+            }
+        } else {
+            "PE"
+        };
+        return Some(BinaryExecInfo {
+            format: format.to_string(),
+            arch,
+            endianness: "little",
+        });
+    }
+
+    None
+}
+
 /// Return true when a file's extension format disagrees with its binary magic bytes,
 /// while treating legitimate container overlaps (ZIP-based Office/EPUB documents,
 /// Ogg/Opus, MP4/M4A/MOV/3GP, and MKV/WebM/MKA) as matching.
@@ -2823,10 +3353,20 @@ fn needs_extended_probe(detected_format: Option<Format>, initial: &[u8], size_by
         Some(Format::Pdf) => size_bytes <= MAX_HEADER_PROBE_BYTES as u64,
         Some(Format::Jsonl) => size_bytes > MAX_JSONL_STREAM_SCAN_BYTES,
         Some(_) => false,
-        None => matches!(
-            initial.first(),
-            Some(b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xef | b'P')
-        ),
+        None => {
+            if initial.len() >= 64 && &initial[0..2] == b"MZ" {
+                let pe_off =
+                    u32::from_le_bytes([initial[60], initial[61], initial[62], initial[63]])
+                        as usize;
+                if pe_off >= initial.len() && pe_off + 26 <= MAX_HEADER_PROBE_BYTES {
+                    return true;
+                }
+            }
+            matches!(
+                initial.first(),
+                Some(b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xef | b'P')
+            )
+        }
     }
 }
 
@@ -3109,6 +3649,78 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         (None, None)
     };
 
+    let (tar_entries, tar_files, tar_dirs, tar_symlinks, tar_payload_bytes) = if detected_format
+        == Some(Format::Tar)
+        || sniffed_format == Some(Format::Tar)
+        || (prefix.len() >= 512 && is_ustar_magic(prefix))
+    {
+        match probe_tar_file(
+            path,
+            size_bytes,
+            prefix,
+            detected_format == Some(Format::Tar),
+        ) {
+            Some(t) => (
+                Some(t.entry_count),
+                Some(t.regular_files),
+                Some(t.directories),
+                Some(t.symlinks),
+                Some(t.total_payload_bytes),
+            ),
+            None => (None, None, None, None, None),
+        }
+    } else {
+        (None, None, None, None, None)
+    };
+
+    let (
+        sqlite_page_size,
+        sqlite_write_version,
+        sqlite_read_version,
+        sqlite_journal_mode,
+        sqlite_page_count,
+        sqlite_encoding,
+        sqlite_schema_cookie,
+        sqlite_user_version,
+        sqlite_application_id,
+    ) = if prefix.len() >= 100 && &prefix[0..16] == b"SQLite format 3\0" {
+        match probe_sqlite_info(prefix) {
+            Some(s) => {
+                let page_count = if s.page_count > 0 {
+                    s.page_count
+                } else if size_bytes >= s.page_size as u64 && size_bytes % (s.page_size as u64) == 0
+                {
+                    (size_bytes / s.page_size as u64).min(u32::MAX as u64) as u32
+                } else {
+                    0
+                };
+                (
+                    Some(s.page_size),
+                    Some(s.write_version),
+                    Some(s.read_version),
+                    Some(s.journal_mode.to_string()),
+                    Some(page_count),
+                    Some(s.text_encoding.to_string()),
+                    Some(s.schema_cookie),
+                    Some(s.user_version),
+                    Some(s.application_id),
+                )
+            }
+            None => (None, None, None, None, None, None, None, None, None),
+        }
+    } else {
+        (None, None, None, None, None, None, None, None, None)
+    };
+
+    let (exec_format, exec_arch, exec_endianness) = if sniffed_format.is_none() {
+        match probe_binary_exec_info(prefix) {
+            Some(e) => (Some(e.format), Some(e.arch), Some(e.endianness.to_string())),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+
     let valid_targets = match detected_format {
         Some(fmt) => fmt
             .valid_targets()
@@ -3175,6 +3787,23 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         gzip_uncompressed_size_mod32,
         font_format,
         font_tables,
+        tar_entries,
+        tar_files,
+        tar_dirs,
+        tar_symlinks,
+        tar_payload_bytes,
+        sqlite_page_size,
+        sqlite_write_version,
+        sqlite_read_version,
+        sqlite_journal_mode,
+        sqlite_page_count,
+        sqlite_encoding,
+        sqlite_schema_cookie,
+        sqlite_user_version,
+        sqlite_application_id,
+        exec_format,
+        exec_arch,
+        exec_endianness,
         valid_targets,
         shrinkable,
     })
@@ -4559,5 +5188,242 @@ mod tests {
         assert_eq!(probe_env_info(b"=bad\n"), None);
         assert_eq!(probe_xml_info(&[0xff, 0xfe]), None);
         assert_eq!(probe_xml_info(b"<a><b></a></b>"), None);
+    }
+
+    fn make_tar_header(name: &str, size: u64, typeflag: u8, gnu_base256: bool) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(99);
+        h[..nlen].copy_from_slice(&nb[..nlen]);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        if gnu_base256 {
+            h[124] = 0x80;
+            h[128..136].copy_from_slice(&size.to_be_bytes());
+        } else {
+            let s = format!("{size:011o}\0");
+            h[124..136].copy_from_slice(s.as_bytes());
+        }
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].copy_from_slice(b"        ");
+        h[156] = typeflag;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        let chk = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(chk.as_bytes());
+        h
+    }
+
+    fn make_sqlite_header(
+        raw_page: u16,
+        versions: (u8, u8),
+        page_count: u32,
+        encoding: u32,
+        schema_cookie: u32,
+        user_version: u32,
+        app_id: u32,
+    ) -> [u8; 100] {
+        let mut h = [0u8; 100];
+        h[0..16].copy_from_slice(b"SQLite format 3\0");
+        h[16..18].copy_from_slice(&raw_page.to_be_bytes());
+        h[18] = versions.0;
+        h[19] = versions.1;
+        h[28..32].copy_from_slice(&page_count.to_be_bytes());
+        h[40..44].copy_from_slice(&schema_cookie.to_be_bytes());
+        h[56..60].copy_from_slice(&encoding.to_be_bytes());
+        h[60..64].copy_from_slice(&user_version.to_be_bytes());
+        h[68..72].copy_from_slice(&app_id.to_be_bytes());
+        h
+    }
+
+    #[test]
+    fn probes_tar_streaming_ustar_gnu_truncated_and_misnamed() {
+        let dir = TempDir::new("tar_probe");
+        let mut tar = Vec::new();
+        // 1. PAX metadata header (should not count as user entry)
+        tar.extend_from_slice(&make_tar_header("PaxHeader", 12, b'x', false));
+        let mut pax_blk = [0u8; 512];
+        pax_blk[..12].copy_from_slice(b"12 a=b\n     ");
+        tar.extend_from_slice(&pax_blk);
+        // 2. Directory entry
+        tar.extend_from_slice(&make_tar_header("src/", 0, b'5', false));
+        // 3. Large regular file > 4 KiB to exercise seek-over-payload streaming
+        let payload_len = 5000u64;
+        tar.extend_from_slice(&make_tar_header("src/main.rs", payload_len, b'0', false));
+        tar.resize(tar.len() + 5120, b'A');
+        // 4. Symlink entry
+        tar.extend_from_slice(&make_tar_header("latest", 0, b'2', false));
+        // 5. GNU base-256 regular file
+        tar.extend_from_slice(&make_tar_header("data.bin", 300, b'0', true));
+        tar.resize(tar.len() + 512, b'B');
+        // 6. Standard two 512-byte EOF zero blocks
+        tar.resize(tar.len() + 1024, 0);
+
+        let tar_path = dir.path.join("bundle.tar");
+        fs::write(&tar_path, &tar).unwrap();
+        let info = inspect_file(&tar_path, &Backends::default()).unwrap();
+        assert_eq!(info.detected_format, Some(Format::Tar));
+        assert!(!info.misnamed);
+        assert_eq!(info.tar_entries, Some(4));
+        assert_eq!(info.tar_files, Some(2));
+        assert_eq!(info.tar_dirs, Some(1));
+        assert_eq!(info.tar_symlinks, Some(1));
+        assert_eq!(info.tar_payload_bytes, Some(5300));
+
+        // Misnamed TAR saved as `.jpg` flags misnamed and still probes TAR headers.
+        let misnamed = dir.path.join("disguised.jpg");
+        fs::write(&misnamed, &tar).unwrap();
+        let mis_info = inspect_file(&misnamed, &Backends::default()).unwrap();
+        assert_eq!(mis_info.detected_format, Some(Format::Tar));
+        assert!(mis_info.misnamed);
+        assert_eq!(mis_info.tar_entries, Some(4));
+
+        // Truncated TAR after first header stops cleanly without panicking.
+        let truncated = &tar[..1024];
+        assert!(probe_tar_info(truncated).is_some());
+        assert_eq!(probe_tar_info(&[0u8; 1024]), None);
+    }
+
+    #[test]
+    fn probes_sqlite3_headers_wal_65536_pages_and_encodings() {
+        let dir = TempDir::new("sqlite_probe");
+
+        // 1 -> 65536 page size, WAL (2/2), UTF-8, user_version=9, app_id=0x434f4e56
+        let wal_hdr = make_sqlite_header(1, (2, 2), 18, 1, 7, 9, 0x434f_4e56);
+        let wal = probe_sqlite_info(&wal_hdr).unwrap();
+        assert_eq!(wal.page_size, 65_536);
+        assert_eq!(wal.write_version, 2);
+        assert_eq!(wal.read_version, 2);
+        assert_eq!(wal.journal_mode, "wal");
+        assert_eq!(wal.page_count, 18);
+        assert_eq!(wal.text_encoding, "UTF-8");
+        assert_eq!(wal.schema_cookie, 7);
+        assert_eq!(wal.user_version, 9);
+        assert_eq!(wal.application_id, 0x434f_4e56);
+
+        // Rollback journal (1/1), UTF-16le, header page_count=0 falls back to file_size / page_size.
+        let mut db_bytes = vec![0u8; 4096 * 3];
+        db_bytes[..100].copy_from_slice(&make_sqlite_header(4096, (1, 1), 0, 2, 3, 1, 0));
+        let db_path = dir.path.join("app.sqlite3");
+        fs::write(&db_path, &db_bytes).unwrap();
+        let info = inspect_file(&db_path, &Backends::default()).unwrap();
+        assert_eq!(info.sqlite_page_size, Some(4096));
+        assert_eq!(info.sqlite_journal_mode.as_deref(), Some("rollback"));
+        assert_eq!(info.sqlite_page_count, Some(3));
+        assert_eq!(info.sqlite_encoding.as_deref(), Some("UTF-16le"));
+        assert_eq!(info.sqlite_schema_cookie, Some(3));
+        assert_eq!(info.sqlite_user_version, Some(1));
+
+        // UTF-16be and invalid page size rejection.
+        let be_hdr = make_sqlite_header(8192, (1, 1), 5, 3, 0, 0, 0);
+        assert_eq!(
+            probe_sqlite_info(&be_hdr).unwrap().text_encoding,
+            "UTF-16be"
+        );
+        let bad_page = make_sqlite_header(300, (1, 1), 1, 1, 0, 0, 0);
+        assert_eq!(probe_sqlite_info(&bad_page), None);
+    }
+
+    #[test]
+    fn probes_elf_macho_fat_and_pe_native_executables() {
+        let dir = TempDir::new("exec_probe");
+
+        // ELF64 LE x86_64 and ELF64 LE riscv64 and ELF32 BE ppc
+        let mut elf64 = [0u8; 64];
+        elf64[0..4].copy_from_slice(b"\x7fELF");
+        elf64[4] = 2; // 64-bit
+        elf64[5] = 1; // little-endian
+        elf64[18..20].copy_from_slice(&0x003eu16.to_le_bytes());
+        assert_eq!(
+            probe_binary_exec_info(&elf64),
+            Some(BinaryExecInfo {
+                format: "ELF64".to_string(),
+                arch: "x86_64".to_string(),
+                endianness: "little",
+            })
+        );
+        elf64[18..20].copy_from_slice(&0x00f3u16.to_le_bytes());
+        assert_eq!(probe_binary_exec_info(&elf64).unwrap().arch, "riscv64");
+
+        let mut elf32_be = [0u8; 32];
+        elf32_be[0..4].copy_from_slice(b"\x7fELF");
+        elf32_be[4] = 1;
+        elf32_be[5] = 2;
+        elf32_be[18..20].copy_from_slice(&0x0014u16.to_be_bytes());
+        assert_eq!(
+            probe_binary_exec_info(&elf32_be),
+            Some(BinaryExecInfo {
+                format: "ELF32".to_string(),
+                arch: "ppc".to_string(),
+                endianness: "big",
+            })
+        );
+
+        // Mach-O 64-bit LE aarch64
+        let mut macho64 = [0u8; 32];
+        macho64[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        macho64[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        assert_eq!(
+            probe_binary_exec_info(&macho64),
+            Some(BinaryExecInfo {
+                format: "Mach-O 64-bit".to_string(),
+                arch: "aarch64".to_string(),
+                endianness: "little",
+            })
+        );
+
+        // Mach-O Universal Fat (2 slices: x86_64 + aarch64)
+        let mut fat = vec![0u8; 8 + 2 * 20];
+        fat[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        fat[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes());
+        assert_eq!(
+            probe_binary_exec_info(&fat),
+            Some(BinaryExecInfo {
+                format: "Mach-O Universal Fat (2 slices)".to_string(),
+                arch: "x86_64, aarch64".to_string(),
+                endianness: "little",
+            })
+        );
+
+        // Java `.class` file (0xCAFEBABE + minor=0, major=61) MUST NOT match Mach-O Fat!
+        let mut java_class = vec![0u8; 64];
+        java_class[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        java_class[4..8].copy_from_slice(&61u32.to_be_bytes());
+        assert_eq!(probe_binary_exec_info(&java_class), None);
+
+        // PE32+ x86_64 and PE32 x86, plus extended-offset (> 4 KiB) PE stub via inspect_file
+        let mut pe64 = vec![0u8; 256];
+        pe64[0..2].copy_from_slice(b"MZ");
+        pe64[60..64].copy_from_slice(&128u32.to_le_bytes());
+        pe64[128..132].copy_from_slice(b"PE\0\0");
+        pe64[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe64[148..150].copy_from_slice(&0x00f0u16.to_le_bytes());
+        pe64[152..154].copy_from_slice(&0x020bu16.to_le_bytes());
+        assert_eq!(
+            probe_binary_exec_info(&pe64),
+            Some(BinaryExecInfo {
+                format: "PE32+".to_string(),
+                arch: "x86_64".to_string(),
+                endianness: "little",
+            })
+        );
+
+        let mut pe32_far = vec![0u8; 5000];
+        pe32_far[0..2].copy_from_slice(b"MZ");
+        pe32_far[60..64].copy_from_slice(&4500u32.to_le_bytes());
+        pe32_far[4500..4504].copy_from_slice(b"PE\0\0");
+        pe32_far[4504..4506].copy_from_slice(&0x014cu16.to_le_bytes());
+        pe32_far[4520..4522].copy_from_slice(&0x00e0u16.to_le_bytes());
+        pe32_far[4524..4526].copy_from_slice(&0x010bu16.to_le_bytes());
+        let pe_path = dir.path.join("app.exe");
+        fs::write(&pe_path, &pe32_far).unwrap();
+        let pe_info = inspect_file(&pe_path, &Backends::default()).unwrap();
+        assert_eq!(pe_info.exec_format.as_deref(), Some("PE32"));
+        assert_eq!(pe_info.exec_arch.as_deref(), Some("x86"));
+        assert_eq!(pe_info.exec_endianness.as_deref(), Some("little"));
     }
 }

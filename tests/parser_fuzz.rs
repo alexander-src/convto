@@ -7,10 +7,11 @@ use convto::data::{
 use convto::diff::diff_values;
 use convto::format::{sniff_magic, Format};
 use convto::info::{
-    probe_audio_header, probe_env_info, probe_font_info, probe_gzip_info, probe_image_dimensions,
-    probe_ini_info, probe_jpeg_exif, probe_jsonl_info, probe_mp4_info, probe_pdf_info,
-    probe_xml_info, probe_zip_info,
+    probe_audio_header, probe_binary_exec_info, probe_env_info, probe_font_info, probe_gzip_info,
+    probe_image_dimensions, probe_ini_info, probe_jpeg_exif, probe_jsonl_info, probe_mp4_info,
+    probe_pdf_info, probe_sqlite_info, probe_tar_info, probe_xml_info, probe_zip_info,
 };
+use convto::merge::{merge_values, ArrayMergeStrategy};
 use convto::query::{eval_query, parse_query_path};
 
 struct Xorshift64(u64);
@@ -292,6 +293,40 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         b"OTTO\x00\x08\x00\x80\x00\x03\x00\x00".to_vec(),
         b"wOFF\x00\x01\x00\x00\x00\x00\x00\x2c\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
         b"wOF2\x00\x01\x00\x00\x00\x00\x00\x30\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+        // SQLite 3 header (100 bytes), ELF64, Mach-O 64-bit, Mach-O Fat, PE32+, and ustar TAR header.
+        {
+            let mut s = vec![0u8; 100];
+            s[..16].copy_from_slice(b"SQLite format 3\0");
+            s[16..18].copy_from_slice(&1u16.to_be_bytes());
+            s[18] = 2;
+            s[19] = 2;
+            s[56..60].copy_from_slice(&1u32.to_be_bytes());
+            s
+        },
+        b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00".to_vec(),
+        b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00".to_vec(),
+        b"\xca\xfe\xba\xbe\x00\x00\x00\x01\x01\x00\x00\x07\x00\x00\x00\x03\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x00\x0c".to_vec(),
+        {
+            let mut pe = vec![0u8; 160];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[60..64].copy_from_slice(&128u32.to_le_bytes());
+            pe[128..132].copy_from_slice(b"PE\0\0");
+            pe[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+            pe[148..150].copy_from_slice(&0x00f0u16.to_le_bytes());
+            pe[152..154].copy_from_slice(&0x020bu16.to_le_bytes());
+            pe
+        },
+        {
+            let mut tar = vec![0u8; 1024];
+            tar[0..5].copy_from_slice(b"a.txt");
+            tar[124..136].copy_from_slice(b"00000000000\0");
+            tar[148..156].copy_from_slice(b"        ");
+            tar[156] = b'0';
+            tar[257..263].copy_from_slice(b"ustar\0");
+            let sum: u32 = tar[..512].iter().map(|&b| b as u32).sum();
+            tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar
+        },
     ];
 
     // 1. 2,000 pure random byte buffers of lengths 0..=128.
@@ -307,9 +342,12 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_env_info(&buf);
         let _ = probe_xml_info(&buf);
         let _ = probe_zip_info(&buf);
+        let _ = probe_tar_info(&buf);
         let _ = probe_gzip_info(&buf);
         let _ = probe_mp4_info(&buf);
         let _ = probe_font_info(&buf);
+        let _ = probe_sqlite_info(&buf);
+        let _ = probe_binary_exec_info(&buf);
     }
 
     // 2. 2,000 mutated / truncated / extended variants of real binary headers.
@@ -349,9 +387,12 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_env_info(&buf);
         let _ = probe_xml_info(&buf);
         let _ = probe_zip_info(&buf);
+        let _ = probe_tar_info(&buf);
         let _ = probe_gzip_info(&buf);
         let _ = probe_mp4_info(&buf);
         let _ = probe_font_info(&buf);
+        let _ = probe_sqlite_info(&buf);
+        let _ = probe_binary_exec_info(&buf);
     }
 }
 
@@ -685,5 +726,16 @@ fn fuzz_structured_roundtrip_invariants() {
         let decoded = parse_xml(&encoded)
             .unwrap_or_else(|e| panic!("XML roundtrip parse failed: {e}\n{encoded}"));
         assert_eq!(decoded, doc, "XML roundtrip mismatch:\n{encoded}");
+    }
+
+    // 8. Merge invariants over 100 random trees: idempotence for Replace and Unique strategies.
+    for _ in 0..100 {
+        let a = gen_value(&mut rng, 0, true);
+        let b = gen_value(&mut rng, 0, true);
+        let aa_rep = merge_values(a.clone(), a.clone(), ArrayMergeStrategy::Replace);
+        assert!(diff_values(&a, &aa_rep, None).equal);
+        let ab_uniq = merge_values(a.clone(), b.clone(), ArrayMergeStrategy::Unique);
+        let ab_uniq_again = merge_values(ab_uniq.clone(), b, ArrayMergeStrategy::Unique);
+        assert!(diff_values(&ab_uniq, &ab_uniq_again, None).equal);
     }
 }

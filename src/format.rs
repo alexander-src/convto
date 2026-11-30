@@ -567,7 +567,40 @@ pub fn sniff_magic(bytes: &[u8]) -> Option<Format> {
     if bytes.len() >= 6 && &bytes[0..6] == b"\xfd7zXZ\x00" {
         return Some(Format::TarXz);
     }
+    if bytes.len() >= 512
+        && (&bytes[257..263] == b"ustar\0" || &bytes[257..263] == b"ustar ")
+        && tar_header_checksum_valid(&bytes[..512])
+    {
+        return Some(Format::Tar);
+    }
     None
+}
+
+/// Validate the 512-byte POSIX/GNU TAR header octal checksum (offset 148..156).
+pub(crate) fn tar_header_checksum_valid(block: &[u8]) -> bool {
+    if block.len() < 512 {
+        return false;
+    }
+    let field = &block[148..156];
+    let nul_end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let Ok(s) = std::str::from_utf8(&field[..nul_end]) else {
+        return false;
+    };
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let Ok(expected) = u32::from_str_radix(s, 8) else {
+        return false;
+    };
+    let mut unsigned_sum: u32 = 0;
+    let mut signed_sum: i32 = 0;
+    for (idx, &b) in block[..512].iter().enumerate() {
+        let v = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += v as u32;
+        signed_sum += (v as i8) as i32;
+    }
+    unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u32 == expected)
 }
 
 /// Detect the file's real format using an already-read leading byte prefix
@@ -603,7 +636,7 @@ pub fn detect_format_from_prefix(path: &Path, prefix: &[u8]) -> Option<Format> {
 /// falling back to the filename extension.
 pub fn detect_format(path: &Path) -> Option<Format> {
     if let Ok(mut f) = File::open(path) {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 512];
         let mut n = 0;
         while n < buf.len() {
             match f.read(&mut buf[n..]) {

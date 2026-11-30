@@ -90,6 +90,24 @@ pub fn convert_data(input: &str, from: Format, to: Format) -> Result<String, Str
     convert_data_with_options(input, from, to, &DataFormatOptions::default())
 }
 
+/// Emit a parsed `Value` in any `Family::Data` format while applying `--compact`, `--sort-keys`,
+/// and `--indent`.
+pub fn emit_data_with_options(
+    val: &Value,
+    to: Format,
+    opts: &DataFormatOptions,
+) -> Result<String, String> {
+    let mut out = OutBuf::in_memory();
+    if opts.sort_keys {
+        let mut sorted = val.clone();
+        sort_value_keys(&mut sorted);
+        write_value_for_format(&sorted, to, opts, &mut out)?;
+    } else {
+        write_value_for_format(val, to, opts, &mut out)?;
+    }
+    Ok(out.into_string())
+}
+
 /// Convert structured data in memory while applying `--compact`, `--sort-keys`, and `--indent`.
 pub fn convert_data_with_options(
     input: &str,
