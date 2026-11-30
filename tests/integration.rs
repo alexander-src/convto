@@ -326,24 +326,30 @@ fn live_pdf_and_archive_conversions() {
             .unwrap();
         assert!(st.success());
 
-        let Outcome::Converted {
-            outputs: zip_outs, ..
-        } = convert_file(&tgz, Format::Zip, &backends, &opts).unwrap()
-        else {
-            panic!("expected tar.gz -> zip");
-        };
-        assert!(zip_outs[0].ends_with("bundle.zip"));
-        assert!(fs::metadata(&zip_outs[0]).unwrap().len() > 20);
-
-        if backends.zstd.is_some() {
+        if backends.zip.is_some() || backends.bsdtar.is_some() || backends.seven_z.is_some() {
             let Outcome::Converted {
-                outputs: zst_outs, ..
-            } = convert_file(&zip_outs[0], Format::TarZst, &backends, &opts).unwrap()
+                outputs: zip_outs, ..
+            } = convert_file(&tgz, Format::Zip, &backends, &opts).unwrap()
             else {
-                panic!("expected zip -> tar.zst");
+                panic!("expected tar.gz -> zip");
             };
-            assert!(zst_outs[0].ends_with("bundle.tar.zst"));
-            assert_eq!(detect_format(&zst_outs[0]), Some(Format::TarZst));
+            assert!(zip_outs[0].ends_with("bundle.zip"));
+            assert!(fs::metadata(&zip_outs[0]).unwrap().len() > 20);
+
+            if backends.zstd.is_some()
+                && (backends.bsdtar.is_some()
+                    || backends.unzip.is_some()
+                    || backends.seven_z.is_some())
+            {
+                let Outcome::Converted {
+                    outputs: zst_outs, ..
+                } = convert_file(&zip_outs[0], Format::TarZst, &backends, &opts).unwrap()
+                else {
+                    panic!("expected zip -> tar.zst");
+                };
+                assert!(zst_outs[0].ends_with("bundle.tar.zst"));
+                assert_eq!(detect_format(&zst_outs[0]), Some(Format::TarZst));
+            }
         }
     }
 }

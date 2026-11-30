@@ -62,6 +62,41 @@ jobs:
           ./target/release/convto doctor
           ./target/release/convto formats
 
+  verify-windows:
+    name: Build, lint, and test (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Check Python GUI syntax and tests
+        shell: bash
+        run: |
+          python -m py_compile src/gui.py tests/test_gui.py
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Run clippy with warnings as errors
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run unit, integration, and doc tests
+        run: |
+          cargo test --all-targets --locked
+          cargo test --doc --locked
+
+      - name: Build release binary and run smoke check
+        shell: bash
+        run: |
+          cargo build --release --locked
+          ./target/release/convto.exe --version
+          ./target/release/convto.exe doctor
+          ./target/release/convto.exe formats
+
   msrv:
     name: Verify MSRV (Rust 1.80.0)
     runs-on: ubuntu-latest

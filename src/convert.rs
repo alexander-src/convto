@@ -1703,7 +1703,11 @@ mod tests {
             &safe[..1],
         );
         let dash_args: Vec<&str> = dash_dest.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(dash_args, vec!["-rq", "./-out.zip", "./normal.txt"]);
+        let expected_dash_dest = Path::new(".").join("-out.zip");
+        assert_eq!(
+            dash_args,
+            vec!["-rq", expected_dash_dest.to_str().unwrap(), "./normal.txt"]
+        );
     }
 
     #[test]
