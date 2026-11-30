@@ -54,6 +54,7 @@ pub mod manpage;
 pub mod merge;
 pub mod patch;
 pub mod query;
+pub mod redact;
 pub mod schema;
 pub mod shrink;
 pub mod stats;

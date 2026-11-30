@@ -26,6 +26,9 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .B convto patch
 [\fB\-\-check\fR|\fB\-i\fR|\fB\-\-in\-place\fR|\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIDOC\fR|\fB\-\fR \fIPATCH\fR
 .br
+.B convto redact
+[\fB\-\-default\-secrets\fR|\fB\-\-presets\fR] [\fB\-\-keys\fR \fILIST\fR] [\fB\-\-key\-contains\fR \fILIST\fR] [\fB\-\-paths\fR \fILIST\fR] [\fB\-\-replacement\fR \fISTR\fR] [\fB\-\-keep\-prefix\fR \fIN\fR] [\fB\-\-report\fR] [\fB\-\-fail\-if\-found\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-t\fR|\fB\-\-to\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-output\fR \fIPATH\fR] [\fB\-\-pretty\fR|\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
+.br
 .B convto flatten
 [\fB\-\-delimiter\fR \fISTR\fR] [\fB\-\-preserve\-empty\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
 .br
@@ -126,6 +129,18 @@ stdout, atomically to \fB\-o\fR/\fB\-\-out\fR, atomically replaces \fIDOC\fR
 with \fB\-i\fR/\fB\-\-in\-place\fR, or verifies without writing via
 \fB\-\-check\fR. Exits \fB1\fR on \fBtest\fR failure (leaving output untouched)
 and \fB2\fR on malformed patches, invalid pointers, or missing targets.
+.TP
+.B redact \fIPATH\fR|\fB\-\fR
+Redact secrets and sensitive fields across any of the 9 structured data formats
+(\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR,
+\fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR) or standard input (\fB\-\fR).
+Matches exact keys (\fB\-\-keys\fR), key substrings (\fB\-\-key\-contains\fR),
+explicit dot or JSON\-Pointer paths (\fB\-\-paths\fR), or built\-in secret key
+and value\-prefix presets (\fB\-\-default\-secrets\fR / \fB\-\-presets\fR,
+enabled automatically when no explicit selector is passed). Supports
+\fB\-\-replacement\fR, UTF\-8 safe \fB\-\-keep\-prefix\fR, zero\-leak
+\fB\-\-report\fR, and CI leak scanning via \fB\-\-fail\-if\-found\fR (exit 1
+when secrets are found).
 .TP
 .B flatten \fIPATH\fR|\fB\-\fR
 Flatten a nested structured data file (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR,
@@ -439,6 +454,45 @@ In \fBconvto flatten\fR, preserve empty objects (\fB{{}}\fR) and empty arrays
 In \fBconvto unflatten\fR, treat numeric path segments as object keys rather
 than array indices.
 .TP
+.BR \-\-default\-secrets ", " \-\-presets
+In \fBconvto redact\fR, enable built\-in secret key detectors (\fBpassword\fR,
+\fBpasswd\fR, \fBsecret\fR, \fBtoken\fR, \fBapi_key\fR, \fBapikey\fR,
+\fBaccess_key\fR, \fBprivate_key\fR, \fBclient_secret\fR, \fBauthorization\fR,
+\fBcookie\fR, \fBsession_id\fR, \fBdsn\fR, \fBconnection_string\fR,
+\fBbearer\fR) and value\-prefix detectors (\fBghp_\fR, \fBgithub_pat_\fR,
+\fBsk\-\fR, \fBAKIA\fR, \fB\-\-\-\-\-BEGIN \fR).
+.TP
+.B \-\-keys \fIK1,K2,...\fR
+In \fBconvto redact\fR, redact values under matching case\-insensitive exact
+key names (repeatable).
+.TP
+.B \-\-key\-contains \fIS1,S2,...\fR
+In \fBconvto redact\fR, redact values whose key names contain any of the given
+case\-insensitive substrings (repeatable).
+.TP
+.B \-\-paths \fIP1,P2,...\fR
+In \fBconvto redact\fR, redact explicit dot or JSON\-Pointer paths such as
+\fBdb.password\fR, \fBusers[*].ssn\fR, or \fB/auth/token\fR (repeatable).
+.TP
+.B \-\-replacement \fISTR\fR
+In \fBconvto redact\fR, set the replacement string (default \fB[REDACTED]\fR).
+.TP
+.B \-\-keep\-prefix \fIN\fR
+In \fBconvto redact\fR, keep the first \fIN\fR Unicode characters of non\-empty
+strings before appending the replacement string.
+.TP
+.B \-\-report
+In \fBconvto redact\fR, print only redacted paths and count (as text or
+\fB\-\-json\fR) without printing original secret values.
+.TP
+.B \-\-fail\-if\-found
+In \fBconvto redact\fR, exit with status \fB1\fR if one or more values were
+redacted (useful for CI leak checks).
+.TP
+.B \-\-pretty
+Explicitly enable pretty\-printed structured data output (conflicts with
+\fB\-\-compact\fR).
+.TP
 .B \-\-from \fIFMT\fR
 Force the structured data parser format in \fBconvto query\fR,
 \fBconvto validate\fR, \fBconvto merge\fR, \fBconvto fmt\fR, \fBconvto stats\fR,
@@ -576,6 +630,14 @@ convto patch \-\-check settings.json guard.patch.json
 cat config.yaml | convto patch \-\-from yaml \-\-to json \- changes.json
 .EE
 .TP
+Redact secrets across ENV, YAML, JSON, TOML, or CSV files and gate CI with \-\-fail\-if\-found:
+.EX
+convto redact .env
+convto redact \-\-default\-secrets \-\-keep\-prefix 4 config.yaml \-o config.safe.yaml
+convto redact \-\-keys email \-\-paths db.password,/auth/token users.json
+convto redact \-\-default\-secrets \-\-report \-\-json \-\-fail\-if\-found secrets.toml
+.EE
+.TP
 Flatten nested configs to JSON, ENV, or CSV key,value rows and reconstruct with unflatten:
 .EX
 convto flatten \-\-delimiter _ \-\-format env config.yaml
@@ -677,6 +739,14 @@ mod tests {
             "\\-\\-delimiter",
             "\\-\\-preserve\\-empty",
             "\\-\\-no\\-arrays",
+            "\\-\\-default\\-secrets",
+            "\\-\\-keys",
+            "\\-\\-key\\-contains",
+            "\\-\\-paths",
+            "\\-\\-replacement",
+            "\\-\\-keep\\-prefix",
+            "\\-\\-report",
+            "\\-\\-fail\\-if\\-found",
             "\\-\\-out",
             "\\-\\-check",
             "\\-\\-diff",
@@ -688,6 +758,7 @@ mod tests {
             "convto query",
             "convto merge",
             "convto patch",
+            "convto redact",
             "convto flatten",
             "convto unflatten",
             "convto fmt",
