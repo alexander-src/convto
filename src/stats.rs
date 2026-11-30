@@ -4,7 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::batch::write_json_quoted;
-use crate::data::{emit_json_with_options, parse_data, DataFormatOptions, Value};
+use crate::data::{
+    emit_json_with_options, for_each_delimited_row, for_each_jsonl_value, parse_data,
+    DataFormatOptions, Value,
+};
 use crate::format::{detect_format, Family, Format};
 use crate::shrink::format_bytes;
 
@@ -62,8 +65,14 @@ struct ColumnAccumulator {
     has_str: bool,
     has_array: bool,
     has_object: bool,
-    unique: HashSet<String>,
+    unique_count: usize,
     unique_capped: bool,
+    unique_bools: u8,
+    unique_ints: HashSet<i64>,
+    unique_floats: HashSet<u64>,
+    unique_strs: HashSet<String>,
+    unique_csv_nums: HashSet<String>,
+    unique_complex: HashSet<String>,
     nums: Vec<f64>,
 }
 
@@ -79,63 +88,147 @@ impl ColumnAccumulator {
             has_str: false,
             has_array: false,
             has_object: false,
-            unique: HashSet::new(),
+            unique_count: 0,
             unique_capped: false,
+            unique_bools: 0,
+            unique_ints: HashSet::new(),
+            unique_floats: HashSet::new(),
+            unique_strs: HashSet::new(),
+            unique_csv_nums: HashSet::new(),
+            unique_complex: HashSet::new(),
             nums: Vec::new(),
         }
     }
 
-    fn record_unique(&mut self, token: String) {
-        if self.unique.contains(&token) {
+    #[inline]
+    fn record_unique_bool(&mut self, b: bool) {
+        let bit = if b { 2u8 } else { 1u8 };
+        if (self.unique_bools & bit) != 0 {
             return;
         }
-        if self.unique.len() >= MAX_UNIQUE_TRACKED {
+        if self.unique_count >= MAX_UNIQUE_TRACKED {
             self.unique_capped = true;
             return;
         }
-        self.unique.insert(token);
+        self.unique_bools |= bit;
+        self.unique_count += 1;
     }
 
+    #[inline]
+    fn record_unique_int(&mut self, i: i64) {
+        if self.unique_ints.contains(&i) {
+            return;
+        }
+        if self.unique_count >= MAX_UNIQUE_TRACKED {
+            self.unique_capped = true;
+            return;
+        }
+        self.unique_ints.insert(i);
+        self.unique_count += 1;
+    }
+
+    #[inline]
+    fn record_unique_float(&mut self, f: f64) {
+        let bits = if f.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            f.to_bits()
+        };
+        if self.unique_floats.contains(&bits) {
+            return;
+        }
+        if self.unique_count >= MAX_UNIQUE_TRACKED {
+            self.unique_capped = true;
+            return;
+        }
+        self.unique_floats.insert(bits);
+        self.unique_count += 1;
+    }
+
+    #[inline]
+    fn record_unique_str(&mut self, s: &str) {
+        if self.unique_strs.contains(s) {
+            return;
+        }
+        if self.unique_count >= MAX_UNIQUE_TRACKED {
+            self.unique_capped = true;
+            return;
+        }
+        self.unique_strs.insert(s.to_owned());
+        self.unique_count += 1;
+    }
+
+    #[inline]
+    fn record_unique_csv_num(&mut self, s: &str) {
+        if self.unique_csv_nums.contains(s) {
+            return;
+        }
+        if self.unique_count >= MAX_UNIQUE_TRACKED {
+            self.unique_capped = true;
+            return;
+        }
+        self.unique_csv_nums.insert(s.to_owned());
+        self.unique_count += 1;
+    }
+
+    fn record_unique_complex(&mut self, token: String) {
+        if self.unique_complex.contains(&token) {
+            return;
+        }
+        if self.unique_count >= MAX_UNIQUE_TRACKED {
+            self.unique_capped = true;
+            return;
+        }
+        self.unique_complex.insert(token);
+        self.unique_count += 1;
+    }
+
+    #[inline]
     fn observe_missing(&mut self) {
         self.null_count += 1;
+    }
+
+    #[inline]
+    fn observe_delimited_cell(&mut self, s: &str) {
+        let t = s.trim();
+        if t.is_empty() {
+            self.null_count += 1;
+            return;
+        }
+        if let Some((kind, num_opt)) = infer_csv_cell_type(t) {
+            self.non_null += 1;
+            match kind {
+                SeenKind::Bool => {
+                    self.has_bool = true;
+                    self.record_unique_bool(t.as_bytes()[0].eq_ignore_ascii_case(&b't'));
+                }
+                SeenKind::Int => {
+                    self.has_int = true;
+                    if let Some(n) = num_opt {
+                        self.nums.push(n);
+                    }
+                    self.record_unique_csv_num(t);
+                }
+                SeenKind::Float => {
+                    self.has_float = true;
+                    if let Some(n) = num_opt {
+                        self.nums.push(n);
+                    }
+                    self.record_unique_csv_num(t);
+                }
+                SeenKind::Str => {
+                    self.has_str = true;
+                    self.record_unique_str(s);
+                }
+            }
+        }
     }
 
     fn observe_value(&mut self, val: &Value, infer_delimited_text: bool) {
         if infer_delimited_text {
             if let Value::Str(s) = val {
-                let t = s.trim();
-                if t.is_empty() {
-                    self.null_count += 1;
-                    return;
-                }
-                if let Some((kind, num_opt)) = infer_csv_cell_type(t) {
-                    self.non_null += 1;
-                    match kind {
-                        SeenKind::Bool => {
-                            self.has_bool = true;
-                            self.record_unique(format!("b:{}", t.to_ascii_lowercase()));
-                        }
-                        SeenKind::Int => {
-                            self.has_int = true;
-                            if let Some(n) = num_opt {
-                                self.nums.push(n);
-                            }
-                            self.record_unique(format!("n:{t}"));
-                        }
-                        SeenKind::Float => {
-                            self.has_float = true;
-                            if let Some(n) = num_opt {
-                                self.nums.push(n);
-                            }
-                            self.record_unique(format!("n:{t}"));
-                        }
-                        _ => {
-                            self.has_str = true;
-                            self.record_unique(format!("s:{s}"));
-                        }
-                    }
-                    return;
-                }
+                self.observe_delimited_cell(s);
+                return;
             }
         }
 
@@ -146,13 +239,13 @@ impl ColumnAccumulator {
             Value::Bool(b) => {
                 self.non_null += 1;
                 self.has_bool = true;
-                self.record_unique(if *b { "b:true" } else { "b:false" }.to_string());
+                self.record_unique_bool(*b);
             }
             Value::Int(i) => {
                 self.non_null += 1;
                 self.has_int = true;
                 self.nums.push(*i as f64);
-                self.record_unique(format!("i:{i}"));
+                self.record_unique_int(*i);
             }
             Value::Float(f) => {
                 self.non_null += 1;
@@ -160,12 +253,12 @@ impl ColumnAccumulator {
                 if f.is_finite() {
                     self.nums.push(*f);
                 }
-                self.record_unique(format!("f:{f}"));
+                self.record_unique_float(*f);
             }
             Value::Str(s) => {
                 self.non_null += 1;
                 self.has_str = true;
-                self.record_unique(format!("s:{s}"));
+                self.record_unique_str(s);
             }
             Value::Array(_) => {
                 self.non_null += 1;
@@ -178,7 +271,7 @@ impl ColumnAccumulator {
                         indent: None,
                     },
                 );
-                self.record_unique(format!("a:{compact}"));
+                self.record_unique_complex(format!("a:{compact}"));
             }
             Value::Object(_) => {
                 self.non_null += 1;
@@ -191,7 +284,7 @@ impl ColumnAccumulator {
                         indent: None,
                     },
                 );
-                self.record_unique(format!("o:{compact}"));
+                self.record_unique_complex(format!("o:{compact}"));
             }
         }
     }
@@ -226,7 +319,7 @@ impl ColumnAccumulator {
         };
 
         let numeric = if matches!(inferred_type, "int" | "float") && !self.nums.is_empty() {
-            self.nums.sort_by(f64::total_cmp);
+            self.nums.sort_unstable_by(f64::total_cmp);
             let n = self.nums.len();
             let min = self.nums[0];
             let max = self.nums[n - 1];
@@ -260,7 +353,7 @@ impl ColumnAccumulator {
             inferred_type,
             non_null: self.non_null,
             null_count: self.null_count,
-            unique_count: self.unique.len(),
+            unique_count: self.unique_count,
             unique_capped: self.unique_capped,
             numeric,
         }
@@ -324,38 +417,52 @@ pub fn stats_value(path: PathBuf, format: Format, bytes: u64, root: &Value) -> F
                     .all(|v| matches!(v, Value::Object(_) | Value::Null));
 
             if all_obj_or_null {
-                let mut col_order: Vec<String> = Vec::new();
+                let mut accs: Vec<ColumnAccumulator> = Vec::new();
                 let mut col_idx: HashMap<String, usize> = HashMap::new();
-                for item in items {
-                    if let Value::Object(entries) = item {
-                        for (k, _) in entries {
-                            if !col_idx.contains_key(k) {
-                                let idx = col_order.len();
-                                col_idx.insert(k.clone(), idx);
-                                col_order.push(k.clone());
-                            }
-                        }
-                    }
-                }
-                let mut accs: Vec<ColumnAccumulator> =
-                    col_order.into_iter().map(ColumnAccumulator::new).collect();
-                let mut seen_in_row = vec![false; accs.len()];
+                let mut seen_in_row: Vec<bool> = Vec::new();
 
-                for item in items {
-                    seen_in_row.fill(false);
+                for (row_i, item) in items.iter().enumerate() {
                     if let Value::Object(entries) = item {
+                        // Fast path when row keys match established schema in exact order.
+                        if !accs.is_empty()
+                            && entries.len() == accs.len()
+                            && entries
+                                .iter()
+                                .zip(accs.iter())
+                                .all(|((k, _), acc)| k == &acc.name)
+                        {
+                            for (acc, (_, v)) in accs.iter_mut().zip(entries.iter()) {
+                                acc.observe_value(v, infer_delimited);
+                            }
+                            continue;
+                        }
+                        seen_in_row.clear();
+                        seen_in_row.resize(accs.len(), false);
                         for (k, v) in entries {
-                            if let Some(&idx) = col_idx.get(k) {
-                                if !seen_in_row[idx] {
-                                    seen_in_row[idx] = true;
-                                    accs[idx].observe_value(v, infer_delimited);
-                                }
+                            let idx = if let Some(&existing) = col_idx.get(k) {
+                                existing
+                            } else {
+                                let new_idx = accs.len();
+                                col_idx.insert(k.clone(), new_idx);
+                                let mut acc = ColumnAccumulator::new(k.clone());
+                                acc.null_count = row_i;
+                                accs.push(acc);
+                                seen_in_row.push(false);
+                                new_idx
+                            };
+                            if !seen_in_row[idx] {
+                                seen_in_row[idx] = true;
+                                accs[idx].observe_value(v, infer_delimited);
                             }
                         }
-                    }
-                    for (idx, seen) in seen_in_row.iter().enumerate() {
-                        if !*seen {
-                            accs[idx].observe_missing();
+                        for (idx, seen) in seen_in_row.iter().enumerate() {
+                            if !*seen {
+                                accs[idx].observe_missing();
+                            }
+                        }
+                    } else {
+                        for acc in &mut accs {
+                            acc.observe_missing();
                         }
                     }
                 }
@@ -436,6 +543,160 @@ pub fn stats_value(path: PathBuf, format: Format, bytes: u64, root: &Value) -> F
     }
 }
 
+fn stream_stats_jsonl(path: &Path, bytes: u64, text: &str) -> Result<Option<FileStats>, String> {
+    let mut accs: Vec<ColumnAccumulator> = Vec::new();
+    let mut col_idx: HashMap<String, usize> = HashMap::new();
+    let mut seen_in_row: Vec<bool> = Vec::new();
+    let mut record_count = 0usize;
+    let mut max_item_depth = 0usize;
+    let mut saw_obj = false;
+    let mut saw_non_obj = false;
+
+    for_each_jsonl_value(text, |_, val| {
+        if saw_non_obj {
+            return Ok(());
+        }
+        let d = compute_max_depth(&val);
+        if d > max_item_depth {
+            max_item_depth = d;
+        }
+        match val {
+            Value::Object(entries) => {
+                saw_obj = true;
+                if !accs.is_empty()
+                    && entries.len() == accs.len()
+                    && entries
+                        .iter()
+                        .zip(accs.iter())
+                        .all(|((k, _), acc)| k == &acc.name)
+                {
+                    for (acc, (_, v)) in accs.iter_mut().zip(entries.iter()) {
+                        acc.observe_value(v, false);
+                    }
+                } else {
+                    seen_in_row.clear();
+                    seen_in_row.resize(accs.len(), false);
+                    for (k, v) in entries {
+                        let idx = if let Some(&existing) = col_idx.get(&k) {
+                            existing
+                        } else {
+                            let new_idx = accs.len();
+                            col_idx.insert(k.clone(), new_idx);
+                            let mut acc = ColumnAccumulator::new(k);
+                            acc.null_count = record_count;
+                            accs.push(acc);
+                            seen_in_row.push(false);
+                            new_idx
+                        };
+                        if !seen_in_row[idx] {
+                            seen_in_row[idx] = true;
+                            accs[idx].observe_value(&v, false);
+                        }
+                    }
+                    for (idx, seen) in seen_in_row.iter().enumerate() {
+                        if !*seen {
+                            accs[idx].observe_missing();
+                        }
+                    }
+                }
+                record_count += 1;
+            }
+            Value::Null => {
+                for acc in &mut accs {
+                    acc.observe_missing();
+                }
+                record_count += 1;
+            }
+            _ => {
+                saw_non_obj = true;
+            }
+        }
+        Ok(())
+    })?;
+
+    if saw_non_obj || (!saw_obj && record_count > 0) {
+        return Ok(None);
+    }
+
+    let columns: Vec<ColumnStats> = accs.into_iter().map(ColumnAccumulator::finish).collect();
+    let key_count = Some(columns.len());
+    Ok(Some(FileStats {
+        path: path.to_path_buf(),
+        format: Format::Jsonl,
+        bytes,
+        root_kind: "array",
+        record_count: Some(record_count),
+        key_count,
+        max_depth: 1 + max_item_depth,
+        columns,
+    }))
+}
+
+fn stream_stats_delimited(
+    path: &Path,
+    fmt: Format,
+    bytes: u64,
+    text: &str,
+) -> Result<FileStats, String> {
+    let delim = if fmt == Format::Tsv { '\t' } else { ',' };
+    let mut headers_seen = false;
+    let mut accs: Vec<ColumnAccumulator> = Vec::new();
+    let mut col_map: Vec<Option<usize>> = Vec::new();
+    let mut record_count = 0usize;
+
+    for_each_delimited_row(text, delim, |row| {
+        if !headers_seen {
+            headers_seen = true;
+            let mut seen_names: HashMap<String, usize> = HashMap::with_capacity(row.len());
+            col_map.reserve(row.len());
+            for h in row {
+                if seen_names.contains_key(&h) {
+                    col_map.push(None);
+                } else {
+                    let idx = accs.len();
+                    seen_names.insert(h.clone(), idx);
+                    accs.push(ColumnAccumulator::new(h));
+                    col_map.push(Some(idx));
+                }
+            }
+            return;
+        }
+        record_count += 1;
+        for (col_pos, mapped) in col_map.iter().enumerate() {
+            if let Some(acc_idx) = *mapped {
+                let cell = row.get(col_pos).map(String::as_str).unwrap_or("");
+                accs[acc_idx].observe_delimited_cell(cell);
+            }
+        }
+    })?;
+
+    if record_count == 0 {
+        return Ok(FileStats {
+            path: path.to_path_buf(),
+            format: fmt,
+            bytes,
+            root_kind: "array",
+            record_count: Some(0),
+            key_count: Some(0),
+            max_depth: 1,
+            columns: Vec::new(),
+        });
+    }
+
+    let columns: Vec<ColumnStats> = accs.into_iter().map(ColumnAccumulator::finish).collect();
+    let key_count = Some(columns.len());
+    Ok(FileStats {
+        path: path.to_path_buf(),
+        format: fmt,
+        bytes,
+        root_kind: "array",
+        record_count: Some(record_count),
+        key_count,
+        max_depth: 2,
+        columns,
+    })
+}
+
 /// Inspect a structured data file on disk and compute schema + numeric statistics.
 pub fn stats_file(path: &Path, forced_format: Option<Format>) -> Result<FileStats, String> {
     let meta = match fs::metadata(path) {
@@ -477,6 +738,16 @@ pub fn stats_file(path: &Path, forced_format: Option<Format>) -> Result<FileStat
     };
     let text =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if fmt == Format::Jsonl {
+        match stream_stats_jsonl(path, meta.len(), &text) {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) => {}
+            Err(e) => return Err(format!("Failed to parse {} as {fmt}: {e}", path.display())),
+        }
+    } else if matches!(fmt, Format::Csv | Format::Tsv) {
+        return stream_stats_delimited(path, fmt, meta.len(), &text)
+            .map_err(|e| format!("Failed to parse {} as {fmt}: {e}", path.display()));
+    }
     let val = parse_data(&text, fmt)
         .map_err(|e| format!("Failed to parse {} as {fmt}: {e}", path.display()))?;
     Ok(stats_value(path.to_path_buf(), fmt, meta.len(), &val))
@@ -771,5 +1042,52 @@ mod tests {
         let txt = format_stats_text(&yst);
         assert!(txt.contains("max depth 3"));
         assert!(txt.contains("min=8080"));
+    }
+
+    #[test]
+    fn streaming_jsonl_and_csv_stats_match_ast_stats_value_identically() {
+        let dir = TempDir::new("stream_eq");
+
+        // Heterogeneous JSONL with nulls, missing keys, reordered keys, floats/ints, and fallback case.
+        let jsonl = concat!(
+            "{\"a\":1,\"b\":\"x\",\"c\":true}\n",
+            "{\"b\":\"y\",\"a\":2.5,\"d\":[1,2]}\n",
+            "null\n",
+            "{\"a\":1,\"b\":\"x\",\"c\":false,\"e\":{\"k\":1}}\n",
+        );
+        let j_path = dir.write("mix.jsonl", jsonl);
+        let streamed_j = stats_file(&j_path, None).unwrap();
+        let parsed_j = parse_data(jsonl, Format::Jsonl).unwrap();
+        let ast_j = stats_value(j_path.clone(), Format::Jsonl, jsonl.len() as u64, &parsed_j);
+        assert_eq!(streamed_j, ast_j);
+        assert_eq!(
+            format_stats_json_line(&streamed_j),
+            format_stats_json_line(&ast_j)
+        );
+
+        // Non-object JSONL falls back cleanly and matches stats_value identically.
+        let scalar_jsonl = "1\n2\n3.5\n";
+        let sj_path = dir.write("nums.jsonl", scalar_jsonl);
+        let streamed_sj = stats_file(&sj_path, None).unwrap();
+        let parsed_sj = parse_data(scalar_jsonl, Format::Jsonl).unwrap();
+        let ast_sj = stats_value(
+            sj_path.clone(),
+            Format::Jsonl,
+            scalar_jsonl.len() as u64,
+            &parsed_sj,
+        );
+        assert_eq!(streamed_sj, ast_sj);
+
+        // CSV with duplicate header name, empty cells, leading zeros, bools, and int+float promotion.
+        let csv = "id,val,id,zip,ok\n1,10,999,00123,true\n2,20.5,888,,FALSE\n3,,777,00123,true\n";
+        let c_path = dir.write("dup.csv", csv);
+        let streamed_c = stats_file(&c_path, None).unwrap();
+        let parsed_c = parse_data(csv, Format::Csv).unwrap();
+        let ast_c = stats_value(c_path.clone(), Format::Csv, csv.len() as u64, &parsed_c);
+        assert_eq!(streamed_c, ast_c);
+        assert_eq!(
+            format_stats_json_line(&streamed_c),
+            format_stats_json_line(&ast_c)
+        );
     }
 }

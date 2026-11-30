@@ -18,6 +18,10 @@ use convto::query::{
     apply_query_options, eval_query, parse_query_path, parse_select_fields, parse_where_clause,
     QueryOptions,
 };
+use convto::schema::{
+    infer_schema_value, is_valid_date, is_valid_date_time, is_valid_email, is_valid_ipv4,
+    is_valid_uri, is_valid_uuid, SchemaInferOptions,
+};
 use convto::stats::{format_stats_json_line, stats_value};
 use std::path::Path;
 
@@ -225,6 +229,12 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         let _ = parse_query_path(&input);
         let _ = parse_where_clause(&input);
         let _ = parse_select_fields(&input);
+        let _ = is_valid_date(&input);
+        let _ = is_valid_date_time(&input);
+        let _ = is_valid_uuid(&input);
+        let _ = is_valid_uri(&input);
+        let _ = is_valid_email(&input);
+        let _ = is_valid_ipv4(&input);
     }
 
     // 3. Adversarial deep-nesting bombs across JSON, JSONL, YAML (block + flow), TOML, INI, and XML.
@@ -776,6 +786,21 @@ fn fuzz_structured_roundtrip_invariants() {
         let st = stats_value(Path::new("fuzz.json").to_path_buf(), Format::Json, 0, &a);
         let st_json = format_stats_json_line(&st);
         assert!(parse_json(&st_json).is_ok());
+
+        let sch = infer_schema_value(
+            &a,
+            &SchemaInferOptions {
+                title: Some("Fuzz"),
+                strict: true,
+                detect_formats: true,
+            },
+        );
+        let sch_json = emit_json(&sch);
+        assert!(parse_json(&sch_json).is_ok());
+        let sch_yaml = emit_yaml(&sch);
+        assert!(parse_yaml(&sch_yaml).is_ok());
+        let sch_toml = emit_toml(&sch).unwrap();
+        assert!(parse_toml(&sch_toml).is_ok());
 
         let ja = emit_json(&a);
         let jb = emit_json(&b);

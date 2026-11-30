@@ -37,6 +37,7 @@ use convto::query::{
     format_query_value, parse_query_path, parse_select_fields, parse_where_clause,
     query_file_with_options, QueryError, QueryOptions, QueryOutputFormat,
 };
+use convto::schema::{schema_file, SchemaOptions, SchemaOutputFormat};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
@@ -63,6 +64,7 @@ enum HelpTopic {
     Merge,
     Fmt,
     Stats,
+    Schema,
     Validate,
     Info,
     Install,
@@ -126,6 +128,17 @@ enum CliAction {
         recursive: bool,
         ext_filter: Vec<String>,
         excludes: Vec<String>,
+        json_output: bool,
+    },
+    Schema {
+        path: PathBuf,
+        from_format: Option<Format>,
+        title: Option<String>,
+        strict: bool,
+        detect_formats: bool,
+        output_format: SchemaOutputFormat,
+        data_format: DataFormatOptions,
+        out_path: Option<PathBuf>,
         json_output: bool,
     },
     Validate {
@@ -203,6 +216,7 @@ USAGE:\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
   convto stats [-r] [--from <fmt>] [--json] <path>...\n\
+  convto schema [--title <title>] [--strict] [--no-formats] [--format json|yaml|toml] [--compact] [-o <file>] [--from <fmt>] <path|->\n\
   convto validate [-r] [--from <fmt>] [--json] [--fail-fast] [--quiet] <path>...\n\
   convto info [--json] <file>...\n\
   convto targets <file>\n\
@@ -212,7 +226,7 @@ USAGE:\n\
   convto man\n\
   convto install [--desktop auto|dolphin|nautilus|nemo|thunar|all] [--all-menus] [--bin <path>]\n\
   convto uninstall [--desktop auto|dolphin|nautilus|nemo|thunar|all]\n\
-  convto help [convert|shrink|diff|query|merge|fmt|stats|validate|info|targets|formats|doctor|install|completions|man]\n\
+  convto help [convert|shrink|diff|query|merge|fmt|stats|schema|validate|info|targets|formats|doctor|install|completions|man]\n\
 \n\
 CONVERT OPTIONS:\n\
   -n, --notify           Send a desktop notification via notify-send on completion\n\
@@ -475,6 +489,39 @@ EXAMPLES:\n\
   convto stats metrics.csv events.jsonl\n\
   convto stats --json --from json payload.txt"
         ),
+        HelpTopic::Schema => println!(
+            "USAGE:\n\
+  convto schema [OPTIONS] [--] <path|->\n\
+\n\
+Infer a deterministic JSON Schema (Draft 2020-12) from any structured data file\n\
+(json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv) or standard input (-).\n\
+Merges heterogeneous object records across arrays, JSONL, and CSV rows into\n\
+unified properties, exact required lists, union type arrays (widening integer +\n\
+number to number), and pure-Rust string format hints (date-time, date, uuid,\n\
+uri, email, ipv4).\n\
+\n\
+OPTIONS:\n\
+      --title <title>      Set top-level schema title\n\
+      --strict             Add \"additionalProperties\": false to every object schema\n\
+      --no-formats         Disable string format inference\n\
+      --format <fmt>       Output format: json (default), yaml, or toml\n\
+      --from <fmt>         Force input parser format (default for stdin '-': json)\n\
+  -o, --out <file>         Atomically write inferred schema to <file> (default: stdout)\n\
+      --compact            Emit minified single-line JSON (or compact YAML/TOML)\n\
+      --sort-keys          Recursively sort object keys in output\n\
+      --indent <1-8>       Indentation spaces for JSON/YAML output (default: 2)\n\
+      --json               Print JSON status record when writing to -o/--out\n\
+\n\
+EXIT STATUS:\n\
+  0  Schema inferred cleanly\n\
+  1  Parse, format, or I/O error\n\
+  2  Invalid CLI options or missing input path\n\
+\n\
+EXAMPLES:\n\
+  convto schema --title Users --strict users.jsonl\n\
+  convto schema --format yaml --no-formats metrics.csv\n\
+  cat payload.json | convto schema --title Event -"
+        ),
         HelpTopic::Validate => println!(
             "USAGE:\n\
   convto validate [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--fail-fast] [--quiet] [--] <path>...\n\
@@ -568,6 +615,7 @@ fn parse_help_topic(raw: &str) -> Option<HelpTopic> {
         "merge" => Some(HelpTopic::Merge),
         "fmt" | "format" => Some(HelpTopic::Fmt),
         "stats" => Some(HelpTopic::Stats),
+        "schema" => Some(HelpTopic::Schema),
         "validate" | "check" => Some(HelpTopic::Validate),
         "info" | "probe" => Some(HelpTopic::Info),
         "install" | "uninstall" => Some(HelpTopic::Install),
@@ -661,6 +709,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut query_limit: Option<usize> = None;
     let mut query_offset: Option<usize> = None;
     let mut query_count = false;
+    let mut schema_title: Option<String> = None;
+    let mut schema_strict = false;
+    let mut schema_no_formats = false;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
     let mut all_menus = false;
@@ -1142,6 +1193,27 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 reject_bool_value(flag, inline_val)?;
                 query_count = true;
             }
+            "--title" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--title",
+                    "--title requires a non-empty schema title",
+                )?;
+                if v.trim().is_empty() {
+                    return Err("--title requires a non-empty schema title".to_string());
+                }
+                schema_title = Some(v.to_string());
+            }
+            "--strict" => {
+                reject_bool_value(flag, inline_val)?;
+                schema_strict = true;
+            }
+            "--no-formats" => {
+                reject_bool_value(flag, inline_val)?;
+                schema_no_formats = true;
+            }
             "--profile" => {
                 let v = take_opt_value(
                     args,
@@ -1251,7 +1323,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 positional.extend(args[i + 1..].iter().cloned());
                 break;
             }
-            other if other.starts_with('-') => {
+            other if other.starts_with('-') && other.len() > 1 => {
                 return Err(format!("unknown option '{a}' (try --help)"));
             }
             _ => positional.push(args[i].clone()),
@@ -1281,7 +1353,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             None => Ok(CliAction::Help(HelpTopic::Global)),
             Some(t) => parse_help_topic(t).map(CliAction::Help).ok_or_else(|| {
                 format!(
-                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, fmt, stats, validate, info, targets, formats, doctor, install, completions, man)"
+                    "unknown help topic '{t}' (try: convert, shrink, diff, query, merge, fmt, stats, schema, validate, info, targets, formats, doctor, install, completions, man)"
                 )
             }),
         },
@@ -1510,6 +1582,57 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 recursive,
                 ext_filter,
                 excludes,
+                json_output,
+            })
+        }
+        "schema" => {
+            if positional.len() < 2 {
+                return Err(
+                    "'convto schema' requires an input file path or '-' for stdin: convto schema <path|->"
+                        .to_string(),
+                );
+            }
+            if positional.len() > 2 {
+                return Err(
+                    "'convto schema' accepts a single input file path or '-' for stdin".to_string(),
+                );
+            }
+            if used_out_dir {
+                return Err(
+                    "'convto schema' writes a single schema file: use -o/--out <file> instead of --out-dir"
+                        .to_string(),
+                );
+            }
+            let from_format = match from_format_arg.as_deref() {
+                Some(raw) => Some(parse_data_format(raw)?),
+                None => None,
+            };
+            let parsed_format = match format_arg.as_deref() {
+                Some(raw) => Some(SchemaOutputFormat::parse(raw).ok_or_else(|| {
+                    format!("invalid --format '{raw}' (expected json, yaml, or toml)")
+                })?),
+                None => None,
+            };
+            if json_output && merge_out.is_none() {
+                if let Some(f) = parsed_format {
+                    if f != SchemaOutputFormat::Json {
+                        return Err(format!(
+                            "conflicting options '--json' and '--format {}'",
+                            f.as_str()
+                        ));
+                    }
+                }
+            }
+            let output_format = parsed_format.unwrap_or(SchemaOutputFormat::Json);
+            Ok(CliAction::Schema {
+                path: PathBuf::from(&positional[1]),
+                from_format,
+                title: schema_title,
+                strict: schema_strict,
+                detect_formats: !schema_no_formats,
+                output_format,
+                data_format: opts.data_format,
+                out_path: merge_out,
                 json_output,
             })
         }
@@ -1764,6 +1887,28 @@ fn main() -> ExitCode {
                 json_output,
             };
             cmd_stats(&files, &cfg)
+        }
+        CliAction::Schema {
+            path,
+            from_format,
+            title,
+            strict,
+            detect_formats,
+            output_format,
+            data_format,
+            out_path,
+            json_output,
+        } => {
+            let schema_opts = SchemaOptions {
+                from_format,
+                title: title.as_deref(),
+                strict,
+                detect_formats,
+                output_format,
+                data_format,
+                out_path: out_path.as_deref(),
+            };
+            cmd_schema(&path, &schema_opts, json_output)
         }
         CliAction::Validate {
             files,
@@ -2270,6 +2415,42 @@ fn cmd_stats(files: &[String], cfg: &StatsCliConfig<'_>) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn cmd_schema(path: &Path, opts: &SchemaOptions<'_>, json_output: bool) -> ExitCode {
+    match schema_file(path, opts) {
+        Ok(res) => {
+            if let Some(ref dest) = res.output_path {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"ok\",\"output\":{},\"input_format\":{},\"format\":{},\"output_bytes\":{}}}",
+                        json_quote(&dest.display().to_string()),
+                        json_quote(res.input_format.ext()),
+                        json_quote(res.output_format.as_str()),
+                        res.output_bytes
+                    );
+                } else {
+                    println!(
+                        "Wrote {} schema -> {} ({})",
+                        res.output_format.as_str(),
+                        dest.display(),
+                        format_bytes(res.output_bytes as u64)
+                    );
+                }
+            } else {
+                print!("{}", res.rendered);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -5309,11 +5490,57 @@ mod tests {
             vec!["fmt", "--check=1", "a.json"],
             vec!["stats"],
             vec!["stats", "--from", "png", "a.json"],
+            vec!["schema"],
+            vec!["schema", "a.json", "b.json"],
+            vec!["schema", "--out-dir", "out", "a.json"],
+            vec!["schema", "--format=xml", "a.json"],
+            vec!["schema", "--json", "--format=yaml", "a.json"],
+            vec!["schema", "--strict=1", "a.json"],
+            vec!["schema", "--no-formats=true", "a.json"],
+            vec!["schema", "--title=", "a.json"],
+            vec!["schema", "--from", "png", "a.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),
                 "expected error for {bad:?}"
             );
         }
+
+        let sc = parse_args(&svec(&[
+            "schema",
+            "--title",
+            "Events",
+            "--strict",
+            "--no-formats",
+            "--format=yaml",
+            "--from",
+            "csv",
+            "--compact",
+            "-o",
+            "events.schema.yaml",
+            "-",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            sc,
+            CliAction::Schema {
+                ref path,
+                from_format: Some(Format::Csv),
+                title: Some(ref t),
+                strict: true,
+                detect_formats: false,
+                output_format: SchemaOutputFormat::Yaml,
+                out_path: Some(_),
+                ..
+            } if path == Path::new("-") && t == "Events"
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["schema", "--help"])).unwrap(),
+            CliAction::Help(HelpTopic::Schema)
+        ));
+        assert!(matches!(
+            parse_args(&svec(&["help", "schema"])).unwrap(),
+            CliAction::Help(HelpTopic::Schema)
+        ));
     }
 }

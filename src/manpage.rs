@@ -29,6 +29,9 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 .B convto stats
 [\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIPATH\fR...
 .br
+.B convto schema
+[\fB\-\-title\fR \fITITLE\fR] [\fB\-\-strict\fR] [\fB\-\-no\-formats\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-o\fR|\fB\-\-out\fR \fIFILE\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
+.br
 .B convto validate
 [\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-fail\-fast\fR] [\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
 .br
@@ -115,6 +118,16 @@ top\-level key counts, maximum nesting depth, per\-column inferred types
 (\fBnull\fR, \fBbool\fR, \fBint\fR, \fBfloat\fR, \fBstring\fR, \fBarray\fR,
 \fBobject\fR, or \fBmixed\fR), non\-null/null/unique counts, and exact
 \fBmin\fR, \fBmax\fR, \fBmean\fR, and \fBmedian\fR for numeric columns.
+.TP
+.B schema \fIPATH\fR|\fB\-\fR
+Infer a deterministic JSON Schema (Draft 2020\-12) from any structured data
+file (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR,
+\fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR) or standard input (\fB\-\fR).
+Merges heterogeneous object records across arrays, JSONL, and CSV rows into
+unified \fBproperties\fR, exact \fBrequired\fR arrays, union \fBtype\fR arrays
+(widening \fBinteger\fR + \fBnumber\fR to \fBnumber\fR), and pure\-Rust string
+\fBformat\fR hints (\fBdate\-time\fR, \fBdate\fR, \fBuuid\fR, \fBuri\fR,
+\fBemail\fR, and \fBipv4\fR).
 .TP
 .B validate \fIPATH\fR...
 Validate syntax and structure across structured data files (\fBjson\fR,
@@ -283,12 +296,13 @@ Atomically replace the original file instead of writing a \fB\-shrunk\fR sibling
 .TP
 .B \-\-gui
 Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
-.SS Diff, Query, Merge, Format, Stats, and Validate Options
+.SS Diff, Query, Merge, Format, Stats, Schema, and Validate Options
 .TP
 .B \-\-format \fIFMT\fR
 Select output format: \fBtext\fR (default) or \fBjson\fR for \fBconvto diff\fR,
-or \fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBenv\fR,
-\fBxml\fR, or \fBraw\fR for \fBconvto query\fR.
+\fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBenv\fR,
+\fBxml\fR, or \fBraw\fR for \fBconvto query\fR, or \fBjson\fR (default),
+\fByaml\fR, or \fBtoml\fR for \fBconvto schema\fR.
 .TP
 .BR \-r ", " \-\-raw
 For \fBconvto query\fR, print unquoted scalar strings, numbers, and booleans
@@ -324,6 +338,16 @@ sorting, and \fB\-\-offset\fR.
 .TP
 .B \-\-count
 In \fBconvto query\fR, emit the integer count of matched elements.
+.TP
+.B \-\-title \fITITLE\fR
+In \fBconvto schema\fR, set the top\-level JSON Schema \fBtitle\fR property.
+.TP
+.B \-\-strict
+In \fBconvto schema\fR, add \fB"additionalProperties": false\fR to every object
+schema.
+.TP
+.B \-\-no\-formats
+In \fBconvto schema\fR, disable automatic string \fBformat\fR hint inference.
 .TP
 .B \-\-max\-changes \fIN\fR
 Cap the number of displayed differences (\fIN\fR >= 1) in \fBconvto diff\fR
@@ -453,10 +477,11 @@ Deep\-merge YAML, TOML, and ENV overlays into a single sorted JSON file:
 convto merge \-\-array\-strategy unique \-\-sort\-keys base.yaml prod.toml local.env \-o merged.json
 .EE
 .TP
-Check canonical formatting in CI or summarize tabular column statistics:
+Check canonical formatting in CI, summarize tabular stats, or infer a Draft 2020\-12 JSON Schema:
 .EX
 convto fmt \-\-check \-r \-\-sort\-keys ./configs
 convto stats \-\-json metrics.csv events.jsonl
+convto schema \-\-title Users \-\-strict users.jsonl \-o users.schema.json
 .EE
 .TP
 Validate structured data files recursively with a JSON report:
@@ -528,6 +553,9 @@ mod tests {
             "\\-\\-limit",
             "\\-\\-offset",
             "\\-\\-count",
+            "\\-\\-title",
+            "\\-\\-strict",
+            "\\-\\-no\\-formats",
             "\\-\\-from",
             "\\-\\-array\\-strategy",
             "\\-\\-out",
@@ -542,6 +570,7 @@ mod tests {
             "convto merge",
             "convto fmt",
             "convto stats",
+            "convto schema",
             "convto validate",
             "SQLite",
             "ELF64",
