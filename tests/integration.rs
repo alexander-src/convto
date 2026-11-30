@@ -1295,3 +1295,231 @@ fn cli_shrink_profiles_conflicts_and_doctor_backends() {
         );
     }
 }
+
+#[test]
+fn cli_recursive_batch_preserves_subdirs_dry_run_and_directory_hint() {
+    let dir = TempWorkDir::new("cli_recursive");
+    let src_root = dir.path().join("input");
+    let sub_a = src_root.join("alpha");
+    let sub_b = src_root.join("beta/deep");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+
+    fs::write(src_root.join("root.json"), "{\"where\":\"root\"}\n").unwrap();
+    fs::write(sub_a.join("item.json"), "{\"where\":\"alpha\"}\n").unwrap();
+    fs::write(sub_b.join("leaf.JSON"), "{\"where\":\"deep\"}\n").unwrap();
+    // Unsupported and unrecognized files inside walked directories must be skipped cleanly.
+    fs::write(sub_a.join("readme.txt"), "plain text note\n").unwrap();
+    fs::write(sub_b.join("blob.unknownext"), b"\x00\x01\x02\x03").unwrap();
+    // TOML file to verify --ext filtering excludes it when --ext json is passed.
+    fs::write(sub_a.join("extra.toml"), "flag = true\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. Passing a directory without -r fails with an actionable -r/--recursive hint.
+    let no_r = Command::new(bin)
+        .arg("yaml")
+        .arg(&src_root)
+        .output()
+        .unwrap();
+    assert_eq!(no_r.status.code(), Some(2));
+    let no_r_err = String::from_utf8_lossy(&no_r.stderr);
+    assert!(
+        no_r_err.contains("-r/--recursive"),
+        "expected recursive hint, got: {no_r_err}"
+    );
+
+    // 2. Recursive --dry-run creates zero output directories.
+    let dry_out = dir.path().join("dry_out_never_created");
+    let dry = Command::new(bin)
+        .args(["-r", "--dry-run", "--ext", "json", "--out-dir"])
+        .arg(&dry_out)
+        .arg("yaml")
+        .arg(&src_root)
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(
+        !dry_out.exists(),
+        "recursive --dry-run must not create --out-dir"
+    );
+
+    // 3. Recursive convert with --ext json preserves relative subdirectories under --out-dir.
+    let real_out = dir.path().join("out");
+    let conv = Command::new(bin)
+        .args(["-r", "--ext=.json", "--out-dir"])
+        .arg(&real_out)
+        .arg("yaml")
+        .arg(&src_root)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    assert!(real_out.join("root.yaml").exists());
+    assert!(real_out.join("alpha/item.yaml").exists());
+    assert!(real_out.join("beta/deep/leaf.yaml").exists());
+    // Filtered-out TOML and unsupported files must not produce outputs.
+    assert!(!real_out.join("alpha/extra.yaml").exists());
+    assert!(!real_out.join("alpha/readme.yaml").exists());
+    assert!(!real_out.join("beta/deep/blob.yaml").exists());
+
+    // Verify converted content integrity.
+    let deep_yaml = fs::read_to_string(real_out.join("beta/deep/leaf.yaml")).unwrap();
+    assert!(deep_yaml.contains("deep"), "{deep_yaml}");
+
+    // 4. Without --ext, recursive convert still skips unrecognized/incompatible files in dir
+    //    while converting both json and toml cleanly.
+    let all_out = dir.path().join("out_all");
+    let conv_all = Command::new(bin)
+        .args(["--recursive", "--out-dir"])
+        .arg(&all_out)
+        .arg("yaml")
+        .arg(&src_root)
+        .output()
+        .unwrap();
+    assert!(
+        conv_all.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&conv_all.stderr)
+    );
+    assert!(all_out.join("alpha/extra.yaml").exists());
+    assert!(all_out.join("alpha/item.yaml").exists());
+
+    // 5. Explicitly passing an unsupported file alongside a recursive directory still fails loudly.
+    let explicit_bad = dir.path().join("explicit.unknownext");
+    fs::write(&explicit_bad, b"\x00\x01\x02").unwrap();
+    let mixed = Command::new(bin)
+        .args(["-r", "--out-dir"])
+        .arg(dir.path().join("out_mixed"))
+        .arg("yaml")
+        .arg(&src_root)
+        .arg(&explicit_bad)
+        .output()
+        .unwrap();
+    assert_eq!(mixed.status.code(), Some(1));
+}
+
+#[test]
+fn cli_parallel_same_stem_into_flat_out_dir_never_clobbers() {
+    let dir = TempWorkDir::new("cli_parallel_dest_safety");
+    let mut inputs = Vec::new();
+    for (idx, sub) in ["a", "b", "c", "d"].iter().enumerate() {
+        let sub_dir = dir.path().join(sub);
+        fs::create_dir_all(&sub_dir).unwrap();
+        let file = sub_dir.join("data.json");
+        fs::write(&file, format!("{{\"slot\":{}}}\n", idx + 1)).unwrap();
+        inputs.push(file);
+    }
+
+    let out_dir = dir.path().join("flat_out");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // Run 4 parallel workers converting 4 same-stem files into one flat --out-dir.
+    let res = Command::new(bin)
+        .args(["-j", "4", "--json", "--out-dir"])
+        .arg(&out_dir)
+        .arg("yaml")
+        .args(&inputs)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let expected_files = [
+        out_dir.join("data.yaml"),
+        out_dir.join("data (1).yaml"),
+        out_dir.join("data (2).yaml"),
+        out_dir.join("data (3).yaml"),
+    ];
+    let mut seen_slots = Vec::new();
+    for path in &expected_files {
+        assert!(
+            path.exists(),
+            "expected non-colliding output {}",
+            path.display()
+        );
+        let text = fs::read_to_string(path).unwrap();
+        let parsed = convto::data::parse_yaml(&text).unwrap();
+        let convto::data::Value::Object(entries) = parsed else {
+            panic!("expected YAML mapping in {}: {text}", path.display());
+        };
+        let slot = entries
+            .iter()
+            .find(|(k, _)| k == "slot")
+            .and_then(|(_, v)| match v {
+                convto::data::Value::Int(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing slot in {text}"));
+        seen_slots.push(slot);
+    }
+    seen_slots.sort();
+    assert_eq!(
+        seen_slots,
+        vec![1, 2, 3, 4],
+        "all 4 distinct payloads must survive without clobbering"
+    );
+
+    // Parallel shrink --dry-run with 4 same-stem files into a flat --out-dir also reserves 4 unique paths.
+    let mut png_inputs = Vec::new();
+    for sub in ["p1", "p2", "p3", "p4"] {
+        let sub_dir = dir.path().join(sub);
+        fs::create_dir_all(&sub_dir).unwrap();
+        let file = sub_dir.join("shot.png");
+        fs::write(&file, b"\x89PNG\r\n\x1a\n1234567890").unwrap();
+        png_inputs.push(file);
+    }
+    let shrink_out = dir.path().join("shrink_flat_dry");
+    let shrink_res = Command::new(bin)
+        .args([
+            "shrink",
+            "-j",
+            "4",
+            "--dry-run",
+            "--json",
+            "--quality=75",
+            "--out-dir",
+        ])
+        .arg(&shrink_out)
+        .args(&png_inputs)
+        .output()
+        .unwrap();
+    assert!(
+        shrink_res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&shrink_res.stderr)
+    );
+    assert!(!shrink_out.exists(), "shrink --dry-run must not create dir");
+    let stdout = String::from_utf8(shrink_res.stdout).unwrap();
+    let mut dests = std::collections::HashSet::new();
+    for line in stdout.lines() {
+        let val = convto::data::parse_json(line).unwrap();
+        let convto::data::Value::Object(fields) = val else {
+            panic!("expected JSON object");
+        };
+        let dest = fields
+            .iter()
+            .find(|(k, _)| k == "destination")
+            .and_then(|(_, v)| match v {
+                convto::data::Value::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap();
+        dests.insert(dest);
+    }
+    assert_eq!(
+        dests.len(),
+        4,
+        "expected 4 unique reserved destinations, got: {dests:?}"
+    );
+}

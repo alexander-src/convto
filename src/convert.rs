@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::data;
 use crate::detect::Backends;
@@ -109,7 +111,32 @@ pub fn pick_destination(
     out_dir: Option<&Path>,
     overwrite: bool,
 ) -> Result<PathBuf, String> {
-    pick_destination_inner(src, target, out_dir, overwrite, true)
+    pick_destination_inner(src, target, out_dir, overwrite, true, None)
+}
+
+fn reservation_key(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(canon_parent) = fs::canonicalize(parent) {
+        canon_parent.join(file_name)
+    } else {
+        let mut norm = PathBuf::new();
+        for comp in path.components() {
+            if comp != Component::CurDir {
+                norm.push(comp);
+            }
+        }
+        if norm.as_os_str().is_empty() {
+            path.to_path_buf()
+        } else {
+            norm
+        }
+    }
 }
 
 fn pick_destination_inner(
@@ -118,6 +145,7 @@ fn pick_destination_inner(
     out_dir: Option<&Path>,
     overwrite: bool,
     create_dir: bool,
+    reserved: Option<&Mutex<HashSet<PathBuf>>>,
 ) -> Result<PathBuf, String> {
     let dir = match out_dir {
         Some(d) => {
@@ -137,15 +165,31 @@ fn pick_destination_inner(
     let stem = stem_without_format(src);
     let ext = target.ext();
     let base = dir.join(format!("{stem}.{ext}"));
-    if overwrite && !paths_refer_to_same(src, &base) {
-        return Ok(base);
-    }
-    if !base.exists() && !paths_refer_to_same(src, &base) {
+
+    let mut guard = reserved.map(|m| m.lock().unwrap());
+    let is_claimed = |g: &Option<std::sync::MutexGuard<'_, HashSet<PathBuf>>>, p: &Path| {
+        g.as_ref()
+            .is_some_and(|set| set.contains(&reservation_key(p)))
+    };
+
+    if !paths_refer_to_same(src, &base)
+        && !is_claimed(&guard, &base)
+        && (overwrite || !base.exists())
+    {
+        if let Some(set) = guard.as_mut() {
+            set.insert(reservation_key(&base));
+        }
         return Ok(base);
     }
     for n in 1..=9999u32 {
         let candidate = dir.join(format!("{stem} ({n}).{ext}"));
-        if !candidate.exists() && !paths_refer_to_same(src, &candidate) {
+        if !candidate.exists()
+            && !paths_refer_to_same(src, &candidate)
+            && !is_claimed(&guard, &candidate)
+        {
+            if let Some(set) = guard.as_mut() {
+                set.insert(reservation_key(&candidate));
+            }
             return Ok(candidate);
         }
     }
@@ -162,14 +206,27 @@ fn pick_page_destination(
     page: usize,
     ext: &str,
     overwrite: bool,
+    reserved: Option<&Mutex<HashSet<PathBuf>>>,
 ) -> PathBuf {
+    let mut guard = reserved.map(|m| m.lock().unwrap());
+    let is_claimed = |g: &Option<std::sync::MutexGuard<'_, HashSet<PathBuf>>>, p: &Path| {
+        g.as_ref()
+            .is_some_and(|set| set.contains(&reservation_key(p)))
+    };
+
     let base = dir.join(format!("{stem}-page-{page}.{ext}"));
-    if overwrite || !base.exists() {
+    if !is_claimed(&guard, &base) && (overwrite || !base.exists()) {
+        if let Some(set) = guard.as_mut() {
+            set.insert(reservation_key(&base));
+        }
         return base;
     }
     for n in 1..=9999u32 {
         let candidate = dir.join(format!("{stem}-page-{page} ({n}).{ext}"));
-        if !candidate.exists() {
+        if !candidate.exists() && !is_claimed(&guard, &candidate) {
+            if let Some(set) = guard.as_mut() {
+                set.insert(reservation_key(&candidate));
+            }
             return candidate;
         }
     }
@@ -191,6 +248,26 @@ pub fn convert_file(
     target: Format,
     backends: &Backends,
     opts: &ConvertOptions,
+) -> Result<Outcome, String> {
+    convert_file_inner(src, target, backends, opts, None)
+}
+
+pub fn convert_file_with_reservations(
+    src: &Path,
+    target: Format,
+    backends: &Backends,
+    opts: &ConvertOptions,
+    reserved: &Mutex<HashSet<PathBuf>>,
+) -> Result<Outcome, String> {
+    convert_file_inner(src, target, backends, opts, Some(reserved))
+}
+
+fn convert_file_inner(
+    src: &Path,
+    target: Format,
+    backends: &Backends,
+    opts: &ConvertOptions,
+    reserved: Option<&Mutex<HashSet<PathBuf>>>,
 ) -> Result<Outcome, String> {
     if !src.exists() {
         return Err(format!("File not found: {}", src.display()));
@@ -224,6 +301,7 @@ pub fn convert_file(
         opts.out_dir.as_deref(),
         opts.overwrite,
         !opts.dry_run,
+        reserved,
     )?;
     let out_dir = dest
         .parent()
@@ -256,7 +334,7 @@ pub fn convert_file(
             vec![dest]
         }
         (Family::Pdf, Family::Image | Family::Document) => {
-            convert_pdf_file(src, target, out_dir, &dest, backends, opts)?
+            convert_pdf_file(src, target, out_dir, &dest, backends, opts, reserved)?
         }
         (Family::Archive, Family::Archive) => {
             convert_archive_file(src, src_fmt, target, out_dir, &dest, backends)?;
@@ -738,6 +816,7 @@ fn convert_pdf_file(
     dest: &Path,
     backends: &Backends,
     opts: &ConvertOptions,
+    reserved: Option<&Mutex<HashSet<PathBuf>>>,
 ) -> Result<Vec<PathBuf>, String> {
     let safe_src = normalize_tool_path(src);
     if target == Format::Txt {
@@ -825,7 +904,14 @@ fn convert_pdf_file(
         let final_path = if pages.len() == 1 {
             dest.to_path_buf()
         } else {
-            pick_page_destination(out_dir, &stem, idx + 1, target.ext(), opts.overwrite)
+            pick_page_destination(
+                out_dir,
+                &stem,
+                idx + 1,
+                target.ext(),
+                opts.overwrite,
+                reserved,
+            )
         };
 
         if target == Format::Webp {

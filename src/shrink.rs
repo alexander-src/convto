@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::detect::Backends;
 use crate::format::{detect_format, stem_without_format, Family, Format};
@@ -352,7 +354,32 @@ pub fn pick_shrink_destination(
     out_fmt: Format,
     opts: &ShrinkOptions,
 ) -> Result<PathBuf, String> {
-    pick_shrink_destination_inner(src, src_fmt, out_fmt, opts, !opts.dry_run)
+    pick_shrink_destination_inner(src, src_fmt, out_fmt, opts, !opts.dry_run, None)
+}
+
+fn reservation_key(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(canon_parent) = fs::canonicalize(parent) {
+        canon_parent.join(file_name)
+    } else {
+        let mut norm = PathBuf::new();
+        for comp in path.components() {
+            if comp != Component::CurDir {
+                norm.push(comp);
+            }
+        }
+        if norm.as_os_str().is_empty() {
+            path.to_path_buf()
+        } else {
+            norm
+        }
+    }
 }
 
 fn pick_shrink_destination_inner(
@@ -361,8 +388,19 @@ fn pick_shrink_destination_inner(
     out_fmt: Format,
     opts: &ShrinkOptions,
     create_dir: bool,
+    reserved: Option<&Mutex<HashSet<PathBuf>>>,
 ) -> Result<PathBuf, String> {
     if opts.in_place && src_fmt == out_fmt && opts.out_dir.is_none() {
+        if let Some(mutex) = reserved {
+            let mut set = mutex.lock().unwrap();
+            let key = reservation_key(src);
+            if !set.insert(key) {
+                return Err(format!(
+                    "Duplicate in-place destination in batch: {}",
+                    src.display()
+                ));
+            }
+        }
         return Ok(src.to_path_buf());
     }
     let dir = match &opts.out_dir {
@@ -387,13 +425,32 @@ fn pick_shrink_destination_inner(
     } else {
         dir.join(format!("{stem}.{ext}"))
     };
+
+    let mut guard = reserved.map(|m| m.lock().unwrap());
+    let is_claimed = |g: &Option<std::sync::MutexGuard<'_, HashSet<PathBuf>>>, p: &Path| {
+        g.as_ref()
+            .is_some_and(|set| set.contains(&reservation_key(p)))
+    };
+
     if opts.in_place && src_fmt == out_fmt && paths_refer_to_same(src, &base) {
+        if is_claimed(&guard, &base) {
+            return Err(format!(
+                "Duplicate in-place destination in batch: {}",
+                base.display()
+            ));
+        }
+        if let Some(set) = guard.as_mut() {
+            set.insert(reservation_key(&base));
+        }
         return Ok(base);
     }
-    if opts.overwrite && !paths_refer_to_same(src, &base) {
-        return Ok(base);
-    }
-    if !base.exists() && !paths_refer_to_same(src, &base) {
+    if !paths_refer_to_same(src, &base)
+        && !is_claimed(&guard, &base)
+        && (opts.overwrite || !base.exists())
+    {
+        if let Some(set) = guard.as_mut() {
+            set.insert(reservation_key(&base));
+        }
         return Ok(base);
     }
     let prefix = if src_fmt == out_fmt && opts.out_dir.is_none() {
@@ -403,7 +460,10 @@ fn pick_shrink_destination_inner(
     };
     for n in 1..=9999u32 {
         let cand = dir.join(format!("{prefix} ({n}).{ext}"));
-        if !cand.exists() && !paths_refer_to_same(src, &cand) {
+        if !cand.exists() && !paths_refer_to_same(src, &cand) && !is_claimed(&guard, &cand) {
+            if let Some(set) = guard.as_mut() {
+                set.insert(reservation_key(&cand));
+            }
             return Ok(cand);
         }
     }
@@ -417,6 +477,24 @@ pub fn shrink_file(
     src: &Path,
     backends: &Backends,
     opts: &ShrinkOptions,
+) -> Result<ShrinkOutcome, String> {
+    shrink_file_inner(src, backends, opts, None)
+}
+
+pub fn shrink_file_with_reservations(
+    src: &Path,
+    backends: &Backends,
+    opts: &ShrinkOptions,
+    reserved: &Mutex<HashSet<PathBuf>>,
+) -> Result<ShrinkOutcome, String> {
+    shrink_file_inner(src, backends, opts, Some(reserved))
+}
+
+fn shrink_file_inner(
+    src: &Path,
+    backends: &Backends,
+    opts: &ShrinkOptions,
+    reserved: Option<&Mutex<HashSet<PathBuf>>>,
 ) -> Result<ShrinkOutcome, String> {
     if !src.exists() {
         return Err(format!("File not found: {}", src.display()));
@@ -455,7 +533,7 @@ pub fn shrink_file(
         }
     }
 
-    let dest = pick_shrink_destination_inner(src, src_fmt, out_fmt, opts, !opts.dry_run)?;
+    let dest = pick_shrink_destination_inner(src, src_fmt, out_fmt, opts, !opts.dry_run, reserved)?;
     let out_dir = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -545,7 +623,7 @@ pub fn shrink_file(
     })
 }
 
-fn validate_shrink_pair(src: Format, out: Format) -> Result<(), String> {
+pub fn validate_shrink_pair(src: Format, out: Format) -> Result<(), String> {
     let ok = match (src.family(), out.family()) {
         (Family::Image | Family::Gif, Family::Image | Family::Gif) => matches!(
             out,

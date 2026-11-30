@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use convto::convert::{convert_file, ConvertOptions, Outcome};
+use convto::convert::{convert_file_with_reservations, ConvertOptions, Outcome};
 use convto::desktop::{
     dolphin_menu_dir, install_menus, uninstall_menus, DesktopTarget, MENU_GROUPS,
 };
@@ -15,9 +16,10 @@ use convto::detect::Backends;
 use convto::format::{detect_format, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::shrink::{
-    format_bytes, parse_size_bytes, savings_percent, shrink_file, ShrinkGoal, ShrinkOptions,
-    ShrinkOutcome, ShrinkProfile, VideoPreset,
+    format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
+    validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
 };
+use convto::walk::{item_out_dir, parse_ext_filter, walk_inputs, InputItem};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_JOBS: usize = 128;
@@ -58,6 +60,8 @@ enum CliAction {
     Shrink {
         files: Vec<String>,
         opts: ShrinkOptions,
+        recursive: bool,
+        ext_filter: Vec<String>,
         launch_gui: bool,
         jobs: Option<usize>,
         notify: bool,
@@ -67,6 +71,8 @@ enum CliAction {
         target: String,
         files: Vec<String>,
         opts: ConvertOptions,
+        recursive: bool,
+        ext_filter: Vec<String>,
         jobs: Option<usize>,
         notify: bool,
         json_output: bool,
@@ -98,6 +104,8 @@ CONVERT OPTIONS:\n\
   -f, --overwrite        Overwrite existing destination files instead of adding (1), (2)\n\
       --force            Re-encode even when input is already in the target format\n\
   -o, --out-dir <dir>    Write converted files into <dir>\n\
+  -r, --recursive        Recursively process directory inputs (skips directory symlinks)\n\
+      --ext <exts>       Filter files by extension (comma-separated or repeatable, e.g. jpg,png)\n\
   -q, --quality <1-100>  Quality preset for lossy image formats (jpg, webp, avif, jxl)\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
       --delete-source    Delete source file after a successful conversion\n\
@@ -138,6 +146,8 @@ EXAMPLES:\n\
 \n\
 OPTIONS:\n\
   -o, --out-dir <dir>    Write converted files into <dir>\n\
+  -r, --recursive        Recursively process directories (preserves subdirs under --out-dir)\n\
+      --ext <exts>       Filter files by extension (comma-separated or repeatable)\n\
   -q, --quality <1-100>  Lossy image quality (jpg, webp, avif, jxl)\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
   -f, --overwrite        Overwrite existing destination files\n\
@@ -169,6 +179,8 @@ OTHER OPTIONS:\n\
       --keep-metadata    Keep metadata instead of stripping\n\
       --in-place         Atomically replace the original file\n\
   -o, --out-dir <dir>    Write shrunk files into <dir>\n\
+  -r, --recursive        Recursively process directories (preserves subdirs under --out-dir)\n\
+      --ext <exts>       Filter files by extension (comma-separated or repeatable)\n\
   -f, --overwrite        Overwrite existing destination files\n\
       --force            Keep output even if not smaller than input\n\
   -j, --jobs <1-128>     Number of parallel worker threads\n\
@@ -267,6 +279,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut shrink_goal_flag: Option<&'static str> = None;
     let mut shrink_profile: Option<ShrinkProfile> = None;
     let mut metadata_flag: Option<&'static str> = None;
+    let mut recursive = false;
+    let mut ext_filter: Vec<String> = Vec::new();
     let mut launch_gui = false;
     let mut json_output = false;
     let mut jobs: Option<usize> = None;
@@ -375,6 +389,24 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--json" => {
                 reject_bool_value(flag, inline_val)?;
                 json_output = true;
+            }
+            "-r" | "--recursive" => {
+                reject_bool_value(flag, inline_val)?;
+                recursive = true;
+            }
+            "--ext" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--ext",
+                    "--ext requires one or more comma-separated extensions (e.g. jpg,png)",
+                )?;
+                for ext in parse_ext_filter(v)? {
+                    if !ext_filter.contains(&ext) {
+                        ext_filter.push(ext);
+                    }
+                }
             }
             "-o" | "--out-dir" => {
                 let v = take_opt_value(
@@ -653,6 +685,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             Ok(CliAction::Shrink {
                 files,
                 opts: shrink_opts,
+                recursive,
+                ext_filter,
                 launch_gui,
                 jobs,
                 notify,
@@ -670,6 +704,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 target: positional[1].clone(),
                 files: positional[2..].to_vec(),
                 opts,
+                recursive,
+                ext_filter,
                 jobs,
                 notify,
                 json_output,
@@ -685,6 +721,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 target: first.to_string(),
                 files: positional[1..].to_vec(),
                 opts,
+                recursive,
+                ext_filter,
                 jobs,
                 notify,
                 json_output,
@@ -742,6 +780,8 @@ fn main() -> ExitCode {
         CliAction::Shrink {
             files,
             opts,
+            recursive,
+            ext_filter,
             launch_gui,
             jobs,
             notify,
@@ -749,8 +789,22 @@ fn main() -> ExitCode {
         } => {
             let backends = Backends::probe();
             if launch_gui {
+                let items = match walk_inputs(&files, recursive, &ext_filter) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        if notify {
+                            send_notification(&backends, "convto error", &e, true);
+                        }
+                        return ExitCode::from(2);
+                    }
+                };
+                let gui_files: Vec<String> = items
+                    .into_iter()
+                    .map(|item| item.path.display().to_string())
+                    .collect();
                 let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("convto"));
-                match launch_shrink_gui(&exe, &files, notify, &backends) {
+                match launch_shrink_gui(&exe, &gui_files, notify, &backends) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -761,19 +815,35 @@ fn main() -> ExitCode {
                     }
                 }
             } else {
-                cmd_shrink(&files, &backends, &opts, jobs, notify, json_output)
+                let batch = BatchConfig {
+                    recursive,
+                    ext_filter: &ext_filter,
+                    jobs,
+                    notify,
+                    json_output,
+                };
+                cmd_shrink(&files, &backends, &opts, &batch)
             }
         }
         CliAction::Convert {
             target,
             files,
             opts,
+            recursive,
+            ext_filter,
             jobs,
             notify,
             json_output,
         } => {
             let backends = Backends::probe();
-            cmd_convert(&target, &files, &backends, &opts, jobs, notify, json_output)
+            let batch = BatchConfig {
+                recursive,
+                ext_filter: &ext_filter,
+                jobs,
+                notify,
+                json_output,
+            };
+            cmd_convert(&target, &files, &backends, &opts, &batch)
         }
     }
 }
@@ -1093,70 +1163,123 @@ fn cmd_uninstall(desktop: DesktopTarget, backends: &Backends) -> ExitCode {
     }
 }
 
+struct BatchConfig<'a> {
+    recursive: bool,
+    ext_filter: &'a [String],
+    jobs: Option<usize>,
+    notify: bool,
+    json_output: bool,
+}
+
 fn cmd_shrink(
     files: &[String],
     backends: &Backends,
     opts: &ShrinkOptions,
-    jobs: Option<usize>,
-    notify: bool,
-    json_output: bool,
+    batch: &BatchConfig<'_>,
 ) -> ExitCode {
     let start = Instant::now();
-    let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
-    let worker_count = jobs
+    let raw_items = match walk_inputs(files, batch.recursive, batch.ext_filter) {
+        Ok(items) => items,
+        Err(msg) => {
+            if batch.json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&msg));
+            } else {
+                eprintln!("error: {msg}");
+            }
+            if batch.notify {
+                send_notification(backends, "convto error", &msg, true);
+            }
+            return ExitCode::from(2);
+        }
+    };
+    let items: Vec<InputItem> = raw_items
+        .into_iter()
+        .filter(|item| {
+            if !item.from_dir {
+                return true;
+            }
+            match detect_format(&item.path) {
+                Some(src_fmt) => {
+                    let out_fmt = opts.target_format.unwrap_or(src_fmt);
+                    validate_shrink_pair(src_fmt, out_fmt).is_ok()
+                }
+                None => false,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        if !batch.json_output {
+            println!("No matching files found.");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let worker_count = batch
+        .jobs
         .unwrap_or_else(|| {
             thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
         })
-        .clamp(1, paths.len().max(1));
+        .clamp(1, items.len().max(1));
 
-    let results: Vec<(PathBuf, Result<ShrinkOutcome, String>)> =
-        if worker_count == 1 || paths.len() == 1 {
-            paths
-                .into_iter()
-                .map(|p| {
-                    let res = shrink_file(&p, backends, opts);
-                    (p, res)
-                })
-                .collect()
-        } else {
-            let queue = Arc::new(Mutex::new((
-                0usize,
-                Vec::<(usize, PathBuf, Result<ShrinkOutcome, String>)>::new(),
-            )));
-            let paths_arc = Arc::new(paths);
-            let backends_arc = Arc::new(backends.clone());
-            let opts_arc = Arc::new(opts.clone());
-            let mut handles = Vec::with_capacity(worker_count);
+    let reserved = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+    let results: Vec<(PathBuf, Result<ShrinkOutcome, String>)> = if worker_count == 1
+        || items.len() == 1
+    {
+        items
+            .into_iter()
+            .map(|item| {
+                let mut item_opts = opts.clone();
+                item_opts.out_dir = item_out_dir(opts.out_dir.as_deref(), item.rel_dir.as_deref());
+                let res =
+                    shrink_file_with_reservations(&item.path, backends, &item_opts, &reserved);
+                (item.path, res)
+            })
+            .collect()
+    } else {
+        let queue = Arc::new(Mutex::new((
+            0usize,
+            Vec::<(usize, PathBuf, Result<ShrinkOutcome, String>)>::new(),
+        )));
+        let items_arc = Arc::new(items);
+        let backends_arc = Arc::new(backends.clone());
+        let opts_arc = Arc::new(opts.clone());
+        let mut handles = Vec::with_capacity(worker_count);
 
-            for _ in 0..worker_count {
-                let q = Arc::clone(&queue);
-                let ps = Arc::clone(&paths_arc);
-                let bs = Arc::clone(&backends_arc);
-                let os = Arc::clone(&opts_arc);
-                handles.push(thread::spawn(move || loop {
-                    let next_idx = {
-                        let mut guard = q.lock().unwrap();
-                        if guard.0 >= ps.len() {
-                            break;
-                        }
-                        let idx = guard.0;
-                        guard.0 += 1;
-                        idx
-                    };
-                    let path = ps[next_idx].clone();
-                    let res = shrink_file(&path, &bs, &os);
-                    q.lock().unwrap().1.push((next_idx, path, res));
-                }));
-            }
-            for h in handles {
-                let _ = h.join();
-            }
-            let mut collected = std::mem::take(&mut queue.lock().unwrap().1);
-            collected.sort_by_key(|(idx, _, _)| *idx);
-            collected.into_iter().map(|(_, p, r)| (p, r)).collect()
-        };
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue);
+            let its = Arc::clone(&items_arc);
+            let bs = Arc::clone(&backends_arc);
+            let os = Arc::clone(&opts_arc);
+            let res_map = Arc::clone(&reserved);
+            handles.push(thread::spawn(move || loop {
+                let next_idx = {
+                    let mut guard = q.lock().unwrap();
+                    if guard.0 >= its.len() {
+                        break;
+                    }
+                    let idx = guard.0;
+                    guard.0 += 1;
+                    idx
+                };
+                let item = &its[next_idx];
+                let mut item_opts = (*os).clone();
+                item_opts.out_dir = item_out_dir(os.out_dir.as_deref(), item.rel_dir.as_deref());
+                let res = shrink_file_with_reservations(&item.path, &bs, &item_opts, &res_map);
+                q.lock().unwrap().1.push((next_idx, item.path.clone(), res));
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        let mut collected = std::mem::take(&mut queue.lock().unwrap().1);
+        collected.sort_by_key(|(idx, _, _)| *idx);
+        collected.into_iter().map(|(_, p, r)| (p, r)).collect()
+    };
+
+    let json_output = batch.json_output;
+    let notify = batch.notify;
 
     let mut shrunk_count = 0usize;
     let mut optimal_count = 0usize;
@@ -1288,10 +1411,10 @@ fn cmd_convert(
     files: &[String],
     backends: &Backends,
     opts: &ConvertOptions,
-    jobs: Option<usize>,
-    notify: bool,
-    json_output: bool,
+    batch: &BatchConfig<'_>,
 ) -> ExitCode {
+    let json_output = batch.json_output;
+    let notify = batch.notify;
     let Some(target) = Format::parse(target_str) else {
         let msg = format!("Unknown target format '{target_str}' (run 'convto formats')");
         if json_output {
@@ -1306,22 +1429,60 @@ fn cmd_convert(
     };
 
     let start = Instant::now();
-    let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
-    let worker_count = jobs
+    let raw_items = match walk_inputs(files, batch.recursive, batch.ext_filter) {
+        Ok(items) => items,
+        Err(msg) => {
+            if json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&msg));
+            } else {
+                eprintln!("error: {msg}");
+            }
+            if notify {
+                send_notification(backends, "convto error", &msg, true);
+            }
+            return ExitCode::from(2);
+        }
+    };
+    let items: Vec<InputItem> = raw_items
+        .into_iter()
+        .filter(|item| {
+            if !item.from_dir {
+                return true;
+            }
+            match detect_format(&item.path) {
+                Some(src_fmt) => src_fmt == target || src_fmt.valid_targets().contains(&target),
+                None => false,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        if !json_output {
+            println!("No matching files found.");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let worker_count = batch
+        .jobs
         .unwrap_or_else(|| {
             thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
         })
-        .clamp(1, paths.len().max(1));
+        .clamp(1, items.len().max(1));
 
-    let results: Vec<(PathBuf, Result<Outcome, String>)> = if worker_count == 1 || paths.len() == 1
+    let reserved = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+    let results: Vec<(PathBuf, Result<Outcome, String>)> = if worker_count == 1 || items.len() == 1
     {
-        paths
+        items
             .into_iter()
-            .map(|p| {
-                let res = convert_file(&p, target, backends, opts);
-                (p, res)
+            .map(|item| {
+                let mut item_opts = opts.clone();
+                item_opts.out_dir = item_out_dir(opts.out_dir.as_deref(), item.rel_dir.as_deref());
+                let res = convert_file_with_reservations(
+                    &item.path, target, backends, &item_opts, &reserved,
+                );
+                (item.path, res)
             })
             .collect()
     } else {
@@ -1329,29 +1490,33 @@ fn cmd_convert(
             0usize,
             Vec::<(usize, PathBuf, Result<Outcome, String>)>::new(),
         )));
-        let paths_arc = Arc::new(paths);
+        let items_arc = Arc::new(items);
         let backends_arc = Arc::new(backends.clone());
         let opts_arc = Arc::new(opts.clone());
         let mut handles = Vec::with_capacity(worker_count);
 
         for _ in 0..worker_count {
             let q = Arc::clone(&queue);
-            let ps = Arc::clone(&paths_arc);
+            let its = Arc::clone(&items_arc);
             let bs = Arc::clone(&backends_arc);
             let os = Arc::clone(&opts_arc);
+            let res_map = Arc::clone(&reserved);
             handles.push(thread::spawn(move || loop {
                 let next_idx = {
                     let mut guard = q.lock().unwrap();
-                    if guard.0 >= ps.len() {
+                    if guard.0 >= its.len() {
                         break;
                     }
                     let idx = guard.0;
                     guard.0 += 1;
                     idx
                 };
-                let path = ps[next_idx].clone();
-                let res = convert_file(&path, target, &bs, &os);
-                q.lock().unwrap().1.push((next_idx, path, res));
+                let item = &its[next_idx];
+                let mut item_opts = (*os).clone();
+                item_opts.out_dir = item_out_dir(os.out_dir.as_deref(), item.rel_dir.as_deref());
+                let res =
+                    convert_file_with_reservations(&item.path, target, &bs, &item_opts, &res_map);
+                q.lock().unwrap().1.push((next_idx, item.path.clone(), res));
             }));
         }
         for h in handles {
@@ -1964,5 +2129,50 @@ mod tests {
 
         assert!(parse_args(&svec(&["shrink", "--profile=bogus", "a.jpg"])).is_err());
         assert!(parse_args(&svec(&["shrink", "--profile=", "a.jpg"])).is_err());
+    }
+
+    #[test]
+    fn parses_recursive_and_ext_flags_and_rejects_bad_forms() {
+        let conv = parse_args(&svec(&[
+            "-r",
+            "--ext",
+            ".JSON, yaml",
+            "--ext=.toml",
+            "yaml",
+            "indir",
+        ]))
+        .unwrap();
+        let CliAction::Convert {
+            target,
+            files,
+            recursive,
+            ext_filter,
+            ..
+        } = conv
+        else {
+            panic!("expected Convert action");
+        };
+        assert_eq!(target, "yaml");
+        assert_eq!(files, vec!["indir"]);
+        assert!(recursive);
+        assert_eq!(ext_filter, vec!["json", "yaml", "toml"]);
+
+        let shrink =
+            parse_args(&svec(&["shrink", "--recursive", "--ext=png,jpg", "photos"])).unwrap();
+        let CliAction::Shrink {
+            recursive,
+            ext_filter,
+            ..
+        } = shrink
+        else {
+            panic!("expected Shrink action");
+        };
+        assert!(recursive);
+        assert_eq!(ext_filter, vec!["png", "jpg"]);
+
+        // Boolean --recursive rejects =value; empty --ext values rejected.
+        assert!(parse_args(&svec(&["--recursive=true", "yaml", "dir"])).is_err());
+        assert!(parse_args(&svec(&["--ext=", "yaml", "dir"])).is_err());
+        assert!(parse_args(&svec(&["--ext=json,,yaml", "yaml", "dir"])).is_err());
     }
 }
