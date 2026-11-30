@@ -27,6 +27,10 @@ const MAX_MP4_TOP_LEVEL_BOXES: usize = 256;
 const MAX_MP4_MOOV_BYTES: u64 = 8 * 1024 * 1024;
 const TAR_BLOCK_SIZE: u64 = 512;
 const MAX_TAR_ENTRIES: u64 = 1_000_000;
+const MAX_WASM_SECTIONS: usize = 4096;
+const MAX_WASM_CUSTOM_SECTIONS: usize = 64;
+const MAX_WASM_CUSTOM_NAME_BYTES: usize = 256;
+const MAX_XZ_TAIL_BYTES: u64 = 65_536;
 
 /// Structured metadata returned by `inspect_file` (`convto info` / `convto probe`).
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +96,20 @@ pub struct FileInfo {
     pub exec_format: Option<String>,
     pub exec_arch: Option<String>,
     pub exec_endianness: Option<String>,
+    pub wasm_version: Option<u32>,
+    pub wasm_sections: Option<Vec<(String, u32)>>,
+    pub wasm_custom_sections: Option<Vec<String>>,
+    pub zstd_content_size: Option<u64>,
+    pub zstd_window_size: Option<u64>,
+    pub zstd_single_segment: Option<bool>,
+    pub zstd_checksum: Option<bool>,
+    pub zstd_dict_id: Option<u32>,
+    pub xz_check: Option<String>,
+    pub xz_footer_valid: Option<bool>,
+    pub xz_padding_bytes: Option<u64>,
+    pub bzip2_level: Option<u8>,
+    pub bzip2_block_size_kb: Option<u32>,
+    pub parquet_footer_bytes: Option<u32>,
     pub valid_targets: Vec<Format>,
     pub shrinkable: bool,
 }
@@ -218,6 +236,45 @@ pub struct BinaryExecInfo {
     pub format: String,
     pub arch: String,
     pub endianness: &'static str,
+}
+
+/// WebAssembly binary module metadata extracted by walking LEB128 section headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmInfo {
+    pub version: u32,
+    pub sections: Vec<(String, u32)>,
+    pub custom_sections: Vec<String>,
+}
+
+/// Zstandard frame header metadata extracted per RFC 8878.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZstdInfo {
+    pub content_size: Option<u64>,
+    pub window_size: Option<u64>,
+    pub single_segment: bool,
+    pub checksum: bool,
+    pub dict_id: Option<u32>,
+}
+
+/// XZ stream header check type and tail footer/padding sanity metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XzInfo {
+    pub check_type: &'static str,
+    pub footer_valid: bool,
+    pub padding_bytes: Option<u64>,
+}
+
+/// Bzip2 stream header metadata (`BZh[1-9]`, block size `100 KB..900 KB`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bzip2Info {
+    pub level: u8,
+    pub block_size_kb: u32,
+}
+
+/// Apache Parquet container header/footer magic and metadata length check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetInfo {
+    pub footer_bytes: u32,
 }
 
 /// Pure-Rust binary and text header dimension parser for PNG, JPEG (SOF0/SOF1/SOF2+),
@@ -3205,6 +3262,448 @@ pub fn probe_binary_exec_info(bytes: &[u8]) -> Option<BinaryExecInfo> {
     None
 }
 
+// ============================================================================
+// Pure-Rust Streaming WebAssembly, Zstandard, XZ, Bzip2, and Parquet Probes
+// ============================================================================
+
+fn wasm_section_name(id: u8) -> Option<&'static str> {
+    match id {
+        0 => Some("Custom"),
+        1 => Some("Type"),
+        2 => Some("Import"),
+        3 => Some("Function"),
+        4 => Some("Table"),
+        5 => Some("Memory"),
+        6 => Some("Global"),
+        7 => Some("Export"),
+        8 => Some("Start"),
+        9 => Some("Element"),
+        10 => Some("Code"),
+        11 => Some("Data"),
+        12 => Some("DataCount"),
+        _ => None,
+    }
+}
+
+fn read_leb128_u32(bytes: &[u8]) -> Option<(u32, usize)> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for (idx, &b) in bytes.iter().enumerate().take(5) {
+        if idx == 4 && (b & 0xf0) != 0 {
+            // Overlong (> 5 bytes) or value exceeds u32::MAX.
+            return None;
+        }
+        result |= ((b & 0x7f) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Some((result, idx + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn record_wasm_section(sections: &mut Vec<(String, u32)>, name: &str) {
+    if let Some((_, count)) = sections.iter_mut().find(|(k, _)| k == name) {
+        *count = count.saturating_add(1);
+    } else {
+        sections.push((name.to_string(), 1));
+    }
+}
+
+/// Pure-Rust WebAssembly binary header and LEB128 section walker over an in-memory buffer.
+/// Validates `\0asm` magic, version `1`, every LEB128 section size, and custom section UTF-8
+/// names with strict truncation and overflow guards.
+pub fn probe_wasm_info(bytes: &[u8]) -> Option<WasmInfo> {
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" {
+        return None;
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 1 {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut sections: Vec<(String, u32)> = Vec::new();
+    let mut custom_sections: Vec<String> = Vec::new();
+    let mut walked = 0usize;
+
+    while pos < bytes.len() {
+        if walked >= MAX_WASM_SECTIONS {
+            break;
+        }
+        let sec_id = bytes[pos];
+        let sec_name = wasm_section_name(sec_id)?;
+        let (sec_size, leb_len) = read_leb128_u32(bytes.get(pos + 1..)?)?;
+        let payload_start = pos.checked_add(1)?.checked_add(leb_len)?;
+        let payload_end = payload_start.checked_add(sec_size as usize)?;
+        if payload_end > bytes.len() {
+            return None;
+        }
+        if sec_id == 0 {
+            let payload = &bytes[payload_start..payload_end];
+            let (name_len, name_leb_len) = read_leb128_u32(payload)?;
+            let name_end = (name_leb_len as u64).checked_add(name_len as u64)?;
+            if name_end > sec_size as u64 {
+                return None;
+            }
+            if (name_len as usize) <= MAX_WASM_CUSTOM_NAME_BYTES {
+                let name_slice = payload.get(name_leb_len..name_leb_len + name_len as usize)?;
+                let name = std::str::from_utf8(name_slice).ok()?;
+                if custom_sections.len() < MAX_WASM_CUSTOM_SECTIONS {
+                    custom_sections.push(name.to_string());
+                }
+            }
+        }
+        record_wasm_section(&mut sections, sec_name);
+        pos = payload_end;
+        walked += 1;
+    }
+
+    Some(WasmInfo {
+        version,
+        sections,
+        custom_sections,
+    })
+}
+
+fn probe_wasm_file(path: &Path, size_bytes: u64, prefix: &[u8]) -> Option<WasmInfo> {
+    if size_bytes < 8 || prefix.len() < 8 || &prefix[0..4] != b"\0asm" {
+        return None;
+    }
+    let version = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+    if version != 1 {
+        return None;
+    }
+    if size_bytes <= prefix.len() as u64 {
+        return probe_wasm_info(prefix);
+    }
+
+    // Stream LEB128 section headers by seeking past section payloads so large Wasm binaries
+    // never get buffered in memory.
+    let mut file = File::open(path).ok()?;
+    let mut pos = 8u64;
+    let mut sections: Vec<(String, u32)> = Vec::new();
+    let mut custom_sections: Vec<String> = Vec::new();
+    let mut hdr = [0u8; 272];
+    let mut walked = 0usize;
+
+    while pos < size_bytes {
+        if walked >= MAX_WASM_SECTIONS {
+            break;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let to_read = (size_bytes - pos).min(hdr.len() as u64) as usize;
+        let mut got = 0usize;
+        while got < to_read {
+            match file.read(&mut hdr[got..to_read]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if got < 2 {
+            return None;
+        }
+        let sec_id = hdr[0];
+        let sec_name = wasm_section_name(sec_id)?;
+        let (sec_size, leb_len) = read_leb128_u32(&hdr[1..got])?;
+        let payload_off = 1 + leb_len;
+        let payload_start = pos.checked_add(payload_off as u64)?;
+        let next_pos = payload_start.checked_add(sec_size as u64)?;
+        if next_pos > size_bytes {
+            return None;
+        }
+        if sec_id == 0 {
+            let avail = got.saturating_sub(payload_off).min(sec_size as usize);
+            let payload_head = &hdr[payload_off..payload_off + avail];
+            let (name_len, name_leb_len) = read_leb128_u32(payload_head)?;
+            let name_end = (name_leb_len as u64).checked_add(name_len as u64)?;
+            if name_end > sec_size as u64 {
+                return None;
+            }
+            if (name_len as usize) <= MAX_WASM_CUSTOM_NAME_BYTES {
+                let name_slice =
+                    payload_head.get(name_leb_len..name_leb_len + name_len as usize)?;
+                let name = std::str::from_utf8(name_slice).ok()?;
+                if custom_sections.len() < MAX_WASM_CUSTOM_SECTIONS {
+                    custom_sections.push(name.to_string());
+                }
+            }
+        }
+        record_wasm_section(&mut sections, sec_name);
+        pos = next_pos;
+        walked += 1;
+    }
+
+    Some(WasmInfo {
+        version,
+        sections,
+        custom_sections,
+    })
+}
+
+/// Pure-Rust Zstandard frame header probe per RFC 8878 (`28 B5 2F FD`).
+/// Extracts `content_size` (when present), `window_size`, `single_segment`, `checksum`, and `dict_id`.
+pub fn probe_zstd_info(bytes: &[u8]) -> Option<ZstdInfo> {
+    if bytes.len() < 5 || &bytes[0..4] != b"\x28\xb5\x2f\xfd" {
+        return None;
+    }
+    let fhd = bytes[4];
+    // RFC 8878 §3.1.1.1.1.4: Reserved bit (bit 3) MUST be zero.
+    if (fhd & 0x08) != 0 {
+        return None;
+    }
+    let fcs_flag = (fhd >> 6) & 0x03;
+    let single_segment = ((fhd >> 5) & 0x01) != 0;
+    let checksum = ((fhd >> 2) & 0x01) != 0;
+    let dict_id_flag = fhd & 0x03;
+
+    let mut pos = 5usize;
+    let mut window_size: Option<u64> = None;
+    if !single_segment {
+        let wd = *bytes.get(pos)?;
+        pos += 1;
+        let exponent = (wd >> 3) as u32;
+        let mantissa = (wd & 0x07) as u64;
+        let window_base = 1u64.checked_shl(10 + exponent)?;
+        let window_add = (window_base >> 3).checked_mul(mantissa)?;
+        window_size = Some(window_base.checked_add(window_add)?);
+    }
+
+    let dict_id_len: usize = match dict_id_flag {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let dict_slice = bytes.get(pos..pos.checked_add(dict_id_len)?)?;
+    let dict_id = match dict_id_len {
+        0 => None,
+        1 => Some(dict_slice[0] as u32),
+        2 => Some(u16::from_le_bytes([dict_slice[0], dict_slice[1]]) as u32),
+        4 => Some(u32::from_le_bytes([
+            dict_slice[0],
+            dict_slice[1],
+            dict_slice[2],
+            dict_slice[3],
+        ])),
+        _ => unreachable!(),
+    };
+    pos += dict_id_len;
+
+    let fcs_len: usize = match (fcs_flag, single_segment) {
+        (0, false) => 0,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
+    };
+    let fcs_slice = bytes.get(pos..pos.checked_add(fcs_len)?)?;
+    let content_size = match fcs_len {
+        0 => None,
+        1 => Some(fcs_slice[0] as u64),
+        2 => Some(u16::from_le_bytes([fcs_slice[0], fcs_slice[1]]) as u64 + 256),
+        4 => Some(
+            u32::from_le_bytes([fcs_slice[0], fcs_slice[1], fcs_slice[2], fcs_slice[3]]) as u64,
+        ),
+        8 => Some(u64::from_le_bytes([
+            fcs_slice[0],
+            fcs_slice[1],
+            fcs_slice[2],
+            fcs_slice[3],
+            fcs_slice[4],
+            fcs_slice[5],
+            fcs_slice[6],
+            fcs_slice[7],
+        ])),
+        _ => unreachable!(),
+    };
+
+    if single_segment {
+        window_size = content_size;
+    }
+
+    Some(ZstdInfo {
+        content_size,
+        window_size,
+        single_segment,
+        checksum,
+        dict_id,
+    })
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn parse_xz_header_check(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 || &bytes[0..6] != b"\xfd7zXZ\x00" {
+        return None;
+    }
+    if bytes[6] != 0x00 || (bytes[7] & 0xf0) != 0x00 {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if crc32_ieee(&bytes[6..8]) != stored_crc {
+        return None;
+    }
+    match bytes[7] & 0x0f {
+        0x00 => Some("None"),
+        0x01 => Some("CRC32"),
+        0x04 => Some("CRC64"),
+        0x0a => Some("SHA-256"),
+        _ => None,
+    }
+}
+
+fn validate_xz_tail(tail: &[u8], file_size: u64) -> (bool, Option<u64>) {
+    if file_size < 32 || (file_size % 4) != 0 || tail.len() < 12 || (tail.len() % 4) != 0 {
+        return (false, None);
+    }
+    let mut end = tail.len();
+    let mut padding_bytes = 0u64;
+    while end >= 4 && tail[end - 4..end] == [0, 0, 0, 0] {
+        padding_bytes += 4;
+        end -= 4;
+    }
+    if end < 12 {
+        return (false, None);
+    }
+    let footer = &tail[end - 12..end];
+    if &footer[10..12] != b"YZ" {
+        return (false, None);
+    }
+    if footer[8] != 0x00 || (footer[9] & 0xf0) != 0x00 {
+        return (false, None);
+    }
+    let stored_crc = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]);
+    if crc32_ieee(&footer[4..10]) != stored_crc {
+        return (false, None);
+    }
+    let stored_bw = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]) as u64;
+    let Some(real_bw) = stored_bw.checked_add(1).and_then(|v| v.checked_mul(4)) else {
+        return (false, None);
+    };
+    let Some(footer_offset) = file_size
+        .checked_sub(padding_bytes)
+        .and_then(|v| v.checked_sub(12))
+    else {
+        return (false, None);
+    };
+    if footer_offset < 12u64.saturating_add(real_bw) {
+        return (false, None);
+    }
+    (true, Some(padding_bytes))
+}
+
+/// Pure-Rust XZ (`.xz`) stream header and footer/padding sanity probe over an in-memory buffer.
+pub fn probe_xz_info(bytes: &[u8]) -> Option<XzInfo> {
+    let check_type = parse_xz_header_check(bytes)?;
+    let (footer_valid, padding_bytes) = validate_xz_tail(bytes, bytes.len() as u64);
+    Some(XzInfo {
+        check_type,
+        footer_valid,
+        padding_bytes,
+    })
+}
+
+fn probe_xz_file(path: &Path, size_bytes: u64, prefix: &[u8]) -> Option<XzInfo> {
+    let check_type = parse_xz_header_check(prefix)?;
+    if size_bytes <= prefix.len() as u64 {
+        let (footer_valid, padding_bytes) = validate_xz_tail(prefix, size_bytes);
+        return Some(XzInfo {
+            check_type,
+            footer_valid,
+            padding_bytes,
+        });
+    }
+    if size_bytes < 32 || (size_bytes % 4) != 0 {
+        return Some(XzInfo {
+            check_type,
+            footer_valid: false,
+            padding_bytes: None,
+        });
+    }
+    let tail_len = (size_bytes.min(MAX_XZ_TAIL_BYTES) as usize) & !3;
+    let (footer_valid, padding_bytes) = if let Ok(mut file) = File::open(path) {
+        match read_exact_at(&mut file, size_bytes - tail_len as u64, tail_len) {
+            Some(tail) => validate_xz_tail(&tail, size_bytes),
+            None => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    Some(XzInfo {
+        check_type,
+        footer_valid,
+        padding_bytes,
+    })
+}
+
+/// Pure-Rust Bzip2 (`.bz2`) stream header probe validating `BZh[1-9]` plus the 48-bit
+/// block (`1AY&SY`) or empty-stream (`17 72 45 38 50 90`) signature and reporting block size (`100..=900 KB`).
+pub fn probe_bzip2_info(bytes: &[u8]) -> Option<Bzip2Info> {
+    if bytes.len() < 10 || &bytes[0..3] != b"BZh" || !matches!(bytes[3], b'1'..=b'9') {
+        return None;
+    }
+    if &bytes[4..10] != b"1AY&SY" && &bytes[4..10] != b"\x17\x72\x45\x38\x50\x90" {
+        return None;
+    }
+    let level = bytes[3] - b'0';
+    let block_size_kb = (level as u32) * 100;
+    Some(Bzip2Info {
+        level,
+        block_size_kb,
+    })
+}
+
+/// Pure-Rust Apache Parquet (`.parquet`) header/trailer probe validating leading and trailing
+/// `PAR1` magic bytes and footer metadata length bounds over an in-memory buffer.
+pub fn probe_parquet_info(bytes: &[u8]) -> Option<ParquetInfo> {
+    if bytes.len() < 12 || &bytes[0..4] != b"PAR1" {
+        return None;
+    }
+    let n = bytes.len();
+    if &bytes[n - 4..n] != b"PAR1" {
+        return None;
+    }
+    let footer_bytes = u32::from_le_bytes([bytes[n - 8], bytes[n - 7], bytes[n - 6], bytes[n - 5]]);
+    if footer_bytes == 0 || (footer_bytes as u64) > (n as u64 - 12) {
+        return None;
+    }
+    Some(ParquetInfo { footer_bytes })
+}
+
+fn probe_parquet_file(path: &Path, size_bytes: u64, prefix: &[u8]) -> Option<ParquetInfo> {
+    if size_bytes < 12 || prefix.len() < 4 || &prefix[0..4] != b"PAR1" {
+        return None;
+    }
+    if size_bytes <= prefix.len() as u64 {
+        return probe_parquet_info(prefix);
+    }
+    let mut file = File::open(path).ok()?;
+    let tail8 = read_exact_at(&mut file, size_bytes - 8, 8)?;
+    if &tail8[4..8] != b"PAR1" {
+        return None;
+    }
+    let footer_bytes = u32::from_le_bytes([tail8[0], tail8[1], tail8[2], tail8[3]]);
+    if footer_bytes == 0 || (footer_bytes as u64) > size_bytes - 12 {
+        return None;
+    }
+    Some(ParquetInfo { footer_bytes })
+}
+
 /// Return true when a file's extension format disagrees with its binary magic bytes,
 /// while treating legitimate container overlaps (ZIP-based Office/EPUB documents,
 /// Ogg/Opus, MP4/M4A/MOV/3GP, and MKV/WebM/MKA) as matching.
@@ -3364,8 +3863,8 @@ fn needs_extended_probe(detected_format: Option<Format>, initial: &[u8], size_by
             }
             matches!(
                 initial.first(),
-                Some(b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xef | b'P')
-            )
+                Some(b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0xef)
+            ) || (initial.len() >= 2 && initial[0] == b'P' && matches!(initial[1], b'1'..=b'6'))
         }
     }
 }
@@ -3721,6 +4220,62 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         (None, None, None)
     };
 
+    let (wasm_version, wasm_sections, wasm_custom_sections) =
+        if prefix.len() >= 8 && &prefix[0..4] == b"\0asm" {
+            match probe_wasm_file(path, size_bytes, prefix) {
+                Some(w) => (Some(w.version), Some(w.sections), Some(w.custom_sections)),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
+    let (zstd_content_size, zstd_window_size, zstd_single_segment, zstd_checksum, zstd_dict_id) =
+        if prefix.len() >= 5 && &prefix[0..4] == b"\x28\xb5\x2f\xfd" {
+            match probe_zstd_info(prefix) {
+                Some(z) => (
+                    z.content_size,
+                    z.window_size,
+                    Some(z.single_segment),
+                    Some(z.checksum),
+                    z.dict_id,
+                ),
+                None => (None, None, None, None, None),
+            }
+        } else {
+            (None, None, None, None, None)
+        };
+
+    let (xz_check, xz_footer_valid, xz_padding_bytes) =
+        if prefix.len() >= 12 && &prefix[0..6] == b"\xfd7zXZ\x00" {
+            match probe_xz_file(path, size_bytes, prefix) {
+                Some(x) => (
+                    Some(x.check_type.to_string()),
+                    Some(x.footer_valid),
+                    x.padding_bytes,
+                ),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
+    let (bzip2_level, bzip2_block_size_kb) =
+        if prefix.len() >= 10 && &prefix[0..3] == b"BZh" && matches!(prefix[3], b'1'..=b'9') {
+            match probe_bzip2_info(prefix) {
+                Some(b) => (Some(b.level), Some(b.block_size_kb)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+    let parquet_footer_bytes = if prefix.len() >= 4 && &prefix[0..4] == b"PAR1" {
+        probe_parquet_file(path, size_bytes, prefix).map(|p| p.footer_bytes)
+    } else {
+        None
+    };
+
     let valid_targets = match detected_format {
         Some(fmt) => fmt
             .valid_targets()
@@ -3804,6 +4359,20 @@ pub fn inspect_file(path: &Path, backends: &Backends) -> Result<FileInfo, String
         exec_format,
         exec_arch,
         exec_endianness,
+        wasm_version,
+        wasm_sections,
+        wasm_custom_sections,
+        zstd_content_size,
+        zstd_window_size,
+        zstd_single_segment,
+        zstd_checksum,
+        zstd_dict_id,
+        xz_check,
+        xz_footer_valid,
+        xz_padding_bytes,
+        bzip2_level,
+        bzip2_block_size_kb,
+        parquet_footer_bytes,
         valid_targets,
         shrinkable,
     })
@@ -5425,5 +5994,252 @@ mod tests {
         assert_eq!(pe_info.exec_format.as_deref(), Some("PE32"));
         assert_eq!(pe_info.exec_arch.as_deref(), Some("x86"));
         assert_eq!(pe_info.exec_endianness.as_deref(), Some("little"));
+    }
+
+    fn encode_leb128_u32(mut v: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_wasm_section(buf: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        buf.push(id);
+        encode_leb128_u32(payload.len() as u32, buf);
+        buf.extend_from_slice(payload);
+    }
+
+    fn push_wasm_custom(buf: &mut Vec<u8>, name: &str, body: &[u8]) {
+        let mut payload = Vec::new();
+        encode_leb128_u32(name.len() as u32, &mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        payload.extend_from_slice(body);
+        push_wasm_section(buf, 0, &payload);
+    }
+
+    fn make_xz_fixture(
+        check_id: u8,
+        middle_blocks: usize,
+        trailing_padding_bytes: usize,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // 12-byte Stream Header
+        buf.extend_from_slice(b"\xfd7zXZ\x00");
+        let flags = [0x00u8, check_id];
+        buf.extend_from_slice(&flags);
+        buf.extend_from_slice(&crc32_ieee(&flags).to_le_bytes());
+
+        // Minimal valid-length Index area (8 bytes = (1+1)*4) + optional middle payload
+        let middle_len = middle_blocks * 4;
+        buf.resize(buf.len() + middle_len + 8, 0x00);
+
+        // 12-byte Stream Footer (stored backward size = 1 -> real 8 bytes)
+        let mut footer_body = [0u8; 6];
+        footer_body[0..4].copy_from_slice(&1u32.to_le_bytes());
+        footer_body[4..6].copy_from_slice(&flags);
+        buf.extend_from_slice(&crc32_ieee(&footer_body).to_le_bytes());
+        buf.extend_from_slice(&footer_body);
+        buf.extend_from_slice(b"YZ");
+
+        // Optional trailing 4-byte-aligned NUL stream padding
+        buf.resize(buf.len() + trailing_padding_bytes, 0x00);
+        buf
+    }
+
+    #[test]
+    fn probes_wasm_streaming_sections_custom_names_and_rejects_malformed() {
+        let dir = TempDir::new("wasm_probe");
+
+        // Minimal empty valid Wasm module (8 bytes).
+        let empty = b"\0asm\x01\x00\x00\x00";
+        assert_eq!(
+            probe_wasm_info(empty),
+            Some(WasmInfo {
+                version: 1,
+                sections: Vec::new(),
+                custom_sections: Vec::new(),
+            })
+        );
+
+        // Large (> 4 KiB) Wasm module exercising seek-based streaming past a 6 KiB Code section
+        // followed by trailing Custom sections (`name`, `producers`, `target_features`).
+        let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+        push_wasm_section(&mut wasm, 1, &[0x00]); // Type
+        push_wasm_section(&mut wasm, 2, &[0x00]); // Import
+        push_wasm_section(&mut wasm, 3, &[0x00]); // Function
+        push_wasm_section(&mut wasm, 7, &[0x00]); // Export
+        let big_code = vec![0x01u8; 6144];
+        push_wasm_section(&mut wasm, 10, &big_code); // Code
+        push_wasm_custom(&mut wasm, "name", b"\x01\x02hi");
+        push_wasm_custom(&mut wasm, "producers", b"\x00");
+        push_wasm_custom(&mut wasm, "target_features", b"\x01");
+
+        let wasm_path = dir.path.join("app.wasm");
+        fs::write(&wasm_path, &wasm).unwrap();
+        let info = inspect_file(&wasm_path, &Backends::default()).unwrap();
+        assert_eq!(info.wasm_version, Some(1));
+        assert_eq!(
+            info.wasm_sections.as_deref(),
+            Some(
+                &[
+                    ("Type".to_string(), 1),
+                    ("Import".to_string(), 1),
+                    ("Function".to_string(), 1),
+                    ("Export".to_string(), 1),
+                    ("Code".to_string(), 1),
+                    ("Custom".to_string(), 3),
+                ][..]
+            )
+        );
+        assert_eq!(
+            info.wasm_custom_sections.as_deref(),
+            Some(
+                &[
+                    "name".to_string(),
+                    "producers".to_string(),
+                    "target_features".to_string(),
+                ][..]
+            )
+        );
+
+        // Malformed cases: wrong version, invalid section ID, overflowing 5-byte LEB128,
+        // truncated section payload, custom section name_len > section_size, invalid UTF-8 name.
+        assert_eq!(probe_wasm_info(b"\0asm\x02\x00\x00\x00"), None);
+        assert_eq!(probe_wasm_info(b"\0asm\x01\x00\x00\x00\x0d\x00"), None);
+        assert_eq!(
+            probe_wasm_info(b"\0asm\x01\x00\x00\x00\x01\x80\x80\x80\x80\x10"),
+            None
+        );
+        assert_eq!(probe_wasm_info(b"\0asm\x01\x00\x00\x00\x0a\x7f\x00"), None);
+        // Custom section declaring section_size=2, name_len=5 (exceeds section_size!).
+        assert_eq!(probe_wasm_info(b"\0asm\x01\x00\x00\x00\x00\x02\x05a"), None);
+        // Custom section with invalid UTF-8 name bytes.
+        assert_eq!(
+            probe_wasm_info(b"\0asm\x01\x00\x00\x00\x00\x03\x02\xff\xfe"),
+            None
+        );
+    }
+
+    #[test]
+    fn probes_zstd_xz_bzip2_and_parquet_headers_and_rejects_malformed() {
+        let dir = TempDir::new("bin_probes");
+
+        // 1. Zstandard: non-single-segment with window descriptor, checksum, no content size.
+        // FHD=0x04 (fcs=0, single=0, checksum=1, dict=0), WD=0x58 (exp=11, mant=0 -> 2 MiB).
+        let zst1 = probe_zstd_info(&[0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58]).unwrap();
+        assert_eq!(zst1.content_size, None);
+        assert_eq!(zst1.window_size, Some(2 * 1024 * 1024));
+        assert!(!zst1.single_segment);
+        assert!(zst1.checksum);
+        assert_eq!(zst1.dict_id, None);
+
+        // Zstandard: single-segment with 2-byte FCS (+256 offset = 300) and 4-byte dict_id.
+        // FHD: fcs_flag=1 (0x40) | single_segment (0x20) | checksum=0 | dict_id_flag=3 (0x03) = 0x63.
+        let mut zst2_bytes = vec![0x28, 0xb5, 0x2f, 0xfd, 0x63];
+        zst2_bytes.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        zst2_bytes.extend_from_slice(&44u16.to_le_bytes()); // 44 + 256 = 300
+        let zst2 = probe_zstd_info(&zst2_bytes).unwrap();
+        assert_eq!(zst2.content_size, Some(300));
+        assert_eq!(zst2.window_size, Some(300));
+        assert!(zst2.single_segment);
+        assert!(!zst2.checksum);
+        assert_eq!(zst2.dict_id, Some(0x1234_5678));
+
+        // Zstandard: 1-byte FCS (single_segment=1, fcs_flag=0) and 8-byte FCS (fcs_flag=3).
+        let zst_1b = probe_zstd_info(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 42]).unwrap();
+        assert_eq!(zst_1b.content_size, Some(42));
+        let mut zst_8b = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe4]; // fcs=3, single=1, checksum=1
+        zst_8b.extend_from_slice(&5_000_000_000u64.to_le_bytes());
+        let zst_8b_info = probe_zstd_info(&zst_8b).unwrap();
+        assert_eq!(zst_8b_info.content_size, Some(5_000_000_000));
+        assert!(zst_8b_info.checksum);
+
+        // Zstandard malformed: reserved bit set (0x08) or truncated FCS.
+        assert_eq!(probe_zstd_info(&[0x28, 0xb5, 0x2f, 0xfd, 0x08, 0x58]), None);
+        assert_eq!(probe_zstd_info(&[0x28, 0xb5, 0x2f, 0xfd, 0x64, 0x01]), None);
+
+        // 2. XZ: all 4 check types + streaming > 4 KiB file with 8-byte NUL padding + bad footer.
+        for (check_id, expected_name) in [
+            (0x00u8, "None"),
+            (0x01u8, "CRC32"),
+            (0x04u8, "CRC64"),
+            (0x0au8, "SHA-256"),
+        ] {
+            let xz_buf = make_xz_fixture(check_id, 2, 0);
+            let info = probe_xz_info(&xz_buf).unwrap();
+            assert_eq!(info.check_type, expected_name);
+            assert!(info.footer_valid);
+            assert_eq!(info.padding_bytes, Some(0));
+        }
+
+        let big_xz = make_xz_fixture(0x04, 1500, 8); // > 6 KiB + 8 B aligned stream padding
+        let big_xz_path = dir.path.join("archive.xz");
+        fs::write(&big_xz_path, &big_xz).unwrap();
+        let xz_file_info = inspect_file(&big_xz_path, &Backends::default()).unwrap();
+        assert_eq!(xz_file_info.xz_check.as_deref(), Some("CRC64"));
+        assert_eq!(xz_file_info.xz_footer_valid, Some(true));
+        assert_eq!(xz_file_info.xz_padding_bytes, Some(8));
+
+        // Corrupt XZ footer (non-4-byte aligned padding -> footer_valid = false).
+        let mut unaligned_xz = make_xz_fixture(0x01, 2, 0);
+        unaligned_xz.push(0x00);
+        let unaligned_info = probe_xz_info(&unaligned_xz).unwrap();
+        assert_eq!(unaligned_info.check_type, "CRC32");
+        assert!(!unaligned_info.footer_valid);
+        assert_eq!(unaligned_info.padding_bytes, None);
+
+        // Corrupt XZ header CRC32 -> rejected completely (None).
+        let mut bad_hdr_xz = make_xz_fixture(0x04, 1, 0);
+        bad_hdr_xz[8] ^= 0xff;
+        assert_eq!(probe_xz_info(&bad_hdr_xz), None);
+
+        // 3. Bzip2: levels 1..=9 (100 KB..900 KB), data block + empty stream, false positives rejected.
+        for lvl in 1u8..=9 {
+            let mut b = b"BZh01AY&SYxxxx".to_vec();
+            b[3] = b'0' + lvl;
+            let info = probe_bzip2_info(&b).unwrap();
+            assert_eq!(info.level, lvl);
+            assert_eq!(info.block_size_kb, (lvl as u32) * 100);
+        }
+        let empty_bz2 = b"BZh9\x17\x72\x45\x38\x50\x90\x00\x00\x00\x00";
+        assert_eq!(
+            probe_bzip2_info(empty_bz2),
+            Some(Bzip2Info {
+                level: 9,
+                block_size_kb: 900,
+            })
+        );
+        assert_eq!(probe_bzip2_info(b"BZh01AY&SYxxxx"), None);
+        assert_eq!(probe_bzip2_info(b"BZh9notbzip2!!"), None);
+        assert_eq!(probe_bzip2_info(b"BZh9"), None);
+
+        // 4. Parquet: in-memory + large (> 4 KiB) streaming file + invalid/overflowing footer.
+        let mut pq = Vec::new();
+        pq.extend_from_slice(b"PAR1");
+        pq.resize(4 + 6000, 0xaa); // row group payload
+        let footer_meta = vec![0x15u8; 48];
+        pq.extend_from_slice(&footer_meta);
+        pq.extend_from_slice(&(footer_meta.len() as u32).to_le_bytes());
+        pq.extend_from_slice(b"PAR1");
+
+        let pq_path = dir.path.join("events.parquet");
+        fs::write(&pq_path, &pq).unwrap();
+        let pq_info = inspect_file(&pq_path, &Backends::default()).unwrap();
+        assert_eq!(pq_info.parquet_footer_bytes, Some(48));
+
+        // Malformed Parquet: missing trailing PAR1, footer_len == 0, footer_len > file_size - 12.
+        let mut bad_pq_tail = pq.clone();
+        *bad_pq_tail.last_mut().unwrap() = b'2';
+        assert_eq!(probe_parquet_info(&bad_pq_tail), None);
+        assert_eq!(probe_parquet_info(b"PAR1\x00\x00\x00\x00PAR1"), None);
+        assert_eq!(probe_parquet_info(b"PAR1\x01\x00\x00\x00PAR1"), None);
+        assert_eq!(probe_parquet_info(b"PAR1abcd\x99\x00\x00\x00PAR1"), None);
     }
 }

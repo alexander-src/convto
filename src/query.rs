@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -7,7 +8,7 @@ use crate::data::{
     emit_xml_with_options, emit_yaml_with_options, parse_data, parse_json, DataFormatOptions,
     Value,
 };
-use crate::format::{detect_format, Family};
+use crate::format::{detect_format, Family, Format};
 
 const MAX_QUERY_SEGMENTS: usize = 256;
 
@@ -424,8 +425,798 @@ pub fn eval_query(root: &Value, path: &QueryPath) -> Option<Value> {
     }
 }
 
+/// Comparison operator supported in `--where` filter predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
+}
+
+/// Typed literal on the right-hand side of a `--where` predicate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WhereLiteral {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    QuotedStr(String),
+}
+
+impl WhereLiteral {
+    fn as_contains_needle(&self) -> Option<String> {
+        match self {
+            Self::Null => None,
+            Self::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+            Self::Int(i) => Some(i.to_string()),
+            Self::Float(f) => Some(f.to_string()),
+            Self::Str(s) | Self::QuotedStr(s) => Some(s.clone()),
+        }
+    }
+}
+
+/// Parsed `--where` filter predicate (`<field> <op> <literal>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhereClause {
+    pub field: QueryPath,
+    pub op: CompareOp,
+    pub value: WhereLiteral,
+}
+
+/// Parsed `--select` field projection entry preserving output key name and source path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectField {
+    pub key: String,
+    pub path: QueryPath,
+}
+
+/// Composable row/array/object pipeline options for `convto query`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueryOptions {
+    pub where_clauses: Vec<WhereClause>,
+    pub select: Vec<SelectField>,
+    pub sort_by: Option<QueryPath>,
+    pub desc: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub count: bool,
+}
+
+impl QueryOptions {
+    pub fn is_empty(&self) -> bool {
+        self.where_clauses.is_empty()
+            && self.select.is_empty()
+            && self.sort_by.is_none()
+            && !self.desc
+            && self.limit.is_none()
+            && self.offset.is_none()
+            && !self.count
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NumVal {
+    Int(i64),
+    Float(f64),
+}
+
+fn parse_strict_number(raw: &str) -> Option<NumVal> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let start = if bytes[0] == b'-' { 1 } else { 0 };
+    if start >= bytes.len() || !bytes[start].is_ascii_digit() {
+        return None;
+    }
+    let is_int_syntax = if bytes[start] == b'0' {
+        start + 1 == bytes.len()
+    } else {
+        bytes[start..].iter().all(|b| b.is_ascii_digit())
+    };
+    if is_int_syntax {
+        if let Ok(i) = s.parse::<i64>() {
+            return Some(NumVal::Int(i));
+        }
+    }
+    // Reject leading-zero non-fractional strings such as "00123" so IDs/ZIPs stay strings.
+    if bytes[start] == b'0'
+        && start + 1 < bytes.len()
+        && !matches!(bytes[start + 1], b'.' | b'e' | b'E')
+    {
+        return None;
+    }
+    if !bytes[start..]
+        .iter()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let f = s.parse::<f64>().ok()?;
+    if f.is_finite() {
+        Some(NumVal::Float(f))
+    } else {
+        None
+    }
+}
+
+fn cmp_i64_f64(i: i64, f: f64) -> Ordering {
+    // 2^63 is exactly representable in IEEE-754 f64; i64::MAX is 2^63 - 1.
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if f < (i64::MIN as f64) {
+        return Ordering::Greater;
+    }
+    if f >= TWO_POW_63 {
+        return Ordering::Less;
+    }
+    let trunc = f.trunc();
+    let trunc_i = trunc as i64;
+    match i.cmp(&trunc_i) {
+        Ordering::Equal => {
+            if f == trunc {
+                Ordering::Equal
+            } else if f > trunc {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        ord => ord,
+    }
+}
+
+fn cmp_numbers(a: NumVal, b: NumVal) -> Ordering {
+    match (a, b) {
+        (NumVal::Int(x), NumVal::Int(y)) => x.cmp(&y),
+        (NumVal::Float(x), NumVal::Float(y)) => {
+            if x == y {
+                Ordering::Equal
+            } else if x < y {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (NumVal::Int(x), NumVal::Float(y)) => cmp_i64_f64(x, y),
+        (NumVal::Float(x), NumVal::Int(y)) => cmp_i64_f64(y, x).reverse(),
+    }
+}
+
+fn parse_where_literal(rhs: &str) -> Result<WhereLiteral, String> {
+    let s = rhs.trim();
+    if s.is_empty() {
+        return Err("missing value after operator in --where expression".to_string());
+    }
+    let bytes = s.as_bytes();
+    if bytes[0] == b'"' {
+        let mut pos = 0usize;
+        let decoded = parse_double_quoted_key(s, &mut pos)
+            .map_err(|e| format!("invalid double-quoted value in --where: {e}"))?;
+        if !s[pos..].trim().is_empty() {
+            return Err(format!(
+                "unexpected trailing characters after quoted value in --where: '{}'",
+                s[pos..].trim()
+            ));
+        }
+        return Ok(WhereLiteral::QuotedStr(decoded));
+    }
+    if bytes[0] == b'\'' {
+        let mut pos = 0usize;
+        let decoded = parse_single_quoted_key(s, &mut pos)
+            .map_err(|e| format!("invalid single-quoted value in --where: {e}"))?;
+        if !s[pos..].trim().is_empty() {
+            return Err(format!(
+                "unexpected trailing characters after quoted value in --where: '{}'",
+                s[pos..].trim()
+            ));
+        }
+        return Ok(WhereLiteral::QuotedStr(decoded));
+    }
+    match s {
+        "null" => Ok(WhereLiteral::Null),
+        "true" => Ok(WhereLiteral::Bool(true)),
+        "false" => Ok(WhereLiteral::Bool(false)),
+        _ => match parse_strict_number(s) {
+            Some(NumVal::Int(i)) => Ok(WhereLiteral::Int(i)),
+            Some(NumVal::Float(f)) => Ok(WhereLiteral::Float(f)),
+            None => Ok(WhereLiteral::Str(s.to_string())),
+        },
+    }
+}
+
+/// Parse a `--where` filter expression such as `status==200`, `latency_ms>=50`,
+/// `user.role!=guest`, or `path~=/api`.
+pub fn parse_where_clause(raw: &str) -> Result<WhereClause, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty --where expression".to_string());
+    }
+    let bytes = s.as_bytes();
+    let mut bracket_depth: usize = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut found: Option<(CompareOp, usize, usize)> = None;
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if bracket_depth == 0 {
+            let next = bytes.get(i + 1).copied();
+            let next2 = bytes.get(i + 2).copied();
+            match b {
+                b'=' => {
+                    if next == Some(b'=') {
+                        if next2 == Some(b'=') {
+                            return Err("invalid operator '===' in --where expression (use '==')"
+                                .to_string());
+                        }
+                        found = Some((CompareOp::Eq, i, i + 2));
+                        break;
+                    }
+                    if next == Some(b'~') {
+                        return Err(
+                            "invalid operator '=~' in --where expression (use '~=' for substring/contains match)"
+                                .to_string(),
+                        );
+                    }
+                    return Err(
+                        "invalid operator '=' in --where expression (use '==' for equality)"
+                            .to_string(),
+                    );
+                }
+                b'!' => {
+                    if next == Some(b'=') {
+                        if next2 == Some(b'=') {
+                            return Err("invalid operator '!==' in --where expression (use '!=')"
+                                .to_string());
+                        }
+                        found = Some((CompareOp::Ne, i, i + 2));
+                        break;
+                    }
+                    return Err(
+                        "invalid operator '!' in --where expression (use '!=' for inequality)"
+                            .to_string(),
+                    );
+                }
+                b'~' => {
+                    if next == Some(b'=') {
+                        found = Some((CompareOp::Contains, i, i + 2));
+                        break;
+                    }
+                    return Err(
+                        "invalid operator '~' in --where expression (use '~=' for substring/contains match)"
+                            .to_string(),
+                    );
+                }
+                b'<' => {
+                    if next == Some(b'=') {
+                        found = Some((CompareOp::Le, i, i + 2));
+                        break;
+                    }
+                    if matches!(next, Some(b'<' | b'>')) {
+                        return Err(format!(
+                            "invalid operator '{}' in --where expression (supported: ==, !=, <, <=, >, >=, ~=)",
+                            &s[i..i + 2]
+                        ));
+                    }
+                    found = Some((CompareOp::Lt, i, i + 1));
+                    break;
+                }
+                b'>' => {
+                    if next == Some(b'=') {
+                        found = Some((CompareOp::Ge, i, i + 2));
+                        break;
+                    }
+                    if next == Some(b'>') {
+                        return Err(
+                            "invalid operator '>>' in --where expression (supported: ==, !=, <, <=, >, >=, ~=)"
+                                .to_string(),
+                        );
+                    }
+                    found = Some((CompareOp::Gt, i, i + 1));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    let Some((op, op_start, op_end)) = found else {
+        return Err(format!(
+            "invalid --where expression '{s}': expected operator (==, !=, <, <=, >, >=, or ~=)"
+        ));
+    };
+    let lhs = s[..op_start].trim();
+    if lhs.is_empty() {
+        return Err(format!(
+            "missing field path before operator in --where expression '{s}'"
+        ));
+    }
+    let rhs = s[op_end..].trim();
+    if rhs.is_empty() {
+        return Err(format!(
+            "missing value after operator in --where expression '{s}'"
+        ));
+    }
+    let field =
+        parse_query_path(lhs).map_err(|e| format!("invalid field path in --where '{s}': {e}"))?;
+    let value = parse_where_literal(rhs)?;
+    Ok(WhereClause { field, op, value })
+}
+
+/// Parse a comma-separated `--select` field list (preserving user-specified field order).
+pub fn parse_select_fields(raw: &str) -> Result<Vec<SelectField>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("--select requires one or more comma-separated field paths".to_string());
+    }
+    let bytes = s.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut bracket_depth: usize = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'[' {
+            bracket_depth += 1;
+        } else if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if b == b',' && bracket_depth == 0 {
+            parts.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+
+    let mut fields = Vec::with_capacity(parts.len());
+    for piece in parts {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            return Err(format!("empty field name in --select '{raw}'"));
+        }
+        let path = parse_query_path(trimmed)
+            .map_err(|e| format!("invalid field '{trimmed}' in --select: {e}"))?;
+        if path.segments.is_empty() {
+            return Err(format!(
+                "invalid field '{trimmed}' in --select: root selector cannot be projected as a key"
+            ));
+        }
+        let key = if path.segments.len() == 1 {
+            if let PathSegment::Key(ref k) = path.segments[0] {
+                k.clone()
+            } else {
+                normalize_select_key(trimmed)
+            }
+        } else {
+            normalize_select_key(trimmed)
+        };
+        if !fields.iter().any(|f: &SelectField| f.key == key) {
+            fields.push(SelectField { key, path });
+        }
+    }
+    Ok(fields)
+}
+
+fn normalize_select_key(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("$.") {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix('.') {
+        rest.to_string()
+    } else if let Some(rest) = raw.strip_prefix("$[") {
+        format!("[{rest}")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn value_kind_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Int(_) => "int",
+        Value::Float(_) => "float",
+        Value::Str(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn resolve_non_wildcard_ref<'a>(root: &'a Value, path: &QueryPath) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in &path.segments {
+        cur = step_single(cur, seg)?;
+    }
+    Some(cur)
+}
+
+fn has_wildcard(path: &QueryPath) -> bool {
+    path.segments
+        .iter()
+        .any(|seg| matches!(seg, PathSegment::Wildcard))
+}
+
+fn value_as_num(val: &Value, coerce_strings: bool) -> Option<NumVal> {
+    match val {
+        Value::Int(i) => Some(NumVal::Int(*i)),
+        Value::Float(f) if f.is_finite() => Some(NumVal::Float(*f)),
+        Value::Str(s) if coerce_strings => parse_strict_number(s),
+        _ => None,
+    }
+}
+
+fn literal_as_num(lit: &WhereLiteral) -> Option<NumVal> {
+    match lit {
+        WhereLiteral::Int(i) => Some(NumVal::Int(*i)),
+        WhereLiteral::Float(f) if f.is_finite() => Some(NumVal::Float(*f)),
+        _ => None,
+    }
+}
+
+fn value_eq_literal(lhs: &Value, rhs: &WhereLiteral, coerce_strings: bool) -> bool {
+    match (lhs, rhs) {
+        (Value::Null, WhereLiteral::Null) => true,
+        (Value::Str(s), WhereLiteral::Null) if coerce_strings && s.is_empty() => true,
+        (Value::Bool(a), WhereLiteral::Bool(b)) => a == b,
+        (Value::Str(s), WhereLiteral::Bool(b)) if coerce_strings => {
+            matches!(
+                (s.trim(), *b),
+                ("true" | "TRUE" | "True", true) | ("false" | "FALSE" | "False", false)
+            )
+        }
+        (Value::Str(a), WhereLiteral::Str(b) | WhereLiteral::QuotedStr(b)) => a == b,
+        _ => {
+            if let (Some(a), Some(b)) = (value_as_num(lhs, coerce_strings), literal_as_num(rhs)) {
+                cmp_numbers(a, b) == Ordering::Equal
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn eval_where_on_value(
+    lhs: &Value,
+    op: CompareOp,
+    rhs: &WhereLiteral,
+    coerce_strings: bool,
+) -> bool {
+    match op {
+        CompareOp::Eq => value_eq_literal(lhs, rhs, coerce_strings),
+        CompareOp::Ne => !value_eq_literal(lhs, rhs, coerce_strings),
+        CompareOp::Contains => match lhs {
+            Value::Str(s) => match rhs.as_contains_needle() {
+                Some(needle) => s.contains(&needle),
+                None => false,
+            },
+            Value::Array(items) => items
+                .iter()
+                .any(|item| value_eq_literal(item, rhs, coerce_strings)),
+            _ => false,
+        },
+        CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+            if matches!(lhs, Value::Null) || matches!(rhs, WhereLiteral::Null) {
+                return false;
+            }
+            let ord = if let (Some(a), Some(b)) =
+                (value_as_num(lhs, coerce_strings), literal_as_num(rhs))
+            {
+                cmp_numbers(a, b)
+            } else if let (Value::Str(a), WhereLiteral::Str(b) | WhereLiteral::QuotedStr(b)) =
+                (lhs, rhs)
+            {
+                a.cmp(b)
+            } else if let (Value::Bool(a), WhereLiteral::Bool(b)) = (lhs, rhs) {
+                a.cmp(b)
+            } else {
+                return false;
+            };
+            match op {
+                CompareOp::Lt => ord == Ordering::Less,
+                CompareOp::Le => ord != Ordering::Greater,
+                CompareOp::Gt => ord == Ordering::Greater,
+                CompareOp::Ge => ord != Ordering::Less,
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn matches_where_clause(item: &Value, clause: &WhereClause, coerce_strings: bool) -> bool {
+    if has_wildcard(&clause.field) {
+        let owned = eval_query(item, &clause.field);
+        let lhs = owned.as_ref().unwrap_or(&Value::Null);
+        eval_where_on_value(lhs, clause.op, &clause.value, coerce_strings)
+    } else {
+        let lhs = resolve_non_wildcard_ref(item, &clause.field).unwrap_or(&Value::Null);
+        eval_where_on_value(lhs, clause.op, &clause.value, coerce_strings)
+    }
+}
+
+#[derive(Debug)]
+enum SortKey {
+    Bool(bool),
+    Number(NumVal),
+    Str(String),
+    Complex(String),
+    Null,
+}
+
+impl SortKey {
+    fn from_value(val: Option<&Value>, coerce_strings: bool) -> Self {
+        let Some(v) = val else {
+            return Self::Null;
+        };
+        match v {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Int(i) => Self::Number(NumVal::Int(*i)),
+            Value::Float(f) if f.is_finite() => Self::Number(NumVal::Float(*f)),
+            Value::Float(_) => Self::Null,
+            Value::Str(s) => {
+                if coerce_strings {
+                    if s.is_empty() {
+                        return Self::Null;
+                    }
+                    if let Some(n) = parse_strict_number(s) {
+                        return Self::Number(n);
+                    }
+                }
+                Self::Str(s.clone())
+            }
+            Value::Array(_) | Value::Object(_) => Self::Complex(emit_json_with_options(
+                v,
+                &DataFormatOptions {
+                    compact: true,
+                    sort_keys: true,
+                    indent: None,
+                },
+            )),
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Bool(_) => 0,
+            Self::Number(_) => 1,
+            Self::Str(_) => 2,
+            Self::Complex(_) => 3,
+            Self::Null => 4,
+        }
+    }
+
+    fn cmp_nulls_last(&self, other: &Self, desc: bool) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Greater,
+            (_, Self::Null) => Ordering::Less,
+            _ => {
+                let ord = match (self, other) {
+                    (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+                    (Self::Number(a), Self::Number(b)) => cmp_numbers(*a, *b),
+                    (Self::Str(a), Self::Str(b)) => a.cmp(b),
+                    (Self::Complex(a), Self::Complex(b)) => a.cmp(b),
+                    _ => self.rank().cmp(&other.rank()),
+                };
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+        }
+    }
+}
+
+fn project_object(obj: &Value, fields: &[SelectField]) -> Value {
+    let mut out = Vec::with_capacity(fields.len());
+    for field in fields {
+        let val = if has_wildcard(&field.path) {
+            eval_query(obj, &field.path).unwrap_or(Value::Null)
+        } else {
+            resolve_non_wildcard_ref(obj, &field.path)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        out.push((field.key.clone(), val));
+    }
+    Value::Object(out)
+}
+
+/// Apply composable `QueryOptions` (`--where`, `--sort-by`/`--desc`, `--offset`/`--limit`,
+/// `--select`, `--count`) to an extracted `Value` with strict JSON-style scalar typing.
+pub fn apply_query_options(val: Value, opts: &QueryOptions) -> Result<Value, String> {
+    apply_query_options_with_coercion(val, opts, false)
+}
+
+/// Apply composable `QueryOptions` with optional string-to-scalar coercion for string-only
+/// formats such as CSV, TSV, XML, and ENV.
+pub fn apply_query_options_with_coercion(
+    mut val: Value,
+    opts: &QueryOptions,
+    coerce_strings: bool,
+) -> Result<Value, String> {
+    if opts.desc && opts.sort_by.is_none() {
+        return Err("'--desc' requires '--sort-by <field>'".to_string());
+    }
+    if opts.is_empty() {
+        return Ok(val);
+    }
+
+    if !opts.where_clauses.is_empty() {
+        let Value::Array(items) = val else {
+            return Err(format!(
+                "'--where' requires an array result (got {})",
+                value_kind_name(&val)
+            ));
+        };
+        let filtered: Vec<Value> = items
+            .into_iter()
+            .filter(|item| {
+                opts.where_clauses
+                    .iter()
+                    .all(|clause| matches_where_clause(item, clause, coerce_strings))
+            })
+            .collect();
+        val = Value::Array(filtered);
+    }
+
+    if let Some(ref sort_path) = opts.sort_by {
+        let Value::Array(items) = val else {
+            return Err(format!(
+                "'--sort-by' requires an array result (got {})",
+                value_kind_name(&val)
+            ));
+        };
+        let wildcard = has_wildcard(sort_path);
+        let mut keyed: Vec<(SortKey, Value)> = items
+            .into_iter()
+            .map(|item| {
+                let key = if wildcard {
+                    let owned = eval_query(&item, sort_path);
+                    SortKey::from_value(owned.as_ref(), coerce_strings)
+                } else {
+                    SortKey::from_value(resolve_non_wildcard_ref(&item, sort_path), coerce_strings)
+                };
+                (key, item)
+            })
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| a.cmp_nulls_last(b, opts.desc));
+        val = Value::Array(keyed.into_iter().map(|(_, item)| item).collect());
+    }
+
+    if let Some(offset) = opts.offset {
+        let Value::Array(items) = val else {
+            return Err(format!(
+                "'--offset' requires an array result (got {})",
+                value_kind_name(&val)
+            ));
+        };
+        val = Value::Array(items.into_iter().skip(offset).collect());
+    }
+
+    if let Some(limit) = opts.limit {
+        let Value::Array(items) = val else {
+            return Err(format!(
+                "'--limit' requires an array result (got {})",
+                value_kind_name(&val)
+            ));
+        };
+        val = Value::Array(items.into_iter().take(limit).collect());
+    }
+
+    if !opts.select.is_empty() {
+        val = match val {
+            Value::Array(items) => {
+                let mut projected = Vec::with_capacity(items.len());
+                for (idx, item) in items.iter().enumerate() {
+                    if !matches!(item, Value::Object(_)) {
+                        return Err(format!(
+                            "'--select' requires an object or array of objects (got {} at index {idx})",
+                            value_kind_name(item)
+                        ));
+                    }
+                    projected.push(project_object(item, &opts.select));
+                }
+                Value::Array(projected)
+            }
+            obj @ Value::Object(_) => project_object(&obj, &opts.select),
+            other => {
+                return Err(format!(
+                    "'--select' requires an object or array of objects (got {})",
+                    value_kind_name(&other)
+                ));
+            }
+        };
+    }
+
+    if opts.count {
+        let n = match &val {
+            Value::Array(items) => items.len(),
+            Value::Object(entries) => entries.len(),
+            Value::Null => 0,
+            _ => 1,
+        };
+        val = Value::Int(n as i64);
+    }
+
+    Ok(val)
+}
+
 /// Parse `path` as a `Family::Data` file and evaluate query `expr` against it.
 pub fn query_file(expr: &str, path: &Path) -> Result<Value, QueryError> {
+    query_file_with_options(expr, path, &QueryOptions::default())
+}
+
+/// Parse `path` as a `Family::Data` file, evaluate query `expr`, and apply composable
+/// `--where`, `--sort-by`/`--desc`, `--offset`/`--limit`, `--select`, and `--count` stages.
+pub fn query_file_with_options(
+    expr: &str,
+    path: &Path,
+    opts: &QueryOptions,
+) -> Result<Value, QueryError> {
+    if opts.desc && opts.sort_by.is_none() {
+        return Err(QueryError::Invalid(
+            "'--desc' requires '--sort-by <field>'".to_string(),
+        ));
+    }
     let parsed_path = parse_query_path(expr).map_err(QueryError::Invalid)?;
 
     let meta = match fs::metadata(path) {
@@ -469,8 +1260,10 @@ pub fn query_file(expr: &str, path: &Path) -> Result<Value, QueryError> {
         QueryError::Invalid(format!("Failed to parse {} as {fmt}: {e}", path.display()))
     })?;
 
-    eval_query(&root, &parsed_path)
-        .ok_or_else(|| QueryError::NotFound(format!("path not found: {expr}")))
+    let extracted = eval_query(&root, &parsed_path)
+        .ok_or_else(|| QueryError::NotFound(format!("path not found: {expr}")))?;
+    let coerce_strings = matches!(fmt, Format::Csv | Format::Tsv | Format::Xml | Format::Env);
+    apply_query_options_with_coercion(extracted, opts, coerce_strings).map_err(QueryError::Invalid)
 }
 
 fn push_raw_scalar(val: &Value, out: &mut String) -> bool {
@@ -711,5 +1504,304 @@ mod tests {
             .unwrap(),
             "\"alpha\"\n\"beta\"\n"
         );
+    }
+
+    #[test]
+    fn parses_where_clauses_all_operators_and_rejects_malformed() {
+        let eq = parse_where_clause("status==200").unwrap();
+        assert_eq!(eq.op, CompareOp::Eq);
+        assert_eq!(eq.value, WhereLiteral::Int(200));
+
+        let ne = parse_where_clause("user.role != guest").unwrap();
+        assert_eq!(ne.op, CompareOp::Ne);
+        assert_eq!(ne.value, WhereLiteral::Str("guest".into()));
+
+        let lt = parse_where_clause("score < -3.5").unwrap();
+        assert_eq!(lt.op, CompareOp::Lt);
+        assert_eq!(lt.value, WhereLiteral::Float(-3.5));
+
+        let le = parse_where_clause("count<=0").unwrap();
+        assert_eq!(le.op, CompareOp::Le);
+        assert_eq!(le.value, WhereLiteral::Int(0));
+
+        let gt = parse_where_clause("date>2026-01-01").unwrap();
+        assert_eq!(gt.op, CompareOp::Gt);
+        assert_eq!(gt.value, WhereLiteral::Str("2026-01-01".into()));
+
+        let ge = parse_where_clause("latency_ms>=50").unwrap();
+        assert_eq!(ge.op, CompareOp::Ge);
+        assert_eq!(ge.value, WhereLiteral::Int(50));
+
+        let contains = parse_where_clause("path~=/api/v2").unwrap();
+        assert_eq!(contains.op, CompareOp::Contains);
+        assert_eq!(contains.value, WhereLiteral::Str("/api/v2".into()));
+
+        let quoted = parse_where_clause(r#"msg == "a>=b == c""#).unwrap();
+        assert_eq!(quoted.op, CompareOp::Eq);
+        assert_eq!(quoted.value, WhereLiteral::QuotedStr("a>=b == c".into()));
+
+        let squoted = parse_where_clause("code == '200'").unwrap();
+        assert_eq!(squoted.value, WhereLiteral::QuotedStr("200".into()));
+
+        let bool_lit = parse_where_clause("active==true").unwrap();
+        assert_eq!(bool_lit.value, WhereLiteral::Bool(true));
+
+        let null_lit = parse_where_clause("deleted_at==null").unwrap();
+        assert_eq!(null_lit.value, WhereLiteral::Null);
+
+        let bracket_lhs = parse_where_clause(r#"$["a==b"] >= 10"#).unwrap();
+        assert_eq!(
+            bracket_lhs.field.segments,
+            vec![PathSegment::Key("a==b".into())]
+        );
+        assert_eq!(bracket_lhs.op, CompareOp::Ge);
+        assert_eq!(bracket_lhs.value, WhereLiteral::Int(10));
+
+        // Leading-zero codes stay strings, not ints.
+        let zip = parse_where_clause("zip==00123").unwrap();
+        assert_eq!(zip.value, WhereLiteral::Str("00123".into()));
+
+        // Base64 / URL values containing '=' after the first '==' stay intact.
+        let tok = parse_where_clause("token==abc==").unwrap();
+        assert_eq!(tok.value, WhereLiteral::Str("abc==".into()));
+
+        for bad in [
+            "",
+            "   ",
+            "status",
+            "status=200",
+            "status===200",
+            "status!==200",
+            "status=~foo",
+            "status~foo",
+            "status!200",
+            "status<<2",
+            "status>>2",
+            "status<>2",
+            "==200",
+            "status==",
+            "bad..path==1",
+            "status==\"unterminated",
+            "status=='unterminated",
+            "status==\"ok\"extra",
+        ] {
+            assert!(
+                parse_where_clause(bad).is_err(),
+                "expected --where error for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluates_where_select_sort_slice_and_count_pipelines() {
+        let rows = parse_json(
+            r#"[
+              {"id": 1, "status": 200, "latency_ms": 120.5, "path": "/api/users", "user": {"name": "carol", "role": "admin"}, "tags": ["prod", "v2"]},
+              {"id": 2, "status": 200, "latency_ms": 45,    "path": "/health",    "user": {"name": "bob",   "role": "guest"}, "tags": ["internal"]},
+              {"id": 3, "status": 500, "latency_ms": 90,    "path": "/api/orders","user": {"name": "alice", "role": "admin"}, "tags": ["prod"]},
+              {"id": 4, "status": 200, "latency_ms": 50,    "path": "/api/items", "user": {"name": "dave",  "role": "editor"},"tags": ["v2"]},
+              {"id": 5, "status": 200, "latency_ms": null,  "path": "/api/null",  "user": {"name": "erin",  "role": "admin"}},
+              {"id": 6, "status": 200,                      "path": "/api/miss",  "user": {"name": "frank", "role": "admin"}}
+            ]"#,
+        )
+        .unwrap();
+
+        // Repeated AND --where + --sort-by + --desc + --select (preserving field order).
+        let opts = QueryOptions {
+            where_clauses: vec![
+                parse_where_clause("status==200").unwrap(),
+                parse_where_clause("latency_ms>=50").unwrap(),
+                parse_where_clause("user.role!=guest").unwrap(),
+                parse_where_clause("path~=/api/").unwrap(),
+            ],
+            select: parse_select_fields("user.name,id,latency_ms").unwrap(),
+            sort_by: Some(parse_query_path("latency_ms").unwrap()),
+            desc: true,
+            limit: None,
+            offset: None,
+            count: false,
+        };
+        let res = apply_query_options(rows.clone(), &opts).unwrap();
+        let expected = parse_json(
+            r#"[
+              {"user.name": "carol", "id": 1, "latency_ms": 120.5},
+              {"user.name": "dave",  "id": 4, "latency_ms": 50}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(res, expected);
+
+        // Verify exact key order preservation in projected objects.
+        let Value::Array(ref items) = res else {
+            panic!("expected array");
+        };
+        let Value::Object(ref first) = items[0] else {
+            panic!("expected object");
+        };
+        let keys: Vec<&str> = first.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["user.name", "id", "latency_ms"]);
+
+        // Nulls and missing fields sort LAST in both ascending and descending order,
+        // and ties remain stably ordered (id 5 before id 6).
+        for desc in [false, true] {
+            let sorted = apply_query_options(
+                rows.clone(),
+                &QueryOptions {
+                    sort_by: Some(parse_query_path("latency_ms").unwrap()),
+                    desc,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ids: Vec<i64> = match sorted {
+                Value::Array(arr) => arr
+                    .into_iter()
+                    .map(
+                        |row| match eval_query(&row, &parse_query_path("id").unwrap()).unwrap() {
+                            Value::Int(i) => i,
+                            _ => panic!("expected int id"),
+                        },
+                    )
+                    .collect(),
+                _ => panic!("expected array"),
+            };
+            if desc {
+                assert_eq!(ids, vec![1, 3, 4, 2, 5, 6]);
+            } else {
+                assert_eq!(ids, vec![2, 4, 3, 1, 5, 6]);
+            }
+        }
+
+        // Offset + limit slicing after sort.
+        let sliced = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                sort_by: Some(parse_query_path("user.name").unwrap()),
+                offset: Some(1),
+                limit: Some(2),
+                select: parse_select_fields("user.name").unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sliced,
+            parse_json(r#"[{"user.name":"bob"},{"user.name":"carol"}]"#).unwrap()
+        );
+
+        // --where on missing/null + array contains ~= + --count.
+        let null_count = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("latency_ms==null").unwrap()],
+                count: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(null_count, Value::Int(2));
+
+        let tag_count = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("tags~=prod").unwrap()],
+                count: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tag_count, Value::Int(2));
+
+        // Empty filter match yields [] (and count 0), not an error.
+        let empty = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("status==418").unwrap()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(empty, Value::Array(Vec::new()));
+
+        // Single-object projection with --select (including missing field -> null).
+        let single_obj =
+            parse_json(r#"{"z": 1, "meta": {"env": "prod", "region": "eu"}, "a": 2}"#).unwrap();
+        let projected = apply_query_options(
+            single_obj.clone(),
+            &QueryOptions {
+                select: parse_select_fields("meta.env,a,missing_key").unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            projected,
+            parse_json(r#"{"meta.env":"prod","a":2,"missing_key":null}"#).unwrap()
+        );
+
+        // Exact i64 vs f64 boundary comparison near 2^53.
+        let big = (1i64 << 53) + 1;
+        assert_eq!(cmp_i64_f64(big, (1i64 << 53) as f64), Ordering::Greater);
+        assert_eq!(cmp_i64_f64(0, -0.0), Ordering::Equal);
+        assert_eq!(
+            cmp_i64_f64(i64::MAX, 9_223_372_036_854_775_808.0),
+            Ordering::Less
+        );
+
+        // String-coercion mode (CSV/TSV/XML/ENV): numeric filtering & sorting on string cells.
+        let csv_rows = parse_json(
+            r#"[
+              {"svc": "api", "status": "200", "ms": "9"},
+              {"svc": "auth", "status": "200", "ms": "120"},
+              {"svc": "edge", "status": "200", "ms": "45"},
+              {"svc": "cron", "status": "500", "ms": ""}
+            ]"#,
+        )
+        .unwrap();
+        let csv_filtered = apply_query_options_with_coercion(
+            csv_rows,
+            &QueryOptions {
+                where_clauses: vec![
+                    parse_where_clause("status==200").unwrap(),
+                    parse_where_clause("ms>=45").unwrap(),
+                ],
+                sort_by: Some(parse_query_path("ms").unwrap()),
+                desc: true,
+                select: parse_select_fields("svc,ms").unwrap(),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            csv_filtered,
+            parse_json(r#"[{"svc":"auth","ms":"120"},{"svc":"edge","ms":"45"}]"#).unwrap()
+        );
+
+        // Pipeline type-mismatch errors.
+        assert!(apply_query_options(
+            single_obj.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("a==2").unwrap()],
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(apply_query_options(
+            single_obj.clone(),
+            &QueryOptions {
+                desc: true,
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(apply_query_options(
+            Value::Array(vec![Value::Int(1)]),
+            &QueryOptions {
+                select: parse_select_fields("a").unwrap(),
+                ..Default::default()
+            }
+        )
+        .is_err());
     }
 }

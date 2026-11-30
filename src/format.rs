@@ -558,13 +558,25 @@ pub fn sniff_magic(bytes: &[u8]) -> Option<Format> {
     if bytes.len() >= 3 && &bytes[0..3] == b"\x1f\x8b\x08" {
         return Some(Format::TarGz);
     }
-    if bytes.len() >= 4 && &bytes[0..3] == b"BZh" && matches!(bytes[3], b'1'..=b'9') {
+    if bytes.len() >= 4
+        && &bytes[0..3] == b"BZh"
+        && matches!(bytes[3], b'1'..=b'9')
+        && (bytes.len() < 10
+            || &bytes[4..10] == b"1AY&SY"
+            || &bytes[4..10] == b"\x17\x72\x45\x38\x50\x90")
+    {
         return Some(Format::TarBz2);
     }
-    if bytes.len() >= 4 && &bytes[0..4] == b"\x28\xb5\x2f\xfd" {
+    if bytes.len() >= 4
+        && &bytes[0..4] == b"\x28\xb5\x2f\xfd"
+        && (bytes.len() < 5 || (bytes[4] & 0x08) == 0)
+    {
         return Some(Format::TarZst);
     }
-    if bytes.len() >= 6 && &bytes[0..6] == b"\xfd7zXZ\x00" {
+    if bytes.len() >= 6
+        && &bytes[0..6] == b"\xfd7zXZ\x00"
+        && (bytes.len() < 8 || (bytes[6] == 0 && (bytes[7] & 0xf0) == 0))
+    {
         return Some(Format::TarXz);
     }
     if bytes.len() >= 512
@@ -1182,9 +1194,18 @@ mod tests {
             Some(Format::TarGz)
         );
         assert_eq!(sniff_magic(b"BZh91AY&SY"), Some(Format::TarBz2));
+        assert_eq!(
+            sniff_magic(b"BZh9\x17\x72\x45\x38\x50\x90\x00\x00\x00\x00"),
+            Some(Format::TarBz2)
+        );
         assert_eq!(sniff_magic(b"BZh1"), Some(Format::TarBz2));
         assert_eq!(sniff_magic(b"BZh0"), None);
         assert_eq!(sniff_magic(b"BZhello"), None);
+        assert_eq!(sniff_magic(b"BZh9notabzip2stream"), None);
+        assert_eq!(sniff_magic(b"\x28\xb5\x2f\xfd\x08"), None);
+        assert_eq!(sniff_magic(b"\xfd7zXZ\x00\x01\x04"), None);
+        assert_eq!(sniff_magic(b"\x00asm\x01\x00\x00\x00"), None);
+        assert_eq!(sniff_magic(b"PAR1xxxx\x04\x00\x00\x00PAR1"), None);
 
         assert_eq!(
             sniff_magic(b"\x00\x00\x01\x00\x01\x00\x10\x10"),

@@ -33,7 +33,10 @@ use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
 use convto::merge::{merge_files, ArrayMergeStrategy, MergeOptions};
-use convto::query::{format_query_value, query_file, QueryError, QueryOutputFormat};
+use convto::query::{
+    format_query_value, parse_query_path, parse_select_fields, parse_where_clause,
+    query_file_with_options, QueryError, QueryOptions, QueryOutputFormat,
+};
 use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
@@ -95,6 +98,7 @@ enum CliAction {
         path: PathBuf,
         format: QueryOutputFormat,
         data_format: DataFormatOptions,
+        query_opts: QueryOptions,
     },
     Merge {
         files: Vec<PathBuf>,
@@ -195,7 +199,7 @@ USAGE:\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
   convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
-  convto query [-r|--raw] [--format json|yaml|toml|jsonl|env|xml|raw] <expr> <file>\n\
+  convto query [--where <expr>] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--format <fmt>] <expr> <file>\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
   convto stats [-r] [--from <fmt>] [--json] <path>...\n\
@@ -348,13 +352,21 @@ EXAMPLES:\n\
         ),
         HelpTopic::Query => println!(
             "USAGE:\n\
-  convto query [-r|--raw] [--format json|yaml|toml|jsonl|env|xml|raw] [--compact] [--sort-keys] [--indent <1-8>] [--] <expr> <file>\n\
+  convto query [OPTIONS] [--] <expr> <file>\n\
 \n\
-Extract values from any structured data file (json, jsonl/ndjson, yaml, toml,\n\
-ini, env, xml, csv, tsv) using dotted keys, quoted bracket keys, array indices\n\
-(including negative indices from the end), and wildcard projections.\n\
+Extract, filter, sort, slice, project, or count values from any structured data\n\
+file (json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv) using dotted\n\
+keys, quoted bracket keys, array indices (including negative indices from the\n\
+end), and wildcard projections.\n\
 \n\
 OPTIONS:\n\
+      --where <expr>       Filter array rows (repeatable, AND-combined; ops: ==, !=, <, <=, >, >=, ~=)\n\
+      --select <f1,f2,...> Project selected top-level or dotted fields preserving field order (repeatable)\n\
+      --sort-by <field>    Stable-sort array elements by dotted field path (nulls last)\n\
+      --desc               Sort descending (requires --sort-by; nulls stay last)\n\
+      --offset <N>         Skip the first N array elements after filtering and sorting\n\
+      --limit <N>          Keep at most N array elements after filtering, sorting, and offset\n\
+      --count              Emit integer count of matched elements\n\
   -r, --raw                Print unquoted scalar strings/numbers/booleans (one per line for scalar arrays)\n\
       --format <fmt>       Output format: json (default), yaml, toml, jsonl, env, xml, or raw\n\
       --compact            Emit minified single-line JSON (or compact YAML/TOML/XML)\n\
@@ -364,11 +376,14 @@ OPTIONS:\n\
 EXIT STATUS:\n\
   0  Path resolved cleanly\n\
   1  Path not found\n\
-  2  Invalid query syntax, unsupported format, parse, or I/O error\n\
+  2  Invalid query/filter syntax, unsupported format, parse, or I/O error\n\
 \n\
 EXAMPLES:\n\
   convto query -r package.version Cargo.toml\n\
   convto query 'items[*].name' data.json\n\
+  convto query '$' logs.jsonl --where status==200 --where latency_ms>=50 --sort-by latency_ms --desc --limit 10\n\
+  convto query '$' users.csv --where user.role!=guest --select id,user.name,status\n\
+  convto query '$' events.jsonl --where path~=/api --count\n\
   convto query -r 'catalog.book[0].@id' books.xml\n\
   convto query -r DATABASE_URL .env"
         ),
@@ -494,8 +509,8 @@ EXAMPLES:\n\
 \n\
 Inspect file size, extension vs magic-byte format (flagging misnamed files),\n\
 image dimensions, JPEG EXIF orientation, pure-Rust audio/PDF/JSONL/INI/ENV/XML/\n\
-ZIP/TAR/GZIP/MP4/MOV/font/SQLite/ELF/Mach-O/PE headers, media duration/bitrate/\n\
-audio, shrinkability, and valid conversion targets."
+ZIP/TAR/GZIP/Zstd/XZ/Bzip2/MP4/MOV/font/SQLite/Wasm/Parquet/ELF/Mach-O/PE\n\
+headers, media duration/bitrate/audio, shrinkability, and valid conversion targets."
         ),
         HelpTopic::Install => println!(
             "USAGE:\n\
@@ -639,6 +654,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut fail_fast = false;
     let mut quiet = false;
     let mut max_changes: Option<usize> = None;
+    let mut query_where_raw: Vec<String> = Vec::new();
+    let mut query_select_raw: Vec<String> = Vec::new();
+    let mut query_sort_by_raw: Option<String> = None;
+    let mut query_desc = false;
+    let mut query_limit: Option<usize> = None;
+    let mut query_offset: Option<usize> = None;
+    let mut query_count = false;
     let mut jobs: Option<usize> = None;
     let mut desktop = DesktopTarget::Auto;
     let mut all_menus = false;
@@ -1056,6 +1078,70 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 )?;
                 max_changes = Some(parse_max_changes(v)?);
             }
+            "--where" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--where",
+                    "--where requires a predicate expression (e.g. status==200)",
+                )?;
+                query_where_raw.push(v.to_string());
+            }
+            "--select" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--select",
+                    "--select requires one or more comma-separated field paths (e.g. id,user.name)",
+                )?;
+                query_select_raw.push(v.to_string());
+            }
+            "--sort-by" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--sort-by",
+                    "--sort-by requires a field path (e.g. latency_ms)",
+                )?;
+                query_sort_by_raw = Some(v.to_string());
+            }
+            "--desc" => {
+                reject_bool_value(flag, inline_val)?;
+                query_desc = true;
+            }
+            "--limit" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--limit",
+                    "--limit requires a non-negative integer",
+                )?;
+                let n = v.trim().parse::<usize>().map_err(|_| {
+                    format!("invalid --limit '{v}' (expected non-negative integer)")
+                })?;
+                query_limit = Some(n);
+            }
+            "--offset" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--offset",
+                    "--offset requires a non-negative integer",
+                )?;
+                let n = v.trim().parse::<usize>().map_err(|_| {
+                    format!("invalid --offset '{v}' (expected non-negative integer)")
+                })?;
+                query_offset = Some(n);
+            }
+            "--count" => {
+                reject_bool_value(flag, inline_val)?;
+                query_count = true;
+            }
             "--profile" => {
                 let v = take_opt_value(
                     args,
@@ -1278,6 +1364,30 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     }
                 }
             }
+            if query_desc && query_sort_by_raw.is_none() {
+                return Err("'--desc' requires '--sort-by <field>'".to_string());
+            }
+            let mut where_clauses = Vec::with_capacity(query_where_raw.len());
+            for raw in &query_where_raw {
+                where_clauses.push(parse_where_clause(raw)?);
+            }
+            let mut select = Vec::new();
+            for raw in &query_select_raw {
+                for field in parse_select_fields(raw)? {
+                    if !select.iter().any(|existing: &convto::query::SelectField| {
+                        existing.key == field.key
+                    }) {
+                        select.push(field);
+                    }
+                }
+            }
+            let sort_by = match query_sort_by_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --sort-by field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
             let format = parsed_format.unwrap_or(if raw_flag {
                 QueryOutputFormat::Raw
             } else {
@@ -1288,6 +1398,15 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 path: PathBuf::from(&positional[2]),
                 format,
                 data_format: opts.data_format,
+                query_opts: QueryOptions {
+                    where_clauses,
+                    select,
+                    sort_by,
+                    desc: query_desc,
+                    limit: query_limit,
+                    offset: query_offset,
+                    count: query_count,
+                },
             })
         }
         "merge" => {
@@ -1586,7 +1705,8 @@ fn main() -> ExitCode {
             path,
             format,
             data_format,
-        } => cmd_query(&expr, &path, format, &data_format),
+            query_opts,
+        } => cmd_query(&expr, &path, format, &data_format, &query_opts),
         CliAction::Merge {
             files,
             from_format,
@@ -1913,8 +2033,9 @@ fn cmd_query(
     path: &Path,
     format: QueryOutputFormat,
     data_format: &DataFormatOptions,
+    query_opts: &QueryOptions,
 ) -> ExitCode {
-    match query_file(expr, path) {
+    match query_file_with_options(expr, path, query_opts) {
         Ok(val) => match format_query_value(&val, format, data_format) {
             Ok(rendered) => {
                 print!("{rendered}");
@@ -2489,6 +2610,73 @@ fn write_info_json(info: &FileInfo, out: &mut String) {
     push_opt_str(info.exec_arch.as_deref(), out);
     out.push_str(",\"exec_endianness\":");
     push_opt_str(info.exec_endianness.as_deref(), out);
+    out.push_str(",\"wasm_version\":");
+    push_opt_u32(info.wasm_version, out);
+    out.push_str(",\"wasm_sections\":");
+    match info.wasm_sections {
+        Some(ref secs) => {
+            out.push('{');
+            for (idx, (name, count)) in secs.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_quoted(name, out);
+                let _ = write!(out, ":{count}");
+            }
+            out.push('}');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"wasm_custom_sections\":");
+    match info.wasm_custom_sections {
+        Some(ref names) => {
+            out.push('[');
+            for (idx, name) in names.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_quoted(name, out);
+            }
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"zstd_content_size\":");
+    push_opt_u64(info.zstd_content_size, out);
+    out.push_str(",\"zstd_window_size\":");
+    push_opt_u64(info.zstd_window_size, out);
+    out.push_str(",\"zstd_single_segment\":");
+    match info.zstd_single_segment {
+        Some(b) => out.push_str(if b { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"zstd_checksum\":");
+    match info.zstd_checksum {
+        Some(b) => out.push_str(if b { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"zstd_dict_id\":");
+    push_opt_u32(info.zstd_dict_id, out);
+    out.push_str(",\"xz_check\":");
+    push_opt_str(info.xz_check.as_deref(), out);
+    out.push_str(",\"xz_footer_valid\":");
+    match info.xz_footer_valid {
+        Some(b) => out.push_str(if b { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"xz_padding_bytes\":");
+    push_opt_u64(info.xz_padding_bytes, out);
+    out.push_str(",\"bzip2_level\":");
+    match info.bzip2_level {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"bzip2_block_size_kb\":");
+    push_opt_u32(info.bzip2_block_size_kb, out);
+    out.push_str(",\"parquet_footer_bytes\":");
+    push_opt_u32(info.parquet_footer_bytes, out);
     let _ = write!(out, ",\"shrinkable\":{},\"targets\":[", info.shrinkable);
     for (idx, t) in info.valid_targets.iter().enumerate() {
         if idx > 0 {
@@ -2796,6 +2984,94 @@ fn cmd_info(
                         (&info.exec_format, &info.exec_arch, &info.exec_endianness)
                     {
                         let _ = writeln!(out, "binary:     {fmt} ({arch}, {endian}-endian)");
+                    }
+                    if let Some(ver) = info.wasm_version {
+                        let total_secs: u32 = info
+                            .wasm_sections
+                            .as_ref()
+                            .map(|s| s.iter().map(|(_, c)| *c).sum())
+                            .unwrap_or(0);
+                        let noun = if total_secs == 1 {
+                            "section"
+                        } else {
+                            "sections"
+                        };
+                        if let Some(ref secs) = info.wasm_sections {
+                            if secs.is_empty() {
+                                let _ = writeln!(out, "wasm:       v{ver} (0 sections)");
+                            } else {
+                                let labels: Vec<String> = secs
+                                    .iter()
+                                    .map(|(name, count)| {
+                                        if *count > 1 {
+                                            format!("{name} x{count}")
+                                        } else {
+                                            name.clone()
+                                        }
+                                    })
+                                    .collect();
+                                let _ = writeln!(
+                                    out,
+                                    "wasm:       v{ver} ({total_secs} {noun}: {})",
+                                    labels.join(", ")
+                                );
+                            }
+                        } else {
+                            let _ = writeln!(out, "wasm:       v{ver}");
+                        }
+                        if let Some(ref custom) = info.wasm_custom_sections {
+                            if !custom.is_empty() {
+                                let _ = writeln!(out, "wasm custom: {}", custom.join(", "));
+                            }
+                        }
+                    }
+                    if let Some(single_seg) = info.zstd_single_segment {
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(sz) = info.zstd_content_size {
+                            parts.push(format!("content_size={} ({sz} B)", format_bytes(sz)));
+                        }
+                        if let Some(win) = info.zstd_window_size {
+                            parts.push(format!("window={}", format_bytes(win)));
+                        }
+                        parts.push(format!(
+                            "single_segment={}",
+                            if single_seg { "yes" } else { "no" }
+                        ));
+                        parts.push(format!(
+                            "checksum={}",
+                            if info.zstd_checksum == Some(true) {
+                                "yes"
+                            } else {
+                                "no"
+                            }
+                        ));
+                        if let Some(dict) = info.zstd_dict_id {
+                            parts.push(format!("dict_id=0x{dict:08x}"));
+                        }
+                        let _ = writeln!(out, "zstd:       {}", parts.join(", "));
+                    }
+                    if let Some(ref check) = info.xz_check {
+                        match (info.xz_footer_valid, info.xz_padding_bytes) {
+                            (Some(true), Some(pad)) => {
+                                let _ = writeln!(
+                                    out,
+                                    "xz:         check={check}, footer=valid (padding {pad} B)"
+                                );
+                            }
+                            (Some(true), None) => {
+                                let _ = writeln!(out, "xz:         check={check}, footer=valid");
+                            }
+                            _ => {
+                                let _ = writeln!(out, "xz:         check={check}, footer=invalid");
+                            }
+                        }
+                    }
+                    if let Some(kb) = info.bzip2_block_size_kb {
+                        let level = info.bzip2_level.unwrap_or(0);
+                        let _ = writeln!(out, "bzip2:      block_size={kb} KB (level {level})");
+                    }
+                    if let Some(footer) = info.parquet_footer_bytes {
+                        let _ = writeln!(out, "parquet:    PAR1 (footer {footer} B)");
                     }
                     let _ = writeln!(
                         out,
@@ -4638,6 +4914,7 @@ mod tests {
             path,
             format,
             data_format,
+            query_opts,
         } = q1
         else {
             panic!("expected Query action");
@@ -4646,6 +4923,7 @@ mod tests {
         assert_eq!(path, PathBuf::from("Cargo.toml"));
         assert_eq!(format, QueryOutputFormat::Json);
         assert_eq!(data_format, DataFormatOptions::default());
+        assert!(query_opts.is_empty());
 
         // `-r` acts as `--raw` for `query` (while remaining `--recursive` for convert/shrink/info).
         let q2 = parse_args(&svec(&["query", "-r", "package.version", "Cargo.toml"])).unwrap();
@@ -4701,6 +4979,36 @@ mod tests {
             }
         ));
 
+        let q6 = parse_args(&svec(&[
+            "query",
+            "--where",
+            "status==200",
+            "--where=latency_ms>=50",
+            "--select",
+            "id,user.name",
+            "--select=status",
+            "--sort-by",
+            "latency_ms",
+            "--desc",
+            "--offset=1",
+            "--limit",
+            "5",
+            "--count",
+            "$",
+            "logs.jsonl",
+        ]))
+        .unwrap();
+        let CliAction::Query { query_opts, .. } = q6 else {
+            panic!("expected Query action");
+        };
+        assert_eq!(query_opts.where_clauses.len(), 2);
+        assert_eq!(query_opts.select.len(), 3);
+        assert!(query_opts.sort_by.is_some());
+        assert!(query_opts.desc);
+        assert_eq!(query_opts.offset, Some(1));
+        assert_eq!(query_opts.limit, Some(5));
+        assert!(query_opts.count);
+
         for bad in [
             vec!["query"],
             vec!["query", "only_expr"],
@@ -4713,6 +5021,14 @@ mod tests {
             vec!["query", "--json", "--format=yaml", "a", "b.json"],
             vec!["query", "--raw=1", "a", "b.json"],
             vec!["query", "--compact", "--indent=2", "a", "b.json"],
+            vec!["query", "--desc", "$", "a.json"],
+            vec!["query", "--desc=1", "--sort-by", "id", "$", "a.json"],
+            vec!["query", "--count=1", "$", "a.json"],
+            vec!["query", "--limit=-1", "$", "a.json"],
+            vec!["query", "--limit=abc", "$", "a.json"],
+            vec!["query", "--offset=-2", "$", "a.json"],
+            vec!["query", "--where=status=200", "$", "a.json"],
+            vec!["query", "--select=", "$", "a.json"],
         ] {
             assert!(
                 parse_args(&svec(&bad)).is_err(),

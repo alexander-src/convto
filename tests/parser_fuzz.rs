@@ -8,12 +8,16 @@ use convto::diff::diff_values;
 use convto::fmt_cmd::unified_line_diff;
 use convto::format::{sniff_magic, Format};
 use convto::info::{
-    probe_audio_header, probe_binary_exec_info, probe_env_info, probe_font_info, probe_gzip_info,
-    probe_image_dimensions, probe_ini_info, probe_jpeg_exif, probe_jsonl_info, probe_mp4_info,
-    probe_pdf_info, probe_sqlite_info, probe_tar_info, probe_xml_info, probe_zip_info,
+    probe_audio_header, probe_binary_exec_info, probe_bzip2_info, probe_env_info, probe_font_info,
+    probe_gzip_info, probe_image_dimensions, probe_ini_info, probe_jpeg_exif, probe_jsonl_info,
+    probe_mp4_info, probe_parquet_info, probe_pdf_info, probe_sqlite_info, probe_tar_info,
+    probe_wasm_info, probe_xml_info, probe_xz_info, probe_zip_info, probe_zstd_info,
 };
 use convto::merge::{merge_values, ArrayMergeStrategy};
-use convto::query::{eval_query, parse_query_path};
+use convto::query::{
+    apply_query_options, eval_query, parse_query_path, parse_select_fields, parse_where_clause,
+    QueryOptions,
+};
 use convto::stats::{format_stats_json_line, stats_value};
 use std::path::Path;
 
@@ -190,6 +194,16 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         if let Ok(qp) = parse_query_path(&input) {
             let _ = eval_query(&Value::Object(Vec::new()), &qp);
         }
+        if let Ok(clause) = parse_where_clause(&input) {
+            let _ = apply_query_options(
+                Value::Array(vec![Value::Object(vec![("a".into(), Value::Int(1))])]),
+                &QueryOptions {
+                    where_clauses: vec![clause],
+                    ..Default::default()
+                },
+            );
+        }
+        let _ = parse_select_fields(&input);
 
         let src_fmt = formats[rng.gen_range(formats.len())];
         let dst_fmt = formats[rng.gen_range(formats.len())];
@@ -209,6 +223,8 @@ fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
         let _ = parse_delimited(&input, ',');
         let _ = parse_delimited(&input, '\t');
         let _ = parse_query_path(&input);
+        let _ = parse_where_clause(&input);
+        let _ = parse_select_fields(&input);
     }
 
     // 3. Adversarial deep-nesting bombs across JSON, JSONL, YAML (block + flow), TOML, INI, and XML.
@@ -330,6 +346,12 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
             tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
             tar
         },
+        // WebAssembly, Zstandard, XZ, Bzip2, and Parquet seeds.
+        b"\0asm\x01\x00\x00\x00\x01\x01\x00\x00\x06\x04name\x00".to_vec(),
+        b"\x28\xb5\x2f\xfd\x67\x42\x00\x00\x00\x2c\x00".to_vec(),
+        b"\xfd7zXZ\x00\x00\x04\xe6\xd6\xb4\x46\x00\x00\x00\x00\x00\x00\x00\x00\x1f\xb6\xf3\x7d\x01\x00\x00\x00\x00\x04YZ".to_vec(),
+        b"BZh91AY&SY\x19\x31\x65\x3d\x00\x00".to_vec(),
+        b"PAR1\x00\x01\x02\x03\x04\x00\x00\x00PAR1".to_vec(),
     ];
 
     // 1. 2,000 pure random byte buffers of lengths 0..=128.
@@ -351,6 +373,11 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_font_info(&buf);
         let _ = probe_sqlite_info(&buf);
         let _ = probe_binary_exec_info(&buf);
+        let _ = probe_wasm_info(&buf);
+        let _ = probe_zstd_info(&buf);
+        let _ = probe_xz_info(&buf);
+        let _ = probe_bzip2_info(&buf);
+        let _ = probe_parquet_info(&buf);
     }
 
     // 2. 2,000 mutated / truncated / extended variants of real binary headers.
@@ -396,6 +423,11 @@ fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
         let _ = probe_font_info(&buf);
         let _ = probe_sqlite_info(&buf);
         let _ = probe_binary_exec_info(&buf);
+        let _ = probe_wasm_info(&buf);
+        let _ = probe_zstd_info(&buf);
+        let _ = probe_xz_info(&buf);
+        let _ = probe_bzip2_info(&buf);
+        let _ = probe_parquet_info(&buf);
     }
 }
 
