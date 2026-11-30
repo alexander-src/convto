@@ -18,7 +18,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-format\fR \fBtext\fR|\fBjson\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
 .br
 .B convto query
-[\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIEXPR\fR \fIFILE\fR
+[\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-group\-by\fR \fIFIELD\fR [\fB\-\-sum\fR \fIF\fR] [\fB\-\-avg\fR \fIF\fR] [\fB\-\-min\fR \fIF\fR] [\fB\-\-max\fR \fIF\fR]] [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBcsv\fR|\fBtsv\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
 .br
 .B convto merge
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
@@ -85,16 +85,19 @@ including cross\-format pairs. Ignores key ordering and formatting, reporting
 \fBadded\fR, \fBremoved\fR, \fBchanged\fR, and \fBtype_changed\fR paths such as
 \fB$.server.port\fR or \fB$.items[2].name\fR.
 .TP
-.B query \fIEXPR\fR \fIFILE\fR
-Extract, filter, sort, slice, project, or count values from any structured data
-file (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR, \fBtoml\fR, \fBini\fR,
-\fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR). Supports dotted keys
-(\fBpackage.version\fR, \fB$.server.port\fR), XML attributes
-(\fBcatalog.book[0].@id\fR), quoted bracket keys (\fB$["weird.key"]\fR), array
-indices including negative indices (\fBitems[0].name\fR, \fBitems[\-1]\fR),
-wildcard projections (\fBitems[*].name\fR), and composable pipeline stages
-(\fB\-\-where\fR, \fB\-\-sort\-by\fR, \fB\-\-desc\fR, \fB\-\-offset\fR,
-\fB\-\-limit\fR, \fB\-\-select\fR, and \fB\-\-count\fR).
+.B query [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
+Extract, filter, group and aggregate, sort, slice, project, or count values
+from any structured data file (\fBjson\fR, \fBjsonl\fR/\fBndjson\fR, \fByaml\fR,
+\fBtoml\fR, \fBini\fR, \fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR) or
+standard input (\fB\-\fR). Supports dotted keys (\fBpackage.version\fR,
+\fB$.server.port\fR), XML attributes (\fBcatalog.book[0].@id\fR), quoted bracket
+keys (\fB$["weird.key"]\fR), array indices including negative indices
+(\fBitems[0].name\fR, \fBitems[\-1]\fR), wildcard projections
+(\fBitems[*].name\fR), and composable pipeline stages (\fB\-\-where\fR,
+\fB\-\-group\-by\fR with \fB\-\-sum\fR/\fB\-\-avg\fR/\fB\-\-min\fR/\fB\-\-max\fR,
+\fB\-\-sort\-by\fR, \fB\-\-desc\fR, \fB\-\-offset\fR, \fB\-\-limit\fR,
+\fB\-\-select\fR, and \fB\-\-count\fR). When \fB\-\-group\-by\fR is set,
+\fIEXPR\fR may be omitted and defaults to \fB$\fR.
 .TP
 .B merge \fIBASE\fR \fIOVERLAY\fR...
 Deep\-merge two or more structured data files across any of the 9 built\-in data
@@ -303,9 +306,9 @@ Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
 .TP
 .B \-\-format \fIFMT\fR
 Select output format: \fBtext\fR (default) or \fBjson\fR for \fBconvto diff\fR,
-\fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBenv\fR,
-\fBxml\fR, or \fBraw\fR for \fBconvto query\fR, or \fBjson\fR (default),
-\fByaml\fR, or \fBtoml\fR for \fBconvto schema\fR.
+\fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBcsv\fR,
+\fBtsv\fR, \fBenv\fR, \fBxml\fR, or \fBraw\fR for \fBconvto query\fR, or
+\fBjson\fR (default), \fByaml\fR, or \fBtoml\fR for \fBconvto schema\fR.
 .TP
 .BR \-r ", " \-\-raw
 For \fBconvto query\fR, print unquoted scalar strings, numbers, and booleans
@@ -316,6 +319,29 @@ In \fBconvto query\fR, filter array elements matching \fIPRED\fR (repeatable,
 AND\-combined). Supports \fB==\fR, \fB!=\fR, \fB<\fR, \fB<=\fR, \fB>\fR,
 \fB>=\fR, and \fB~=\fR (substring or array\-contains match) on dotted field
 paths against string, numeric, boolean, or \fBnull\fR literals.
+.TP
+.B \-\-group\-by \fIFIELD\fR
+In \fBconvto query\fR, group matching array rows by dotted path \fIFIELD\fR in
+deterministic first\-seen order (collecting missing and \fBnull\fR keys into a
+\fBnull\fR bucket) and emit an array of objects with \fBkey\fR, \fBcount\fR, and
+any requested \fBsum\fR, \fBavg\fR, \fBmin\fR, or \fBmax\fR fields. Conflicts
+with \fB\-\-count\fR and \fB\-\-select\fR.
+.TP
+.B \-\-sum \fIFIELD\fR
+In \fBconvto query\fR, compute a Kahan\-compensated numeric sum of \fIFIELD\fR
+within each group (requires \fB\-\-group\-by\fR).
+.TP
+.B \-\-avg \fIFIELD\fR
+In \fBconvto query\fR, compute a Kahan\-compensated numeric mean of \fIFIELD\fR
+within each group (requires \fB\-\-group\-by\fR).
+.TP
+.B \-\-min \fIFIELD\fR
+In \fBconvto query\fR, compute the exact numeric minimum of \fIFIELD\fR within
+each group (requires \fB\-\-group\-by\fR).
+.TP
+.B \-\-max \fIFIELD\fR
+In \fBconvto query\fR, compute the exact numeric maximum of \fIFIELD\fR within
+each group (requires \fB\-\-group\-by\fR).
 .TP
 .B \-\-select \fIF1,F2,...\fR
 In \fBconvto query\fR, project selected top\-level or dotted fields from each
@@ -366,9 +392,9 @@ Control how \fBconvto merge\fR combines arrays at matching paths: \fBreplace\fR
 order).
 .TP
 .B \-\-from \fIFMT\fR
-Force the structured data parser format in \fBconvto validate\fR,
-\fBconvto merge\fR, \fBconvto fmt\fR, \fBconvto stats\fR, or
-\fBconvto schema\fR (\fBjson\fR, \fBjsonl\fR, \fByaml\fR, \fBtoml\fR,
+Force the structured data parser format in \fBconvto query\fR,
+\fBconvto validate\fR, \fBconvto merge\fR, \fBconvto fmt\fR, \fBconvto stats\fR,
+or \fBconvto schema\fR (\fBjson\fR, \fBjsonl\fR, \fByaml\fR, \fBtoml\fR,
 \fBini\fR, \fBenv\fR, \fBxml\fR, \fBcsv\fR, or \fBtsv\fR).
 .TP
 .B \-\-schema \fIFILE\fR
@@ -481,6 +507,8 @@ Extract, filter, project, sort, and count values from TOML, JSON, JSONL, CSV, YA
 convto query \-r package.version Cargo.toml
 convto query 'items[*].name' data.json
 convto query '$' logs.jsonl \-\-where status==200 \-\-where latency_ms>=50 \-\-sort\-by latency_ms \-\-desc \-\-limit 10
+convto query metrics.jsonl \-\-where ok==true \-\-group\-by arch \-\-avg wall_ms \-\-min wall_ms \-\-max wall_ms \-\-sort\-by avg
+convto query metrics.csv \-\-group\-by region \-\-sum revenue \-\-format csv \-\-sort\-by sum \-\-desc
 convto query '$' users.csv \-\-where user.role!=guest \-\-select id,user.name,status
 convto query '$' events.jsonl \-\-where path~=/api \-\-count
 convto query \-r 'catalog.book[0].@id' books.xml
@@ -565,6 +593,11 @@ mod tests {
             "\\-\\-max\\-changes",
             "\\-\\-raw",
             "\\-\\-where",
+            "\\-\\-group\\-by",
+            "\\-\\-sum",
+            "\\-\\-avg",
+            "\\-\\-min",
+            "\\-\\-max",
             "\\-\\-select",
             "\\-\\-sort\\-by",
             "\\-\\-desc",

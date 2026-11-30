@@ -3270,7 +3270,7 @@ fn cli_ini_format_info_diff_and_query_across_all_data_formats() {
         ],
         vec![
             "query".to_string(),
-            "--format=csv".to_string(),
+            "--format=png".to_string(),
             "items".to_string(),
             data_json.display().to_string(),
         ],
@@ -5125,5 +5125,303 @@ fn cli_validate_json_schema_enforcement_end_to_end() {
             script.contains(needle),
             "{shell} completion missing '{needle}'"
         );
+    }
+}
+
+#[test]
+fn cli_query_group_by_aggregations_across_formats_and_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = TempWorkDir::new("query-group-by");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    // 1. JSONL: single-positional `convto query <file> --where ... --group-by ... --avg/--min/--max --sort-by`.
+    let jsonl = dir.path().join("metrics.jsonl");
+    fs::write(
+        &jsonl,
+        concat!(
+            "{\"arch\":\"x86_64\",\"ok\":true,\"wall_ms\":12.5,\"bytes\":100}\n",
+            "{\"arch\":\"aarch64\",\"ok\":true,\"wall_ms\":8.0,\"bytes\":200}\n",
+            "{\"arch\":\"x86_64\",\"ok\":true,\"wall_ms\":17.5,\"bytes\":300}\n",
+            "{\"arch\":\"x86_64\",\"ok\":false,\"wall_ms\":999.0,\"bytes\":999}\n",
+            "{\"arch\":\"aarch64\",\"ok\":true,\"wall_ms\":12.0,\"bytes\":250}\n",
+            "{\"ok\":true,\"wall_ms\":null,\"bytes\":50}\n",
+        ),
+    )
+    .unwrap();
+
+    let jsonl_out = Command::new(bin)
+        .args([
+            "query",
+            jsonl.to_str().unwrap(),
+            "--where",
+            "ok==true",
+            "--group-by",
+            "arch",
+            "--sum",
+            "bytes",
+            "--avg",
+            "wall_ms",
+            "--min",
+            "wall_ms",
+            "--max",
+            "wall_ms",
+            "--sort-by",
+            "avg",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        jsonl_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&jsonl_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(jsonl_out.stdout).unwrap(),
+        concat!(
+            "[",
+            "{\"key\":\"aarch64\",\"count\":2,\"sum\":450,\"avg\":10.0,\"min\":8.0,\"max\":12.0},",
+            "{\"key\":\"x86_64\",\"count\":2,\"sum\":400,\"avg\":15.0,\"min\":12.5,\"max\":17.5},",
+            "{\"key\":null,\"count\":1,\"sum\":50,\"avg\":null,\"min\":null,\"max\":null}",
+            "]\n"
+        )
+    );
+
+    // 2. JSON with nested expression (`$.events`) + dotted group-by key + --sort-by count --desc + --limit.
+    let json_path = dir.path().join("events.json");
+    fs::write(
+        &json_path,
+        r#"{
+          "events": [
+            {"host": {"region": "us-east"}, "bytes": 100},
+            {"host": {"region": "eu-west"}, "bytes": 400},
+            {"host": {"region": "us-east"}, "bytes": 200},
+            {"host": {"region": "us-east"}, "bytes": 300},
+            {"host": {"region": "ap-south"}, "bytes": 50}
+          ]
+        }"#,
+    )
+    .unwrap();
+    let json_out = Command::new(bin)
+        .args([
+            "query",
+            "$.events",
+            json_path.to_str().unwrap(),
+            "--group-by",
+            "host.region",
+            "--sum",
+            "bytes",
+            "--sort-by",
+            "count",
+            "--desc",
+            "--limit",
+            "2",
+            "--format",
+            "jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(json_out.stdout).unwrap(),
+        "{\"key\":\"us-east\",\"count\":3,\"sum\":600}\n{\"key\":\"eu-west\",\"count\":1,\"sum\":400}\n"
+    );
+
+    // 3. CSV with numeric string coercion + --format csv + --format yaml + --format toml.
+    let csv_path = dir.path().join("sales.csv");
+    fs::write(
+        &csv_path,
+        "region,revenue\nus,10.5\neu,40\nus,19.5\neu,20\n",
+    )
+    .unwrap();
+
+    let csv_out = Command::new(bin)
+        .args([
+            "query",
+            csv_path.to_str().unwrap(),
+            "--group-by",
+            "region",
+            "--sum",
+            "revenue",
+            "--avg",
+            "revenue",
+            "--min",
+            "revenue",
+            "--max",
+            "revenue",
+            "--sort-by",
+            "sum",
+            "--desc",
+            "--format",
+            "csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        csv_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(csv_out.stdout).unwrap(),
+        "key,count,sum,avg,min,max\neu,2,60,30,20,40\nus,2,30,15,10.5,19.5\n"
+    );
+
+    let toml_out = Command::new(bin)
+        .args([
+            "query",
+            csv_path.to_str().unwrap(),
+            "--group-by",
+            "region",
+            "--sum",
+            "revenue",
+            "--format",
+            "toml",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(toml_out.status.code(), Some(0));
+    let toml_txt = String::from_utf8(toml_out.stdout).unwrap();
+    assert!(convto::data::parse_toml(&toml_txt).is_ok(), "{toml_txt}");
+    assert!(toml_txt.contains("key = \"us\""));
+    assert!(toml_txt.contains("key = \"eu\""));
+
+    // 4. YAML input + --offset/--limit + --format yaml.
+    let yaml_path = dir.path().join("jobs.yaml");
+    fs::write(
+        &yaml_path,
+        "- tier: gold\n  ms: 10\n- tier: silver\n  ms: 30\n- tier: bronze\n  ms: 50\n- tier: gold\n  ms: 20\n",
+    )
+    .unwrap();
+    let yaml_out = Command::new(bin)
+        .args([
+            "query",
+            yaml_path.to_str().unwrap(),
+            "--group-by",
+            "tier",
+            "--avg",
+            "ms",
+            "--sort-by",
+            "key",
+            "--offset",
+            "1",
+            "--limit",
+            "2",
+            "--format",
+            "yaml",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(yaml_out.status.code(), Some(0));
+    let yaml_txt = String::from_utf8(yaml_out.stdout).unwrap();
+    let parsed_yaml = convto::data::parse_yaml(&yaml_txt).unwrap();
+    assert_eq!(
+        parsed_yaml,
+        parse_json(
+            r#"[{"key":"gold","count":2,"avg":15.0},{"key":"silver","count":1,"avg":30.0}]"#
+        )
+        .unwrap()
+    );
+
+    // 5. Stdin `-` with `--from jsonl` and default JSON.
+    let mut child = Command::new(bin)
+        .args([
+            "query",
+            "-",
+            "--from",
+            "jsonl",
+            "--group-by",
+            "status",
+            "--avg",
+            "ms",
+            "--sort-by",
+            "count",
+            "--desc",
+            "--compact",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"{\"status\":200,\"ms\":10}\n{\"status\":500,\"ms\":80}\n{\"status\":200,\"ms\":20}\n",
+        )
+        .unwrap();
+    let pipe_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        pipe_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(pipe_out.stdout).unwrap(),
+        "[{\"key\":200,\"count\":2,\"avg\":15.0},{\"key\":500,\"count\":1,\"avg\":80.0}]\n"
+    );
+
+    // 6. Clean exit-2 errors for missing --group-by or conflicting flags.
+    for bad_args in [
+        vec!["query", "$", jsonl.to_str().unwrap(), "--sum", "bytes"],
+        vec!["query", "$", jsonl.to_str().unwrap(), "--avg", "wall_ms"],
+        vec!["query", "$", jsonl.to_str().unwrap(), "--min", "wall_ms"],
+        vec!["query", "$", jsonl.to_str().unwrap(), "--max", "wall_ms"],
+        vec![
+            "query",
+            jsonl.to_str().unwrap(),
+            "--group-by",
+            "arch",
+            "--count",
+        ],
+        vec![
+            "query",
+            jsonl.to_str().unwrap(),
+            "--group-by",
+            "arch",
+            "--select",
+            "arch",
+        ],
+        vec!["query", json_path.to_str().unwrap(), "--group-by", "events"],
+    ] {
+        let res = Command::new(bin).args(&bad_args).output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?} stderr={}",
+            res.status.code(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 7. All 4 shells expose --group-by, --sum, --avg, --min, and --max.
+    for (shell, expected) in [
+        ("bash", ["--group-by", "--sum", "--avg", "--min", "--max"]),
+        ("zsh", ["--group-by", "--sum", "--avg", "--min", "--max"]),
+        (
+            "fish",
+            ["-l group-by", "-l sum", "-l avg", "-l min", "-l max"],
+        ),
+        (
+            "powershell",
+            ["--group-by", "--sum", "--avg", "--min", "--max"],
+        ),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
     }
 }

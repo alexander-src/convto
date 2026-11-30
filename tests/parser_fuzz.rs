@@ -809,6 +809,19 @@ fn fuzz_structured_roundtrip_invariants() {
         // Arbitrary random trees treated as schemas must never panic.
         let _ = validate_value_against_schema(&b, &a);
 
+        let _ = apply_query_options(
+            a.clone(),
+            &QueryOptions {
+                group_by: Some(parse_query_path("a").unwrap()),
+                sum: Some(parse_query_path("b").unwrap()),
+                avg: Some(parse_query_path("b").unwrap()),
+                min: Some(parse_query_path("b").unwrap()),
+                max: Some(parse_query_path("b").unwrap()),
+                sort_by: Some(parse_query_path("count").unwrap()),
+                desc: true,
+                ..Default::default()
+            },
+        );
         let ja = emit_json(&a);
         let jb = emit_json(&b);
         let _ = unified_line_diff(Path::new("fuzz.json"), &ja, &jb);
