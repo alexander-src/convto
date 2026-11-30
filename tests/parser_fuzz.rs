@@ -1,0 +1,414 @@
+use convto::data::{
+    convert_data, emit_delimited, emit_json, emit_toml, emit_yaml, parse_delimited, parse_json,
+    parse_toml, parse_yaml, Value,
+};
+use convto::format::{sniff_magic, Format};
+use convto::info::probe_image_dimensions;
+
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn gen_range(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    fn gen_bool(&mut self) -> bool {
+        (self.next_u64() & 1) == 1
+    }
+
+    fn gen_bytes(&mut self, max_len: usize) -> Vec<u8> {
+        let len = self.gen_range(max_len + 1);
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push((self.next_u64() & 0xff) as u8);
+        }
+        out
+    }
+}
+
+const SYNTAX_TOKENS: &[&str] = &[
+    "{",
+    "}",
+    "[",
+    "]",
+    ":",
+    ": ",
+    ",",
+    "\"",
+    "'",
+    "\"\"\"",
+    "'''",
+    "\\",
+    "\\uD83D",
+    "\\uDE00",
+    "\\u0000",
+    "\\n",
+    "\\t",
+    "|",
+    "|-",
+    "|+",
+    "|2",
+    ">",
+    ">-",
+    ">+",
+    ">2",
+    "---",
+    "...",
+    "# comment",
+    "  ",
+    "\t",
+    "\n",
+    "\r\n",
+    "=",
+    " = ",
+    "[[",
+    "]]",
+    ".",
+    "- ",
+    "-",
+    "true",
+    "false",
+    "null",
+    "~",
+    "0",
+    "-1",
+    "1.5e2",
+    "0x1f",
+    "0o77",
+    "0b101",
+    "NaN",
+    "inf",
+    "a",
+    "key",
+    "\x00",
+    "\x1f",
+    "\u{feff}",
+    "😀",
+    "日本語",
+];
+
+fn gen_adversarial_text(rng: &mut Xorshift64, max_tokens: usize) -> String {
+    let count = 1 + rng.gen_range(max_tokens);
+    let mut s = String::new();
+    for _ in 0..count {
+        s.push_str(SYNTAX_TOKENS[rng.gen_range(SYNTAX_TOKENS.len())]);
+    }
+    s
+}
+
+fn gen_random_utf8(rng: &mut Xorshift64, max_chars: usize) -> String {
+    let count = rng.gen_range(max_chars + 1);
+    let mut s = String::with_capacity(count);
+    for _ in 0..count {
+        let pick = rng.gen_range(10);
+        let ch = match pick {
+            0..=6 => (rng.gen_range(128) as u8) as char,
+            7 => '\u{00e9}',
+            8 => '\u{4e2d}',
+            _ => '\u{1f600}',
+        };
+        s.push(ch);
+    }
+    s
+}
+
+#[test]
+fn fuzz_parsers_never_panic_on_adversarial_and_random_inputs() {
+    let mut rng = Xorshift64::new(0x00c0_ffee_2026_1130);
+    let formats = [
+        Format::Json,
+        Format::Yaml,
+        Format::Toml,
+        Format::Csv,
+        Format::Tsv,
+    ];
+
+    // 1. 1,500 adversarial syntax-soup strings across every data parser and convert_data.
+    for _ in 0..1_500 {
+        let input = gen_adversarial_text(&mut rng, 28);
+        let _ = parse_json(&input);
+        let _ = parse_yaml(&input);
+        let _ = parse_toml(&input);
+        let _ = parse_delimited(&input, ',');
+        let _ = parse_delimited(&input, '\t');
+
+        let src_fmt = formats[rng.gen_range(formats.len())];
+        let dst_fmt = formats[rng.gen_range(formats.len())];
+        let _ = convert_data(&input, src_fmt, dst_fmt);
+    }
+
+    // 2. 1,000 arbitrary UTF-8 strings (including control bytes and multibyte chars).
+    for _ in 0..1_000 {
+        let input = gen_random_utf8(&mut rng, 96);
+        let _ = parse_json(&input);
+        let _ = parse_yaml(&input);
+        let _ = parse_toml(&input);
+        let _ = parse_delimited(&input, ',');
+        let _ = parse_delimited(&input, '\t');
+    }
+
+    // 3. Adversarial deep-nesting bombs across JSON, YAML (block + flow), and TOML.
+    for depth in [129usize, 256, 512] {
+        let json_arr = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse_json(&json_arr).is_err());
+
+        let json_obj = format!("{}\"x\":0{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+        assert!(parse_json(&json_obj).is_err());
+
+        let mut yaml_map = String::new();
+        let mut yaml_seq = String::new();
+        for i in 0..depth {
+            let pad = " ".repeat(i * 2);
+            yaml_map.push_str(&pad);
+            yaml_map.push_str("a:\n");
+            yaml_seq.push_str(&pad);
+            yaml_seq.push_str("-\n");
+        }
+        assert!(parse_yaml(&yaml_map).is_err());
+        assert!(parse_yaml(&yaml_seq).is_err());
+
+        let yaml_flow = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse_yaml(&yaml_flow).is_err());
+
+        let toml_arr = format!("k = {}1{}\n", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse_toml(&toml_arr).is_err());
+
+        let toml_tbl = format!("k = {}1{}\n", "{a=".repeat(depth), "}".repeat(depth));
+        assert!(parse_toml(&toml_tbl).is_err());
+
+        let toml_dotted = format!("{} = 1\n", vec!["k"; depth].join("."));
+        assert!(parse_toml(&toml_dotted).is_err());
+    }
+}
+
+#[test]
+fn fuzz_magic_sniffing_and_image_dimension_probes_never_panic() {
+    let mut rng = Xorshift64::new(0xdead_beef_cafe_1234);
+
+    // Seed with real binary headers across every supported magic/dimension format.
+    let seeds: Vec<Vec<u8>> = vec![
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x00\x00\x00\x01\x00\x08\x06\x00\x00\x00"
+            .to_vec(),
+        vec![
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'J', b'F', b'I', b'F', 0xff, 0xc0, 0x00, 0x0b,
+            0x08, 0x00, 0x40, 0x00, 0x80, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+        ],
+        b"GIF89a\x40\x01\xf0\x00\x80\x00\x00".to_vec(),
+        b"RIFF\x16\x00\x00\x00WEBPVP8 \x0a\x00\x00\x00\x10\x00\x00\x9d\x01\x2a\x80\x02\xe0\x01"
+            .to_vec(),
+        b"RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\xff\x01\x00\x00".to_vec(),
+        b"RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\xff\x03\x00\xff\x01\x00"
+            .to_vec(),
+        b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x20\x00\x00\x00\xe0\xff\xff\xff"
+            .to_vec(),
+        b"\x00\x00\x00\x1cftypmif1\x00\x00\x00\x00mif1avif".to_vec(),
+        b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x08OpusHead"
+            .to_vec(),
+        b"PK\x03\x04\x14\x00\x00\x00".to_vec(),
+        b"7z\xbc\xaf\x27\x1c\x00\x04".to_vec(),
+        b"Rar!\x1a\x07\x01\x00".to_vec(),
+        b"%PDF-1.7\n".to_vec(),
+    ];
+
+    // 1. 2,000 pure random byte buffers of lengths 0..=128.
+    for _ in 0..2_000 {
+        let buf = rng.gen_bytes(128);
+        let _ = sniff_magic(&buf);
+        let _ = probe_image_dimensions(&buf);
+    }
+
+    // 2. 2,000 mutated / truncated / extended variants of real binary headers.
+    for _ in 0..2_000 {
+        let mut buf = seeds[rng.gen_range(seeds.len())].clone();
+        let mutations = 1 + rng.gen_range(5);
+        for _ in 0..mutations {
+            match rng.gen_range(4) {
+                0 if !buf.is_empty() => {
+                    let idx = rng.gen_range(buf.len());
+                    buf[idx] = (rng.next_u64() & 0xff) as u8;
+                }
+                1 if !buf.is_empty() => {
+                    let cut = rng.gen_range(buf.len());
+                    buf.truncate(cut);
+                }
+                2 => {
+                    let extra = rng.gen_bytes(16);
+                    buf.extend_from_slice(&extra);
+                }
+                _ if buf.len() >= 2 => {
+                    let idx = rng.gen_range(buf.len() - 1);
+                    let marker = if rng.gen_bool() { 0x00 } else { 0xff };
+                    buf[idx] = marker;
+                    buf[idx + 1] = marker;
+                }
+                _ => {}
+            }
+        }
+        let _ = sniff_magic(&buf);
+        let _ = probe_image_dimensions(&buf);
+    }
+}
+
+fn gen_safe_string(rng: &mut Xorshift64, allow_multiline: bool) -> String {
+    let alphabet: &[&str] = if allow_multiline {
+        &[
+            "a", "b", " ", "1", ":", "#", "\"", "'", "\\", "-", "|", ">", "\n", "\t", "é", "😀",
+            "true", "null", "007", "...",
+        ]
+    } else {
+        &[
+            "a", "b", " ", "1", ":", "#", "\"", "'", "\\", "-", "|", ">", "é", "😀", "true",
+            "null", "007",
+        ]
+    };
+    let len = rng.gen_range(8);
+    let mut s = String::new();
+    for _ in 0..len {
+        s.push_str(alphabet[rng.gen_range(alphabet.len())]);
+    }
+    s
+}
+
+fn gen_value(rng: &mut Xorshift64, depth: usize, allow_null: bool) -> Value {
+    if depth >= 3 {
+        return match rng.gen_range(if allow_null { 5 } else { 4 }) {
+            0 => Value::Bool(rng.gen_bool()),
+            1 => Value::Int((rng.next_u64() as i64) % 100_000),
+            2 => Value::Float((((rng.next_u64() % 10_000) as f64) - 5_000.0) / 16.0),
+            3 => Value::Str(gen_safe_string(rng, true)),
+            _ => Value::Null,
+        };
+    }
+    match rng.gen_range(if allow_null { 7 } else { 6 }) {
+        0 => Value::Bool(rng.gen_bool()),
+        1 => Value::Int((rng.next_u64() as i64) % 100_000),
+        2 => Value::Float((((rng.next_u64() % 10_000) as f64) - 5_000.0) / 16.0),
+        3 => Value::Str(gen_safe_string(rng, true)),
+        4 => {
+            let len = rng.gen_range(4);
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(gen_value(rng, depth + 1, allow_null));
+            }
+            Value::Array(items)
+        }
+        5 => {
+            let len = rng.gen_range(4);
+            let mut entries = Vec::with_capacity(len);
+            for i in 0..len {
+                let key = format!("k_{i}_{}", rng.gen_range(10));
+                if !entries.iter().any(|(k, _)| k == &key) {
+                    entries.push((key, gen_value(rng, depth + 1, allow_null)));
+                }
+            }
+            Value::Object(entries)
+        }
+        _ => Value::Null,
+    }
+}
+
+#[test]
+fn fuzz_structured_roundtrip_invariants() {
+    let mut rng = Xorshift64::new(0x1337_babe_4242_9999);
+
+    // 1. 200 random nested Value trees round-trip losslessly through JSON and YAML.
+    for _ in 0..200 {
+        let val = gen_value(&mut rng, 0, true);
+        let json = emit_json(&val);
+        let from_json = parse_json(&json)
+            .unwrap_or_else(|e| panic!("JSON roundtrip parse failed: {e}\n{json}"));
+        assert_eq!(from_json, val, "JSON roundtrip mismatch:\n{json}");
+
+        let yaml = emit_yaml(&val);
+        let from_yaml = parse_yaml(&yaml)
+            .unwrap_or_else(|e| panic!("YAML roundtrip parse failed: {e}\n{yaml}"));
+        assert_eq!(from_yaml, val, "YAML roundtrip mismatch:\n{yaml}");
+    }
+
+    // 2. 100 random object-rooted null-free trees round-trip JSON -> YAML -> TOML -> JSON.
+    for _ in 0..100 {
+        let len = 1 + rng.gen_range(4);
+        let mut entries = Vec::with_capacity(len);
+        for i in 0..len {
+            let key = format!("field_{i}");
+            // Keep TOML values simple scalars / flat arrays / nested tables without nulls.
+            let v = match rng.gen_range(5) {
+                0 => Value::Bool(rng.gen_bool()),
+                1 => Value::Int((rng.next_u64() as i64) % 100_000),
+                2 => Value::Float((((rng.next_u64() % 10_000) as f64) - 5_000.0) / 16.0),
+                3 => Value::Str(gen_safe_string(&mut rng, true)),
+                _ => Value::Array(vec![
+                    Value::Str(gen_safe_string(&mut rng, false)),
+                    Value::Str(gen_safe_string(&mut rng, false)),
+                ]),
+            };
+            entries.push((key, v));
+        }
+        let root = Value::Object(entries);
+        let json = emit_json(&root);
+        let yaml = convert_data(&json, Format::Json, Format::Yaml).unwrap();
+        let toml = convert_data(&yaml, Format::Yaml, Format::Toml).unwrap();
+        let back_json = convert_data(&toml, Format::Toml, Format::Json).unwrap();
+        assert_eq!(
+            parse_json(&back_json).unwrap(),
+            root,
+            "JSON->YAML->TOML->JSON mismatch\nyaml:\n{yaml}\ntoml:\n{toml}"
+        );
+    }
+
+    // 3. 100 random tabular CSV/TSV datasets with commas, tabs, quotes, newlines, and leading zeros.
+    let cell_parts = [
+        "alpha", "00123", ",", "\t", "\"", "\n", "\r\n", " ", "é", "🚀",
+    ];
+    for _ in 0..100 {
+        let cols = 1 + rng.gen_range(4);
+        let rows = 1 + rng.gen_range(5);
+        let headers: Vec<String> = (0..cols).map(|c| format!("col_{c}")).collect();
+        let mut table = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let mut row = Vec::with_capacity(cols);
+            for h in &headers {
+                let parts = rng.gen_range(5);
+                let mut cell = String::new();
+                for _ in 0..parts {
+                    cell.push_str(cell_parts[rng.gen_range(cell_parts.len())]);
+                }
+                row.push((h.clone(), Value::Str(cell)));
+            }
+            table.push(Value::Object(row));
+        }
+        let val = Value::Array(table);
+        for sep in [',', '\t'] {
+            let encoded = emit_delimited(&val, sep).unwrap();
+            let decoded = parse_delimited(&encoded, sep)
+                .unwrap_or_else(|e| panic!("delimited roundtrip failed: {e}\n{encoded:?}"));
+            assert_eq!(decoded, val, "delimited roundtrip mismatch (sep={sep:?})");
+        }
+    }
+
+    // Also verify emit_toml directly on a non-empty null-free object.
+    let sample = Value::Object(vec![("ok".to_string(), Value::Bool(true))]);
+    let toml_text = emit_toml(&sample).unwrap();
+    assert_eq!(parse_toml(&toml_text).unwrap(), sample);
+}
