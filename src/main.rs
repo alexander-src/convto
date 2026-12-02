@@ -25,7 +25,8 @@ use convto::desktop::{
 };
 use convto::detect::{find_in_path, Backends};
 use convto::diff::{
-    diff_files, format_diff_json, format_diff_text, parse_max_changes, DiffOutputFormat,
+    diff_files, diff_files_to_patch, format_diff_json, format_diff_text, format_patch_json,
+    parse_max_changes, DiffOutputFormat,
 };
 use convto::flatten::{
     flatten_file, parse_flatten_output_format, unflatten_file, validate_flatten_output_format,
@@ -36,7 +37,7 @@ use convto::format::{detect_format, format_from_path, Family, Format};
 use convto::gui::{has_gtk4_gui, launch_shrink_gui};
 use convto::info::{decode_gzip_flag_names, inspect_file, FileInfo};
 use convto::manpage::generate_manpage;
-use convto::merge::{merge_files, ArrayMergeStrategy, MergeOptions};
+use convto::merge::{merge_files, write_file_atomic, ArrayMergeStrategy, MergeOptions};
 use convto::patch::{patch_file, PatchError, PatchMode, PatchOptions};
 use convto::query::{
     format_query_value, parse_query_path, parse_select_fields, parse_where_clause,
@@ -107,6 +108,9 @@ enum CliAction {
         right: PathBuf,
         format: DiffOutputFormat,
         max_changes: Option<usize>,
+        test_ops: bool,
+        out_path: Option<PathBuf>,
+        data_format: DataFormatOptions,
     },
     Query {
         expr: String,
@@ -267,7 +271,7 @@ USAGE:\n\
   convto [OPTIONS] <target> <file>...\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
-  convto diff [--format text|json] [--max-changes <N>] <file_a> <file_b>\n\
+  convto diff [--format text|json|patch|--patch] [--test-ops] [--max-changes <N>] [-o <file>] <file_a> <file_b>\n\
   convto query [--where <expr>] [--group-by <field> [--sum|--avg|--min|--max <field>]] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto patch [--check|-i|-o <file>] [--from <fmt>] [--to|--format <fmt>] [--compact|--indent <1-8>] [--sort-keys] <doc|-> <patch>\n\
@@ -404,16 +408,23 @@ OTHER OPTIONS:\n\
         ),
         HelpTopic::Diff => println!(
             "USAGE:\n\
-  convto diff [--format text|json] [--max-changes <N>] [--] <file_a> <file_b>\n\
+  convto diff [--format text|json|patch|--patch] [--test-ops] [--max-changes <N>] [--compact|--indent <1-8>] [--sort-keys] [-o <file>] [--] <file_a> <file_b>\n\
 \n\
 Semantically compare any two structured data files (json, jsonl/ndjson, yaml,\n\
 toml, ini, env, xml, csv, tsv), including cross-format pairs. Ignores object key\n\
 ordering and whitespace/formatting, reporting exact added, removed, changed, and\n\
-type_changed paths (e.g. $.server.port, $.items[2].name).\n\
+type_changed paths (e.g. $.server.port, $.items[2].name), or emitting a complete\n\
+RFC 6902 JSON Patch document with --format patch / --patch.\n\
 \n\
 OPTIONS:\n\
-      --format <fmt>       Output format: text (default) or json (alias --json)\n\
-      --max-changes <N>    Cap displayed changes while still reporting total count (>= 1)\n\
+      --format <fmt>       Output format: text (default), json (alias --json), or patch (aliases json-patch, rfc6902)\n\
+      --patch              Shorthand for --format patch (emit RFC 6902 JSON Patch)\n\
+      --test-ops           Emit guarding RFC 6902 'test' ops before each 'replace'/'remove' (requires --patch)\n\
+      --max-changes <N>    Cap displayed changes while still reporting total count (>= 1; text/json only)\n\
+      --compact            Emit minified single-line JSON in patch mode\n\
+      --indent <1-8>       Indentation width for JSON patch output (default: 2)\n\
+      --sort-keys          Sort nested object keys inside emitted patch values\n\
+  -o, --out, --output <f>  Atomically write diff or patch output to <f>\n\
 \n\
 EXIT STATUS:\n\
   0  Files are semantically equal\n\
@@ -422,7 +433,8 @@ EXIT STATUS:\n\
 \n\
 EXAMPLES:\n\
   convto diff config.yaml config.json\n\
-  convto diff --format json --max-changes 20 a.toml b.json"
+  convto diff --format json --max-changes 20 a.toml b.json\n\
+  convto diff --patch --test-ops old.yaml new.toml -o changes.patch.json"
         ),
         HelpTopic::Query => println!(
             "USAGE:\n\
@@ -910,6 +922,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut fail_fast = false;
     let mut quiet = false;
     let mut max_changes: Option<usize> = None;
+    let mut diff_patch = false;
+    let mut diff_test_ops = false;
     let mut query_where_raw: Vec<String> = Vec::new();
     let mut query_select_raw: Vec<String> = Vec::new();
     let mut query_sort_by_raw: Option<String> = None;
@@ -1365,6 +1379,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 )?;
                 max_changes = Some(parse_max_changes(v)?);
             }
+            "--patch" => {
+                reject_bool_value(flag, inline_val)?;
+                diff_patch = true;
+            }
+            "--test-ops" => {
+                reject_bool_value(flag, inline_val)?;
+                diff_test_ops = true;
+            }
             "--where" => {
                 let v = take_opt_value(
                     args,
@@ -1755,25 +1777,70 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                         .to_string(),
                 );
             }
+            if used_out_dir {
+                return Err(
+                    "'--out-dir' is not supported on 'convto diff' (use -o/--out <file>)"
+                        .to_string(),
+                );
+            }
             let diff_format = match format_arg.as_deref() {
                 Some(raw) => Some(DiffOutputFormat::parse(raw).ok_or_else(|| {
-                    format!("invalid --format '{raw}' (expected 'text' or 'json')")
+                    format!("invalid --format '{raw}' (expected 'text', 'json', or 'patch')")
                 })?),
                 None => None,
             };
-            if json_output && diff_format == Some(DiffOutputFormat::Text) {
-                return Err("conflicting options '--json' and '--format text'".to_string());
+            if diff_patch {
+                if let Some(other) = diff_format {
+                    if other != DiffOutputFormat::Patch {
+                        return Err(format!(
+                            "conflicting options '--patch' and '--format {}'",
+                            other.as_str()
+                        ));
+                    }
+                }
+                if json_output {
+                    return Err("conflicting options '--patch' and '--json'".to_string());
+                }
             }
-            let format = diff_format.unwrap_or(if json_output {
-                DiffOutputFormat::Json
+            if json_output {
+                if let Some(other) = diff_format {
+                    if other != DiffOutputFormat::Json {
+                        return Err(format!(
+                            "conflicting options '--json' and '--format {}'",
+                            other.as_str()
+                        ));
+                    }
+                }
+            }
+            let format = if diff_patch {
+                DiffOutputFormat::Patch
             } else {
-                DiffOutputFormat::Text
-            });
+                diff_format.unwrap_or(if json_output {
+                    DiffOutputFormat::Json
+                } else {
+                    DiffOutputFormat::Text
+                })
+            };
+            if diff_test_ops && format != DiffOutputFormat::Patch {
+                return Err(
+                    "'--test-ops' requires '--format patch' (or '--patch') on 'convto diff'"
+                        .to_string(),
+                );
+            }
+            if max_changes.is_some() && format == DiffOutputFormat::Patch {
+                return Err(
+                    "'--max-changes' cannot be combined with '--format patch' (a truncated RFC 6902 patch would be incomplete)"
+                        .to_string(),
+                );
+            }
             Ok(CliAction::Diff {
                 left: PathBuf::from(&positional[1]),
                 right: PathBuf::from(&positional[2]),
                 format,
                 max_changes,
+                test_ops: diff_test_ops,
+                out_path: merge_out,
+                data_format: opts.data_format,
             })
         }
         "query" => {
@@ -2579,7 +2646,18 @@ fn main() -> ExitCode {
             right,
             format,
             max_changes,
-        } => cmd_diff(&left, &right, format, max_changes),
+            test_ops,
+            out_path,
+            data_format,
+        } => cmd_diff(
+            &left,
+            &right,
+            format,
+            max_changes,
+            test_ops,
+            out_path.as_deref(),
+            &data_format,
+        ),
         CliAction::Query {
             expr,
             path,
@@ -2989,12 +3067,53 @@ fn cmd_diff(
     right: &Path,
     format: DiffOutputFormat,
     max_changes: Option<usize>,
+    test_ops: bool,
+    out_path: Option<&Path>,
+    data_format: &DataFormatOptions,
 ) -> ExitCode {
+    if format == DiffOutputFormat::Patch {
+        return match diff_files_to_patch(left, right, test_ops) {
+            Ok(result) => {
+                let rendered = format_patch_json(&result.ops, data_format);
+                if let Some(dest) = out_path {
+                    if let Err(e) = write_file_atomic(dest, &rendered) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                } else {
+                    print!("{rendered}");
+                }
+                if result.equal {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     match diff_files(left, right, max_changes) {
         Ok(result) => {
-            match format {
-                DiffOutputFormat::Text => print!("{}", format_diff_text(&result)),
-                DiffOutputFormat::Json => print!("{}", format_diff_json(&result)),
+            let rendered = match format {
+                DiffOutputFormat::Text => format_diff_text(&result),
+                DiffOutputFormat::Json => format_diff_json(&result),
+                DiffOutputFormat::Patch => unreachable!(),
+            };
+            if let Some(dest) = out_path {
+                if let Err(e) = write_file_atomic(dest, &rendered) {
+                    if format == DiffOutputFormat::Json {
+                        println!("{{\"error\":{}}}", json_quote(&e));
+                    } else {
+                        eprintln!("error: {e}");
+                    }
+                    return ExitCode::from(2);
+                }
+            } else {
+                print!("{rendered}");
             }
             if result.report.equal {
                 ExitCode::SUCCESS
@@ -6113,6 +6232,9 @@ mod tests {
             right,
             format,
             max_changes,
+            test_ops,
+            out_path,
+            ..
         } = d1
         else {
             panic!("expected Diff action");
@@ -6121,6 +6243,8 @@ mod tests {
         assert_eq!(right, PathBuf::from("b.json"));
         assert_eq!(format, DiffOutputFormat::Text);
         assert_eq!(max_changes, None);
+        assert!(!test_ops);
+        assert_eq!(out_path, None);
 
         let d2 = parse_args(&svec(&[
             "diff",
@@ -6137,6 +6261,7 @@ mod tests {
             right,
             format,
             max_changes,
+            ..
         } = d2
         else {
             panic!("expected Diff action");
@@ -6151,6 +6276,58 @@ mod tests {
             panic!("expected Diff action");
         };
         assert_eq!(format, DiffOutputFormat::Json);
+
+        let d4 = parse_args(&svec(&[
+            "diff",
+            "--patch",
+            "--test-ops",
+            "--compact",
+            "--sort-keys",
+            "-o",
+            "delta.patch.json",
+            "a.yaml",
+            "b.toml",
+        ]))
+        .unwrap();
+        let CliAction::Diff {
+            format,
+            test_ops,
+            out_path,
+            data_format,
+            ..
+        } = d4
+        else {
+            panic!("expected Diff action");
+        };
+        assert_eq!(format, DiffOutputFormat::Patch);
+        assert!(test_ops);
+        assert_eq!(out_path, Some(PathBuf::from("delta.patch.json")));
+        assert!(data_format.compact);
+        assert!(data_format.sort_keys);
+
+        let d5 = parse_args(&svec(&["diff", "--format=rfc6902", "a.json", "b.json"])).unwrap();
+        assert!(matches!(
+            d5,
+            CliAction::Diff {
+                format: DiffOutputFormat::Patch,
+                ..
+            }
+        ));
+
+        for bad in [
+            vec!["diff", "--test-ops", "a.json", "b.json"],
+            vec!["diff", "--patch", "--json", "a.json", "b.json"],
+            vec!["diff", "--patch", "--format", "text", "a.json", "b.json"],
+            vec!["diff", "--patch", "--max-changes", "5", "a.json", "b.json"],
+            vec!["diff", "--out-dir", "out", "a.json", "b.json"],
+            vec!["diff", "--patch=true", "a.json", "b.json"],
+            vec!["diff", "--test-ops=1", "a.json", "b.json"],
+        ] {
+            assert!(
+                parse_args(&svec(&bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
 
         assert!(matches!(
             parse_args(&svec(&["diff", "--help"])).unwrap(),
