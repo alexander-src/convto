@@ -15,7 +15,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fISHRINK OPTIONS\fR] [\fB\-\-\fR] \fIFILE\fR...
 .br
 .B convto diff
-[\fB\-\-format\fR \fBtext\fR|\fBjson\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
+[\fB\-\-format\fR \fBtext\fR|\fBjson\fR|\fBpatch\fR|\fB\-\-patch\fR] [\fB\-\-test\-ops\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
 .br
 .B convto query
 [\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-group\-by\fR \fIFIELD\fR [\fB\-\-sum\fR \fIF\fR] [\fB\-\-avg\fR \fIF\fR] [\fB\-\-min\fR \fIF\fR] [\fB\-\-max\fR \fIF\fR]] [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBcsv\fR|\fBtsv\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
@@ -356,10 +356,21 @@ Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
 .SS Diff, Query, Merge, Format, Stats, Schema, and Validate Options
 .TP
 .B \-\-format \fIFMT\fR
-Select output format: \fBtext\fR (default) or \fBjson\fR for \fBconvto diff\fR,
+Select output format: \fBtext\fR (default), \fBjson\fR, or \fBpatch\fR
+(RFC 6902 JSON Patch, aliases \fBjson\-patch\fR, \fBrfc6902\fR) for
+\fBconvto diff\fR,
 \fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBcsv\fR,
 \fBtsv\fR, \fBenv\fR, \fBxml\fR, or \fBraw\fR for \fBconvto query\fR, or
 \fBjson\fR (default), \fByaml\fR, or \fBtoml\fR for \fBconvto schema\fR.
+.TP
+.B \-\-patch
+Shorthand for \fB\-\-format patch\fR on \fBconvto diff\fR, emitting an RFC 6902
+JSON Patch array that transforms \fIFILE_A\fR into \fIFILE_B\fR.
+.TP
+.B \-\-test\-ops
+In \fBconvto diff \-\-patch\fR, emit a guarding RFC 6902 \fBtest\fR operation
+with the expected pre\-image value immediately before every \fBreplace\fR or
+\fBremove\fR operation.
 .TP
 .BR \-r ", " \-\-raw
 For \fBconvto query\fR, print unquoted scalar strings, numbers, and booleans

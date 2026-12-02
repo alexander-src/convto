@@ -36,11 +36,11 @@ const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
 const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
 const INDENTS: &str = "1 2 3 4 6 8";
-const OUTPUT_FORMATS: &str = "text json yaml toml jsonl csv tsv ini env xml raw";
+const OUTPUT_FORMATS: &str = "text json patch yaml toml jsonl csv tsv ini env xml raw";
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --output --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --keys --key-contains --paths --presets --default-secrets --replacement --keep-prefix --report --fail-if-found --pretty --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --max-changes --where --group-by --sum --avg --min --max --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile -t --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --output --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --keys --key-contains --paths --presets --default-secrets --replacement --keep-prefix --report --fail-if-found --pretty --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --patch --test-ops --max-changes --where --group-by --sum --avg --min --max --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile -t --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -283,6 +283,8 @@ _convto() {{
         '--write[Write canonical formatting atomically in place]' \
         '--fail-fast[Stop validating after the first invalid file]' \
         '--quiet[Suppress normal validation or formatting output]' \
+        '--patch[Emit an RFC 6902 JSON Patch document in diff]' \
+        '--test-ops[Emit guarding RFC 6902 test ops before replace/remove in diff --patch]' \
         '--max-changes[Cap displayed diff changes while reporting total count]:count:(10 25 50 100)' \
         '*--where[Filter array elements in query (AND-combined; == != < <= > >= ~=)]:expr:' \
         '--group-by[Group array elements by dotted field path in query]:field:' \
@@ -459,6 +461,8 @@ complete -c convto -l stdout -d "Print single formatted file to stdout in fmt"
 complete -c convto -l write -d "Write canonical formatting atomically in place"
 complete -c convto -l fail-fast -d "Stop validating after the first invalid file"
 complete -c convto -l quiet -d "Suppress normal validation or formatting output"
+complete -c convto -l patch -d "Emit an RFC 6902 JSON Patch document in diff"
+complete -c convto -l test-ops -d "Emit guarding RFC 6902 test ops before replace/remove in diff --patch"
 complete -c convto -l max-changes -r -d "Cap displayed diff changes while reporting total count"
 complete -c convto -l where -r -d "Filter array elements in query (repeatable, AND-combined)"
 complete -c convto -l group-by -r -d "Group array elements by dotted field path in query"
@@ -696,6 +700,8 @@ mod tests {
             "indent",
             "raw",
             "format",
+            "patch",
+            "test-ops",
             "max-changes",
             "where",
             "group-by",

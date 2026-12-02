@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::batch::write_json_quoted;
 use crate::data::{emit_json_with_options, parse_data, DataFormatOptions, Value};
 use crate::format::{detect_format, Family, Format};
+use crate::patch::{JsonPointer, PatchOp, MAX_PATCH_DEPTH};
 
 /// Classification of a single semantic difference between two structured data values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,7 @@ impl DiffKind {
 pub enum DiffOutputFormat {
     Text,
     Json,
+    Patch,
 }
 
 impl DiffOutputFormat {
@@ -39,6 +41,7 @@ impl DiffOutputFormat {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "human" => Some(Self::Text),
             "json" => Some(Self::Json),
+            "patch" | "json-patch" | "rfc6902" => Some(Self::Patch),
             _ => None,
         }
     }
@@ -47,6 +50,7 @@ impl DiffOutputFormat {
         match self {
             Self::Text => "text",
             Self::Json => "json",
+            Self::Patch => "patch",
         }
     }
 }
@@ -308,6 +312,273 @@ fn load_structured_file(path: &Path) -> Result<(Format, Value), String> {
     let val = parse_data(&text, fmt)
         .map_err(|e| format!("Failed to parse {} as {fmt}: {e}", path.display()))?;
     Ok((fmt, val))
+}
+
+/// Result of generating an RFC 6902 JSON Patch between two structured data files.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilePatchDiff {
+    pub left_path: PathBuf,
+    pub left_format: Format,
+    pub right_path: PathBuf,
+    pub right_format: Format,
+    pub equal: bool,
+    pub ops: Vec<PatchOp>,
+}
+
+/// Encode a single RFC 6901 JSON Pointer reference token (`~` -> `~0`, `/` -> `~1`).
+pub fn escape_json_pointer_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for ch in token.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Encode a slice of decoded reference tokens into an RFC 6901 JSON Pointer string.
+pub fn encode_json_pointer(tokens: &[String]) -> String {
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for tok in tokens {
+        out.push('/');
+        for ch in tok.chars() {
+            match ch {
+                '~' => out.push_str("~0"),
+                '/' => out.push_str("~1"),
+                other => out.push(other),
+            }
+        }
+    }
+    out
+}
+
+fn make_pointer(tokens: &[String]) -> JsonPointer {
+    JsonPointer {
+        raw: encode_json_pointer(tokens),
+        tokens: tokens.to_vec(),
+    }
+}
+
+fn collect_patch_ops(
+    tokens: &mut Vec<String>,
+    left: &Value,
+    right: &Value,
+    include_test_ops: bool,
+    ops: &mut Vec<PatchOp>,
+) -> Result<(), String> {
+    if tokens.len() > MAX_PATCH_DEPTH {
+        return Err(format!(
+            "diff nesting depth exceeds maximum RFC 6902 pointer depth ({MAX_PATCH_DEPTH})"
+        ));
+    }
+
+    match (left, right) {
+        (Value::Null, Value::Null) => Ok(()),
+        (Value::Bool(a), Value::Bool(b)) if a == b => Ok(()),
+        (Value::Str(a), Value::Str(b)) if a == b => Ok(()),
+        (Value::Int(a), Value::Int(b)) if a == b => Ok(()),
+        (Value::Float(a), Value::Float(b)) if (a.is_nan() && b.is_nan()) || a == b => Ok(()),
+        (Value::Int(a), Value::Float(b)) if int_eq_float(*a, *b) => Ok(()),
+        (Value::Float(a), Value::Int(b)) if int_eq_float(*b, *a) => Ok(()),
+        (Value::Array(la), Value::Array(ra)) => {
+            let common = la.len().min(ra.len());
+            for idx in 0..common {
+                tokens.push(idx.to_string());
+                collect_patch_ops(tokens, &la[idx], &ra[idx], include_test_ops, ops)?;
+                tokens.pop();
+            }
+            if la.len() > ra.len() {
+                // Remove trailing elements from highest index down so earlier indices stay valid.
+                for idx in (common..la.len()).rev() {
+                    tokens.push(idx.to_string());
+                    if tokens.len() > MAX_PATCH_DEPTH {
+                        tokens.pop();
+                        return Err(format!(
+                            "diff nesting depth exceeds maximum RFC 6902 pointer depth ({MAX_PATCH_DEPTH})"
+                        ));
+                    }
+                    let ptr = make_pointer(tokens);
+                    if include_test_ops {
+                        ops.push(PatchOp::Test {
+                            path: ptr.clone(),
+                            value: la[idx].clone(),
+                        });
+                    }
+                    ops.push(PatchOp::Remove { path: ptr });
+                    tokens.pop();
+                }
+            } else if ra.len() > la.len() {
+                // Append trailing elements sequentially with the RFC 6902 `/-` suffix.
+                for rv in &ra[common..] {
+                    tokens.push("-".to_string());
+                    if tokens.len() > MAX_PATCH_DEPTH {
+                        tokens.pop();
+                        return Err(format!(
+                            "diff nesting depth exceeds maximum RFC 6902 pointer depth ({MAX_PATCH_DEPTH})"
+                        ));
+                    }
+                    ops.push(PatchOp::Add {
+                        path: make_pointer(tokens),
+                        value: rv.clone(),
+                    });
+                    tokens.pop();
+                }
+            }
+            Ok(())
+        }
+        (Value::Object(lo), Value::Object(ro)) => {
+            let mut lmap: HashMap<&str, &Value> = HashMap::with_capacity(lo.len());
+            let mut keys: BTreeSet<&str> = BTreeSet::new();
+            for (k, v) in lo {
+                lmap.insert(k.as_str(), v);
+                keys.insert(k.as_str());
+            }
+            let mut rmap: HashMap<&str, &Value> = HashMap::with_capacity(ro.len());
+            for (k, v) in ro {
+                rmap.insert(k.as_str(), v);
+                keys.insert(k.as_str());
+            }
+            for key in keys {
+                tokens.push(key.to_string());
+                match (lmap.get(key), rmap.get(key)) {
+                    (Some(&lv), Some(&rv)) => {
+                        collect_patch_ops(tokens, lv, rv, include_test_ops, ops)?;
+                    }
+                    (Some(&lv), None) => {
+                        if tokens.len() > MAX_PATCH_DEPTH {
+                            tokens.pop();
+                            return Err(format!(
+                                "diff nesting depth exceeds maximum RFC 6902 pointer depth ({MAX_PATCH_DEPTH})"
+                            ));
+                        }
+                        let ptr = make_pointer(tokens);
+                        if include_test_ops {
+                            ops.push(PatchOp::Test {
+                                path: ptr.clone(),
+                                value: lv.clone(),
+                            });
+                        }
+                        ops.push(PatchOp::Remove { path: ptr });
+                    }
+                    (None, Some(&rv)) => {
+                        if tokens.len() > MAX_PATCH_DEPTH {
+                            tokens.pop();
+                            return Err(format!(
+                                "diff nesting depth exceeds maximum RFC 6902 pointer depth ({MAX_PATCH_DEPTH})"
+                            ));
+                        }
+                        ops.push(PatchOp::Add {
+                            path: make_pointer(tokens),
+                            value: rv.clone(),
+                        });
+                    }
+                    (None, None) => {}
+                }
+                tokens.pop();
+            }
+            Ok(())
+        }
+        _ => {
+            let ptr = make_pointer(tokens);
+            if include_test_ops {
+                ops.push(PatchOp::Test {
+                    path: ptr.clone(),
+                    value: left.clone(),
+                });
+            }
+            ops.push(PatchOp::Replace {
+                path: ptr,
+                value: right.clone(),
+            });
+            Ok(())
+        }
+    }
+}
+
+/// Generate a deterministic RFC 6902 JSON Patch transforming `left` into `right`.
+///
+/// When `include_test_ops` is `true`, emits a guarding `test` op with the expected
+/// pre-image value immediately before every `replace` or `remove` op.
+pub fn diff_to_patch(
+    left: &Value,
+    right: &Value,
+    include_test_ops: bool,
+) -> Result<Vec<PatchOp>, String> {
+    let mut tokens = Vec::new();
+    let mut ops = Vec::new();
+    collect_patch_ops(&mut tokens, left, right, include_test_ops, &mut ops)?;
+    Ok(ops)
+}
+
+/// Generate an RFC 6902 JSON Patch transforming `left` file into `right` file across any
+/// supported structured data formats (json, jsonl, yaml, toml, ini, env, xml, csv, tsv).
+pub fn diff_files_to_patch(
+    left: &Path,
+    right: &Path,
+    include_test_ops: bool,
+) -> Result<FilePatchDiff, String> {
+    let (left_format, left_val) = load_structured_file(left)?;
+    let (right_format, right_val) = load_structured_file(right)?;
+    let ops = diff_to_patch(&left_val, &right_val, include_test_ops)?;
+    let equal = ops.is_empty();
+    Ok(FilePatchDiff {
+        left_path: left.to_path_buf(),
+        left_format,
+        right_path: right.to_path_buf(),
+        right_format,
+        equal,
+        ops,
+    })
+}
+
+/// Convert a slice of `PatchOp` operations into a canonical RFC 6902 JSON `Value::Array`.
+pub fn patch_ops_to_value(ops: &[PatchOp]) -> Value {
+    let items = ops
+        .iter()
+        .map(|op| match op {
+            PatchOp::Add { path, value } => Value::Object(vec![
+                ("op".to_string(), Value::Str("add".to_string())),
+                ("path".to_string(), Value::Str(path.raw.clone())),
+                ("value".to_string(), value.clone()),
+            ]),
+            PatchOp::Remove { path } => Value::Object(vec![
+                ("op".to_string(), Value::Str("remove".to_string())),
+                ("path".to_string(), Value::Str(path.raw.clone())),
+            ]),
+            PatchOp::Replace { path, value } => Value::Object(vec![
+                ("op".to_string(), Value::Str("replace".to_string())),
+                ("path".to_string(), Value::Str(path.raw.clone())),
+                ("value".to_string(), value.clone()),
+            ]),
+            PatchOp::Move { from, path } => Value::Object(vec![
+                ("op".to_string(), Value::Str("move".to_string())),
+                ("from".to_string(), Value::Str(from.raw.clone())),
+                ("path".to_string(), Value::Str(path.raw.clone())),
+            ]),
+            PatchOp::Copy { from, path } => Value::Object(vec![
+                ("op".to_string(), Value::Str("copy".to_string())),
+                ("from".to_string(), Value::Str(from.raw.clone())),
+                ("path".to_string(), Value::Str(path.raw.clone())),
+            ]),
+            PatchOp::Test { path, value } => Value::Object(vec![
+                ("op".to_string(), Value::Str("test".to_string())),
+                ("path".to_string(), Value::Str(path.raw.clone())),
+                ("value".to_string(), value.clone()),
+            ]),
+        })
+        .collect();
+    Value::Array(items)
+}
+
+/// Render RFC 6902 JSON Patch operations as deterministic JSON text.
+pub fn format_patch_json(ops: &[PatchOp], opts: &DataFormatOptions) -> String {
+    let val = patch_ops_to_value(ops);
+    emit_json_with_options(&val, opts)
 }
 
 /// Semantically diff two structured data files (including cross-format pairs such as YAML vs JSON).
@@ -662,6 +933,156 @@ mod tests {
             DiffOutputFormat::parse("JSON"),
             Some(DiffOutputFormat::Json)
         );
+        assert_eq!(
+            DiffOutputFormat::parse("patch"),
+            Some(DiffOutputFormat::Patch)
+        );
+        assert_eq!(
+            DiffOutputFormat::parse("rfc6902"),
+            Some(DiffOutputFormat::Patch)
+        );
+        assert_eq!(
+            DiffOutputFormat::parse("json-patch"),
+            Some(DiffOutputFormat::Patch)
+        );
         assert_eq!(DiffOutputFormat::parse("xml"), None);
+    }
+
+    #[test]
+    fn diff_to_patch_handles_pointers_arrays_root_replace_and_test_ops() {
+        use crate::patch::{apply_patch, parse_patch_ops, PatchError};
+
+        let left = parse_json(
+            r#"{
+              "a/b": 1,
+              "c~d": "old",
+              "drop": [10, 20],
+              "arr": [1, 2, 3, 4],
+              "grow": ["x"],
+              "nested": {"keep": true, "flip": 1}
+            }"#,
+        )
+        .unwrap();
+        let right = parse_json(
+            r#"{
+              "a/b": 2,
+              "c~d": "new",
+              "add/tilde~key": {"k": "v"},
+              "arr": [1, 99],
+              "grow": ["x", "y", "z"],
+              "nested": {"keep": true, "flip": "one"}
+            }"#,
+        )
+        .unwrap();
+
+        for include_test_ops in [false, true] {
+            let ops = diff_to_patch(&left, &right, include_test_ops).unwrap();
+            assert!(!ops.is_empty());
+            let json = format_patch_json(&ops, &DataFormatOptions::default());
+            let reparsed = parse_patch_ops(&parse_json(&json).unwrap()).unwrap();
+            assert_eq!(reparsed, ops);
+            let patched = apply_patch(&left, &reparsed).unwrap();
+            assert!(
+                diff_values(&patched, &right, None).equal,
+                "patched mismatch (test_ops={include_test_ops}): {patched:?} vs {right:?}"
+            );
+            if include_test_ops {
+                assert!(ops.iter().any(|op| matches!(op, PatchOp::Test { .. })));
+                // Mutating a guarded field on left must cause PatchError::TestFailed.
+                let drifted = parse_json(
+                    r#"{
+                      "a/b": 999,
+                      "c~d": "old",
+                      "drop": [10, 20],
+                      "arr": [1, 2, 3, 4],
+                      "grow": ["x"],
+                      "nested": {"keep": true, "flip": 1}
+                    }"#,
+                )
+                .unwrap();
+                assert!(matches!(
+                    apply_patch(&drifted, &reparsed),
+                    Err(PatchError::TestFailed { .. })
+                ));
+            }
+        }
+
+        // Equal trees emit an empty patch array.
+        let eq_ops = diff_to_patch(&left, &left, true).unwrap();
+        assert!(eq_ops.is_empty());
+        assert_eq!(
+            format_patch_json(&eq_ops, &DataFormatOptions::default()),
+            "[]\n"
+        );
+
+        // Root type replacement uses empty JSON Pointer "".
+        let root_ops =
+            diff_to_patch(&Value::Int(7), &Value::Array(vec![Value::Bool(true)]), true).unwrap();
+        assert_eq!(root_ops.len(), 2);
+        let root_patched = apply_patch(&Value::Int(7), &root_ops).unwrap();
+        assert!(diff_values(&root_patched, &Value::Array(vec![Value::Bool(true)]), None).equal);
+    }
+
+    #[test]
+    fn diff_to_patch_randomized_round_trip_500_trees() {
+        use crate::patch::{apply_patch, parse_patch_ops};
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn gen_val(&mut self, depth: usize) -> Value {
+                let max_kind = if depth >= 3 { 5 } else { 7 };
+                match self.next() % max_kind {
+                    0 => Value::Null,
+                    1 => Value::Bool(self.next() % 2 == 0),
+                    2 => Value::Int((self.next() % 20) as i64 - 10),
+                    3 => Value::Float(((self.next() % 20) as f64) * 0.5),
+                    4 => {
+                        const SAMPLES: [&str; 6] = ["", "a", "x/y", "m~n", "0", "~1/~0"];
+                        Value::Str(SAMPLES[(self.next() as usize) % SAMPLES.len()].to_string())
+                    }
+                    5 => {
+                        let len = (self.next() % 4) as usize;
+                        Value::Array((0..len).map(|_| self.gen_val(depth + 1)).collect())
+                    }
+                    _ => {
+                        const KEYS: [&str; 7] = ["a", "b", "c/d", "e~f", "", "0", "tilde~0/slash"];
+                        let len = (self.next() % 4) as usize;
+                        let mut entries = Vec::with_capacity(len);
+                        let mut seen = BTreeSet::new();
+                        for _ in 0..len {
+                            let k = KEYS[(self.next() as usize) % KEYS.len()];
+                            if seen.insert(k) {
+                                entries.push((k.to_string(), self.gen_val(depth + 1)));
+                            }
+                        }
+                        Value::Object(entries)
+                    }
+                }
+            }
+        }
+
+        let mut rng = Rng(0xC047_0D1F_F690_2ABC);
+        for case in 0..500 {
+            let left = rng.gen_val(0);
+            let right = rng.gen_val(0);
+            let test_ops = case % 2 == 1;
+            let ops = diff_to_patch(&left, &right, test_ops).expect("generate patch");
+            let rendered = format_patch_json(&ops, &DataFormatOptions::default());
+            let parsed_val = parse_json(&rendered).expect("patch must be valid JSON");
+            let reparsed = parse_patch_ops(&parsed_val).expect("patch must parse as RFC 6902");
+            let patched = apply_patch(&left, &reparsed).expect("patch must apply cleanly");
+            assert!(
+                diff_values(&patched, &right, None).equal,
+                "case {case} failed round-trip: left={left:?}, right={right:?}, ops={ops:?}, patched={patched:?}"
+            );
+        }
     }
 }

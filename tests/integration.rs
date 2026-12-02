@@ -6290,3 +6290,119 @@ fn cli_redact_secrets_and_pii_across_formats_and_stdin() {
         }
     }
 }
+
+#[test]
+fn cli_diff_patch_export_round_trips_into_convto_patch_cross_format() {
+    let dir = TempWorkDir::new("cli-diff-patch");
+    let bin = env!("CARGO_BIN_EXE_convto");
+
+    let left_yaml = dir.path().join("old.yaml");
+    let right_toml = dir.path().join("new.toml");
+    let patch_file = dir.path().join("changes.patch.json");
+    let patched_toml = dir.path().join("patched.toml");
+
+    fs::write(
+        &left_yaml,
+        "service:\n  name: api\n  port: 8080\n  legacy: true\ntags:\n  - alpha\n  - beta\n  - gamma\n",
+    )
+    .unwrap();
+    fs::write(
+        &right_toml,
+        "tags = [\"alpha\", \"beta-v2\"]\n\n[service]\nname = \"api\"\nport = 9090\ntls = true\n",
+    )
+    .unwrap();
+
+    // 1. Generate guarded RFC 6902 patch atomically via -o (exit 1 = differences found).
+    let diff_out = Command::new(bin)
+        .args(["diff", "--patch", "--test-ops", "-o"])
+        .arg(&patch_file)
+        .arg(&left_yaml)
+        .arg(&right_toml)
+        .output()
+        .unwrap();
+    assert_eq!(
+        diff_out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    assert!(diff_out.stdout.is_empty());
+    let patch_text = fs::read_to_string(&patch_file).unwrap();
+    assert!(patch_text.contains("\"op\": \"test\""), "{patch_text}");
+    assert!(patch_text.contains("\"op\": \"replace\""), "{patch_text}");
+    assert!(patch_text.contains("\"op\": \"remove\""), "{patch_text}");
+    assert!(patch_text.contains("\"op\": \"add\""), "{patch_text}");
+
+    // 2. Apply generated patch directly to old.yaml and emit TOML; result must equal new.toml.
+    let patch_out = Command::new(bin)
+        .args(["patch", "--to", "toml", "-o"])
+        .arg(&patched_toml)
+        .arg(&left_yaml)
+        .arg(&patch_file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        patch_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&patch_out.stderr)
+    );
+
+    // 3. Semantic diff between patched.toml and new.toml must return exit 0 and empty `[]`.
+    let verify_out = Command::new(bin)
+        .args(["diff", "--format=patch"])
+        .arg(&patched_toml)
+        .arg(&right_toml)
+        .output()
+        .unwrap();
+    assert_eq!(verify_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(verify_out.stdout).unwrap(), "[]\n");
+
+    // 4. Applying the --test-ops patch to a drifted left file fails cleanly with exit 1.
+    let drifted_yaml = dir.path().join("drifted.yaml");
+    fs::write(
+        &drifted_yaml,
+        "service:\n  name: api\n  port: 7777\n  legacy: true\ntags:\n  - alpha\n  - beta\n  - gamma\n",
+    )
+    .unwrap();
+    let drift_out = Command::new(bin)
+        .args(["patch", "--check"])
+        .arg(&drifted_yaml)
+        .arg(&patch_file)
+        .output()
+        .unwrap();
+    assert_eq!(drift_out.status.code(), Some(1));
+
+    // 5. Conflicting flag combinations exit 2.
+    for bad in [
+        vec!["diff", "--test-ops"],
+        vec!["diff", "--patch", "--max-changes", "5"],
+        vec!["diff", "--patch", "--json"],
+    ] {
+        let out = Command::new(bin)
+            .args(&bad)
+            .arg(&left_yaml)
+            .arg(&right_toml)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
+    }
+
+    // 6. All 4 shells expose --patch and --test-ops.
+    for (shell, expected) in [
+        ("bash", ["--patch", "--test-ops"]),
+        ("zsh", ["--patch", "--test-ops"]),
+        ("fish", ["-l patch", "-l test-ops"]),
+        ("powershell", ["--patch", "--test-ops"]),
+    ] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for tok in expected {
+            assert!(script.contains(tok), "{shell} completion missing '{tok}'");
+        }
+    }
+}
