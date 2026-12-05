@@ -2,6 +2,12 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.11.0] - 2026-12-05
+
+### Added
+- `convto diff` can now generate an RFC 6902 JSON Patch (`--format patch`, aliases `json-patch` and `rfc6902`, shorthand `--patch`) for any of the supported structured data formats, with `--test-ops` optionally inserting `test` operations before `replace` and `remove` operations, plus atomic `-o`/`--out` file writes ready to pipe straight into `convto patch` (#41).
+- Updated shell completions, man pages, and integration tests (#41), and switched macOS CI and release workflows to `macos-15-intel` (#42).
+
 ## [0.10.0] - 2026-11-30
 
 ### Added
