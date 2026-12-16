@@ -15,7 +15,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fISHRINK OPTIONS\fR] [\fB\-\-\fR] \fIFILE\fR...
 .br
 .B convto diff
-[\fB\-\-format\fR \fBtext\fR|\fBjson\fR|\fBpatch\fR|\fB\-\-patch\fR] [\fB\-\-test\-ops\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
+[\fB\-\-format\fR \fBtext\fR|\fBjson\fR|\fBpatch\fR|\fBmerge\-patch\fR] [\fB\-\-patch\fR|\fB\-\-merge\-patch\fR] [\fB\-\-test\-ops\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
 .br
 .B convto query
 [\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-group\-by\fR \fIFIELD\fR [\fB\-\-sum\fR \fIF\fR] [\fB\-\-avg\fR \fIF\fR] [\fB\-\-min\fR \fIF\fR] [\fB\-\-max\fR \fIF\fR]] [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBcsv\fR|\fBtsv\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
@@ -24,7 +24,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
 .br
 .B convto patch
-[\fB\-\-check\fR|\fB\-i\fR|\fB\-\-in\-place\fR|\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIDOC\fR|\fB\-\fR \fIPATCH\fR
+[\fB\-\-merge\-patch\fR] [\fB\-\-check\fR|\fB\-i\fR|\fB\-\-in\-place\fR|\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-to\fR|\fB\-\-format\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIDOC\fR|\fB\-\fR \fIPATCH\fR
 .br
 .B convto redact
 [\fB\-\-default\-secrets\fR|\fB\-\-presets\fR] [\fB\-\-keys\fR \fILIST\fR] [\fB\-\-key\-contains\fR \fILIST\fR] [\fB\-\-paths\fR \fILIST\fR] [\fB\-\-replacement\fR \fISTR\fR] [\fB\-\-keep\-prefix\fR \fIN\fR] [\fB\-\-report\fR] [\fB\-\-fail\-if\-found\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-t\fR|\fB\-\-to\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-output\fR \fIPATH\fR] [\fB\-\-pretty\fR|\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
@@ -122,9 +122,12 @@ Writes atomically to \fB\-o\fR/\fB\-\-out\fR or prints to standard output.
 .B patch \fIDOC\fR|\fB\-\fR \fIPATCH\fR
 Transactionally apply an RFC 6902 JSON Patch (\fBadd\fR, \fBremove\fR,
 \fBreplace\fR, \fBmove\fR, \fBcopy\fR, \fBtest\fR) with RFC 6901 JSON Pointers
-(\fB~1\fR to \fB/\fR, \fB~0\fR to \fB~\fR, \fB\-\fR array append) to any of
+(\fB~1\fR to \fB/\fR, \fB~0\fR to \fB~\fR, \fB\-\fR array append), or an
+RFC 7396 JSON Merge Patch (\fB\-\-merge\-patch\fR / \fB\-\-rfc7396\fR, where
+\fBnull\fR deletes object keys and arrays replace wholesale), to any of
 the 9 structured data formats or standard input (\fB\-\fR). Accepts JSON, YAML,
-or TOML (\fB[[ops]]\fR/\fB[[patch]]\fR/\fB[[items]]\fR) patch files. Writes to
+or TOML (\fB[[ops]]\fR/\fB[[patch]]\fR/\fB[[items]]\fR for RFC 6902; a plain
+table for RFC 7396) patch files. Writes to
 stdout, atomically to \fB\-o\fR/\fB\-\-out\fR, atomically replaces \fIDOC\fR
 with \fB\-i\fR/\fB\-\-in\-place\fR, or verifies without writing via
 \fB\-\-check\fR. Exits \fB1\fR on \fBtest\fR failure (leaving output untouched)
@@ -356,9 +359,10 @@ Open the interactive Shrink & Optimize dialog (GTK4, kdialog, or zenity).
 .SS Diff, Query, Merge, Format, Stats, Schema, and Validate Options
 .TP
 .B \-\-format \fIFMT\fR
-Select output format: \fBtext\fR (default), \fBjson\fR, or \fBpatch\fR
-(RFC 6902 JSON Patch, aliases \fBjson\-patch\fR, \fBrfc6902\fR) for
-\fBconvto diff\fR,
+Select output format: \fBtext\fR (default), \fBjson\fR, \fBpatch\fR
+(RFC 6902 JSON Patch, aliases \fBjson\-patch\fR, \fBrfc6902\fR), or
+\fBmerge\-patch\fR (RFC 7396 JSON Merge Patch, aliases \fBjson\-merge\-patch\fR,
+\fBrfc7396\fR) for \fBconvto diff\fR,
 \fBjson\fR (default), \fByaml\fR, \fBtoml\fR, \fBjsonl\fR, \fBcsv\fR,
 \fBtsv\fR, \fBenv\fR, \fBxml\fR, or \fBraw\fR for \fBconvto query\fR, or
 \fBjson\fR (default), \fByaml\fR, or \fBtoml\fR for \fBconvto schema\fR.
@@ -366,6 +370,12 @@ Select output format: \fBtext\fR (default), \fBjson\fR, or \fBpatch\fR
 .B \-\-patch
 Shorthand for \fB\-\-format patch\fR on \fBconvto diff\fR, emitting an RFC 6902
 JSON Patch array that transforms \fIFILE_A\fR into \fIFILE_B\fR.
+.TP
+.BR \-\-merge\-patch ", " \-\-rfc7396
+On \fBconvto diff\fR, shorthand for \fB\-\-format merge\-patch\fR, emitting an
+RFC 7396 JSON Merge Patch (rejecting added or modified \fBnull\fR object
+members since \fBnull\fR deletes keys). On \fBconvto patch\fR, apply
+\fIPATCH\fR as an RFC 7396 JSON Merge Patch instead of RFC 6902.
 .TP
 .B \-\-test\-ops
 In \fBconvto diff \-\-patch\fR, emit a guarding RFC 6902 \fBtest\fR operation
@@ -633,9 +643,10 @@ Deep\-merge YAML, TOML, and ENV overlays into a single sorted JSON file:
 convto merge \-\-array\-strategy unique \-\-sort\-keys base.yaml prod.toml local.env \-o merged.json
 .EE
 .TP
-Apply an RFC 6902 JSON Patch across YAML, TOML, or JSON files atomically:
+Apply an RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch across YAML, TOML, or JSON files atomically:
 .EX
 convto patch config.yaml changes.json \-o config.patched.yaml
+convto patch \-\-merge\-patch config.yaml overlay.json \-o config.patched.yaml
 convto patch \-\-in\-place Cargo.toml bump.yaml
 convto patch \-\-check settings.json guard.patch.json
 cat config.yaml | convto patch \-\-from yaml \-\-to json \- changes.json

@@ -36,11 +36,11 @@ const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
 const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
 const INDENTS: &str = "1 2 3 4 6 8";
-const OUTPUT_FORMATS: &str = "text json patch yaml toml jsonl csv tsv ini env xml raw";
+const OUTPUT_FORMATS: &str = "text json patch merge-patch yaml toml jsonl csv tsv ini env xml raw";
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --output --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --keys --key-contains --paths --presets --default-secrets --replacement --keep-prefix --report --fail-if-found --pretty --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --patch --test-ops --max-changes --where --group-by --sum --avg --min --max --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile -t --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --output --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --keys --key-contains --paths --presets --default-secrets --replacement --keep-prefix --report --fail-if-found --pretty --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --patch --merge-patch --rfc7396 --test-ops --max-changes --where --group-by --sum --avg --min --max --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile -t --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -199,7 +199,7 @@ _convto() {{
         'diff:Semantically diff two structured data files'
         'query:Extract values by path from structured data files'
         'merge:Deep-merge two or more structured data files'
-        'patch:Apply an RFC 6902 JSON Patch transactionally to structured data'
+        'patch:Apply an RFC 6902 JSON Patch or RFC 7396 Merge Patch to structured data'
         'redact:Redact secrets and sensitive fields across structured data'
         'flatten:Flatten nested structured data into delimited key-value pairs'
         'unflatten:Reconstruct nested objects and arrays from flat delimited pairs'
@@ -284,6 +284,8 @@ _convto() {{
         '--fail-fast[Stop validating after the first invalid file]' \
         '--quiet[Suppress normal validation or formatting output]' \
         '--patch[Emit an RFC 6902 JSON Patch document in diff]' \
+        '--merge-patch[Emit or apply an RFC 7396 JSON Merge Patch (alias --rfc7396)]' \
+        '--rfc7396[Alias for --merge-patch]' \
         '--test-ops[Emit guarding RFC 6902 test ops before replace/remove in diff --patch]' \
         '--max-changes[Cap displayed diff changes while reporting total count]:count:(10 25 50 100)' \
         '*--where[Filter array elements in query (AND-combined; == != < <= > >= ~=)]:expr:' \
@@ -373,7 +375,7 @@ complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "diff" -d "Semantically diff two structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "query" -d "Extract values by path from structured data files"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "merge" -d "Deep-merge two or more structured data files"
-complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "patch" -d "Apply an RFC 6902 JSON Patch transactionally to structured data"
+complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "patch" -d "Apply an RFC 6902 JSON Patch or RFC 7396 Merge Patch to structured data"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "redact" -d "Redact secrets and sensitive fields across structured data"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "flatten" -d "Flatten nested structured data into delimited key-value pairs"
 complete -c convto -n "not __fish_seen_subcommand_from $__convto_subcommands $__convto_formats" -a "unflatten" -d "Reconstruct nested objects and arrays from flat delimited pairs"
@@ -462,6 +464,8 @@ complete -c convto -l write -d "Write canonical formatting atomically in place"
 complete -c convto -l fail-fast -d "Stop validating after the first invalid file"
 complete -c convto -l quiet -d "Suppress normal validation or formatting output"
 complete -c convto -l patch -d "Emit an RFC 6902 JSON Patch document in diff"
+complete -c convto -l merge-patch -d "Emit or apply an RFC 7396 JSON Merge Patch (alias --rfc7396)"
+complete -c convto -l rfc7396 -d "Alias for --merge-patch"
 complete -c convto -l test-ops -d "Emit guarding RFC 6902 test ops before replace/remove in diff --patch"
 complete -c convto -l max-changes -r -d "Cap displayed diff changes while reporting total count"
 complete -c convto -l where -r -d "Filter array elements in query (repeatable, AND-combined)"
@@ -701,6 +705,8 @@ mod tests {
             "raw",
             "format",
             "patch",
+            "merge-patch",
+            "rfc7396",
             "test-ops",
             "max-changes",
             "where",

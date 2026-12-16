@@ -34,6 +34,7 @@ pub enum DiffOutputFormat {
     Text,
     Json,
     Patch,
+    MergePatch,
 }
 
 impl DiffOutputFormat {
@@ -42,6 +43,7 @@ impl DiffOutputFormat {
             "text" | "human" => Some(Self::Text),
             "json" => Some(Self::Json),
             "patch" | "json-patch" | "rfc6902" => Some(Self::Patch),
+            "merge-patch" | "json-merge-patch" | "rfc7396" => Some(Self::MergePatch),
             _ => None,
         }
     }
@@ -51,6 +53,7 @@ impl DiffOutputFormat {
             Self::Text => "text",
             Self::Json => "json",
             Self::Patch => "patch",
+            Self::MergePatch => "merge-patch",
         }
     }
 }
@@ -579,6 +582,234 @@ pub fn patch_ops_to_value(ops: &[PatchOp]) -> Value {
 pub fn format_patch_json(ops: &[PatchOp], opts: &DataFormatOptions) -> String {
     let val = patch_ops_to_value(ops);
     emit_json_with_options(&val, opts)
+}
+
+/// Result of generating an RFC 7396 JSON Merge Patch between two structured data files.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileMergePatchDiff {
+    pub left_path: PathBuf,
+    pub left_format: Format,
+    pub right_path: PathBuf,
+    pub right_format: Format,
+    pub equal: bool,
+    pub patch: Value,
+}
+
+fn check_merge_patch_value_depth(val: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_PATCH_DEPTH {
+        return Err(format!(
+            "diff nesting depth exceeds maximum RFC 7396 depth ({MAX_PATCH_DEPTH})"
+        ));
+    }
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                check_merge_patch_value_depth(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Object(entries) => {
+            for (_, v) in entries {
+                check_merge_patch_value_depth(v, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_inserted_merge_patch_value(
+    path: &str,
+    val: &Value,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_PATCH_DEPTH {
+        return Err(format!(
+            "diff nesting depth exceeds maximum RFC 7396 depth ({MAX_PATCH_DEPTH})"
+        ));
+    }
+    match val {
+        Value::Object(entries) => {
+            // Apply last-wins semantics for duplicate keys, then inspect recursively.
+            // Arrays are intentionally NOT inspected for nested null object members because
+            // RFC 7396 replaces arrays wholesale without stripping nulls inside elements.
+            let mut map: HashMap<&str, &Value> = HashMap::with_capacity(entries.len());
+            let mut keys: BTreeSet<&str> = BTreeSet::new();
+            for (k, v) in entries {
+                map.insert(k.as_str(), v);
+                keys.insert(k.as_str());
+            }
+            for key in keys {
+                if let Some(&child) = map.get(key) {
+                    let child_path = format_child_key(path, key);
+                    if matches!(child, Value::Null) {
+                        return Err(format!(
+                            "cannot represent literal null object member at '{child_path}' in RFC 7396 merge patch (null deletes keys); use --patch (RFC 6902) instead"
+                        ));
+                    }
+                    validate_inserted_merge_patch_value(&child_path, child, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Array(_) => check_merge_patch_value_depth(val, depth),
+        _ => Ok(()),
+    }
+}
+
+fn values_equal_merge(left: &Value, right: &Value, depth: usize) -> Result<bool, String> {
+    if depth > MAX_PATCH_DEPTH {
+        return Err(format!(
+            "diff nesting depth exceeds maximum RFC 7396 depth ({MAX_PATCH_DEPTH})"
+        ));
+    }
+    match (left, right) {
+        (Value::Null, Value::Null) => Ok(true),
+        (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
+        (Value::Str(a), Value::Str(b)) => Ok(a == b),
+        (Value::Int(a), Value::Int(b)) => Ok(a == b),
+        (Value::Float(a), Value::Float(b)) => Ok((a.is_nan() && b.is_nan()) || a == b),
+        (Value::Int(a), Value::Float(b)) => Ok(int_eq_float(*a, *b)),
+        (Value::Float(a), Value::Int(b)) => Ok(int_eq_float(*b, *a)),
+        (Value::Array(la), Value::Array(ra)) => {
+            if la.len() != ra.len() {
+                return Ok(false);
+            }
+            for (lv, rv) in la.iter().zip(ra.iter()) {
+                if !values_equal_merge(lv, rv, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Object(lo), Value::Object(ro)) => {
+            let mut lmap: HashMap<&str, &Value> = HashMap::with_capacity(lo.len());
+            for (k, v) in lo {
+                lmap.insert(k.as_str(), v);
+            }
+            let mut rmap: HashMap<&str, &Value> = HashMap::with_capacity(ro.len());
+            for (k, v) in ro {
+                rmap.insert(k.as_str(), v);
+            }
+            if lmap.len() != rmap.len() {
+                return Ok(false);
+            }
+            for (k, lv) in lmap {
+                let Some(rv) = rmap.get(k) else {
+                    return Ok(false);
+                };
+                if !values_equal_merge(lv, rv, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn diff_merge_patch_inner(
+    path: &str,
+    left: &Value,
+    right: &Value,
+    depth: usize,
+) -> Result<(Value, bool), String> {
+    if depth > MAX_PATCH_DEPTH {
+        return Err(format!(
+            "diff nesting depth exceeds maximum RFC 7396 depth ({MAX_PATCH_DEPTH})"
+        ));
+    }
+    match (left, right) {
+        (Value::Object(lo), Value::Object(ro)) => {
+            let mut lmap: HashMap<&str, &Value> = HashMap::with_capacity(lo.len());
+            let mut keys: BTreeSet<&str> = BTreeSet::new();
+            for (k, v) in lo {
+                lmap.insert(k.as_str(), v);
+                keys.insert(k.as_str());
+            }
+            let mut rmap: HashMap<&str, &Value> = HashMap::with_capacity(ro.len());
+            for (k, v) in ro {
+                rmap.insert(k.as_str(), v);
+                keys.insert(k.as_str());
+            }
+            let mut entries: Vec<(String, Value)> = Vec::new();
+            for key in keys {
+                let child_path = format_child_key(path, key);
+                match (lmap.get(key), rmap.get(key)) {
+                    (Some(&lv), Some(&rv)) => {
+                        let (child_patch, child_equal) =
+                            diff_merge_patch_inner(&child_path, lv, rv, depth + 1)?;
+                        if !child_equal {
+                            if matches!(child_patch, Value::Null) {
+                                return Err(format!(
+                                    "cannot represent literal null object member at '{child_path}' in RFC 7396 merge patch (null deletes keys); use --patch (RFC 6902) instead"
+                                ));
+                            }
+                            entries.push((key.to_string(), child_patch));
+                        }
+                    }
+                    (Some(_), None) => {
+                        if depth + 1 > MAX_PATCH_DEPTH {
+                            return Err(format!(
+                                "diff nesting depth exceeds maximum RFC 7396 depth ({MAX_PATCH_DEPTH})"
+                            ));
+                        }
+                        entries.push((key.to_string(), Value::Null));
+                    }
+                    (None, Some(&rv)) => {
+                        if matches!(rv, Value::Null) {
+                            return Err(format!(
+                                "cannot represent literal null object member at '{child_path}' in RFC 7396 merge patch (null deletes keys); use --patch (RFC 6902) instead"
+                            ));
+                        }
+                        validate_inserted_merge_patch_value(&child_path, rv, depth + 1)?;
+                        entries.push((key.to_string(), rv.clone()));
+                    }
+                    (None, None) => {}
+                }
+            }
+            let equal = entries.is_empty();
+            Ok((Value::Object(entries), equal))
+        }
+        _ => {
+            validate_inserted_merge_patch_value(path, right, depth)?;
+            let equal = values_equal_merge(left, right, depth)?;
+            // For non-object roots, RFC 7396 replaces the whole target, so returning `right`
+            // keeps even an equal non-object patch (e.g. `[1, 2]`) round-trip safe.
+            Ok((right.clone(), equal))
+        }
+    }
+}
+
+/// Generate a deterministic RFC 7396 JSON Merge Patch transforming `left` into `right`.
+///
+/// Rejects added or modified object members whose value is `null` (including inside
+/// newly inserted objects), because RFC 7396 uses `null` to delete object members.
+/// Unchanged `null` members, a root `null`, and `null` elements inside arrays are
+/// preserved accurately.
+pub fn diff_to_merge_patch(left: &Value, right: &Value) -> Result<Value, String> {
+    diff_merge_patch_inner("$", left, right, 0).map(|(patch, _)| patch)
+}
+
+/// Generate an RFC 7396 JSON Merge Patch transforming `left` file into `right` file across
+/// any supported structured data formats (json, jsonl, yaml, toml, ini, env, xml, csv, tsv).
+pub fn diff_files_to_merge_patch(left: &Path, right: &Path) -> Result<FileMergePatchDiff, String> {
+    let (left_format, left_val) = load_structured_file(left)?;
+    let (right_format, right_val) = load_structured_file(right)?;
+    let (patch, equal) = diff_merge_patch_inner("$", &left_val, &right_val, 0)?;
+    Ok(FileMergePatchDiff {
+        left_path: left.to_path_buf(),
+        left_format,
+        right_path: right.to_path_buf(),
+        right_format,
+        equal,
+        patch,
+    })
+}
+
+/// Render an RFC 7396 JSON Merge Patch document as deterministic JSON text.
+pub fn format_merge_patch_json(patch: &Value, opts: &DataFormatOptions) -> String {
+    emit_json_with_options(patch, opts)
 }
 
 /// Semantically diff two structured data files (including cross-format pairs such as YAML vs JSON).

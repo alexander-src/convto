@@ -12,9 +12,9 @@
 | `convto shrink <files...>` | Size-optimize media and PDFs by target size, percentage, quality, or profile (`discord`, `discord-nitro`, `email`, `web`, `thumbnail`), or open the GTK4/Libadwaita `--gui` dialog. |
 | `convto info` / `probe` | Pure-Rust header inspector for images/EXIF, audio/MP4, PDF, archives (ZIP/TAR/GZIP/Zstd/XZ/Bzip2), Wasm, Parquet, SQLite 3, ELF/Mach-O/PE binaries, fonts, and structured data. |
 | `convto query <expr> <file>` | Filter (`--where`), group/aggregate (`--group-by`, `--sum`, `--avg`, `--min`, `--max`), project (`--select`), sort, and slice across all 9 structured formats or stdin. |
-| `convto diff <a> <b>` | Semantic structural diff across any pair of structured data files (including cross-format), with optional RFC 6902 `--patch` output. |
+| `convto diff <a> <b>` | Semantic structural diff across any pair of structured data files (including cross-format), with optional RFC 6902 `--patch` or RFC 7396 `--merge-patch` output. |
 | `convto merge <base> <over>...` | Deep-merge multiple structured data files left-to-right across formats (`--array-strategy replace\|append\|unique`). |
-| `convto patch <doc> <patch>` | Transactionally apply RFC 6902 JSON Patch operations across all 9 structured formats (`--check`, `--in-place`). |
+| `convto patch <doc> <patch>` | Transactionally apply RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch (`--merge-patch`) across all 9 structured formats (`--check`, `--in-place`). |
 | `convto redact <file>` | Redact secret keys, value prefixes (`--default-secrets`), or JSON pointers with `--fail-if-found` CI exit codes. |
 | `convto flatten` / `unflatten` | Convert between nested structured data and flat delimited key-value pairs (`.env`, CSV, INI). |
 | `convto fmt <files...>` | Canonically format structured files in place or gate CI with `--check` / `--diff`. |
@@ -119,6 +119,8 @@ convto diff config.yaml config.json
 convto diff --format json --max-changes 25 a.toml b.json
 convto diff --patch --test-ops old.yaml new.toml -o changes.patch.json
 convto patch old.yaml changes.patch.json --to toml
+convto diff --merge-patch old.yaml new.toml -o overlay.merge.json
+convto patch --merge-patch old.yaml overlay.merge.json --to toml
 
 # Query, filter, group/aggregate, project, sort, slice, and count values across structured data formats or stdin (-)
 convto query -r package.version Cargo.toml
@@ -136,8 +138,9 @@ convto query -r DATABASE_URL .env
 convto merge base.yaml prod.toml local.env -o merged.json
 convto merge --array-strategy unique --sort-keys --to yaml base.json extra.json
 
-# Apply RFC 6902 JSON Patch across structured formats atomically (exit 0 ok, 1 test failed, 2 error)
+# Apply RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch across structured formats atomically (exit 0 ok, 1 test failed, 2 error)
 convto patch config.yaml changes.json -o config.patched.yaml
+convto patch --merge-patch config.yaml overlay.json -o config.patched.yaml
 convto patch --in-place Cargo.toml bump.yaml
 convto patch --check settings.json guard.patch.json
 cat config.yaml | convto patch --from yaml --to json - changes.json

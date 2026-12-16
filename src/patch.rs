@@ -99,6 +99,8 @@ pub struct PatchOptions<'a> {
     pub data_format: DataFormatOptions,
     pub out_path: Option<&'a Path>,
     pub mode: PatchMode,
+    /// When `true`, interpret the patch file as an RFC 7396 JSON Merge Patch instead of RFC 6902.
+    pub merge_patch: bool,
 }
 
 /// Result produced by `patch_file`.
@@ -731,8 +733,74 @@ pub fn apply_patch(doc: &Value, ops: &[PatchOp]) -> Result<Value, PatchError> {
     Ok(working)
 }
 
-/// Load and validate an RFC 6902 patch file (JSON, YAML, or TOML; or stdin `-` as JSON).
-pub fn load_patch_file(path: &Path) -> Result<(Format, Vec<PatchOp>), PatchError> {
+fn apply_merge_patch_inner(
+    target: &Value,
+    patch: &Value,
+    depth: usize,
+    edits: &mut usize,
+) -> Result<Value, PatchError> {
+    if depth > MAX_PATCH_DEPTH {
+        return Err(PatchError::Invalid(format!(
+            "merge patch exceeds maximum nesting depth of {MAX_PATCH_DEPTH}"
+        )));
+    }
+    let Value::Object(patch_entries) = patch else {
+        *edits += 1;
+        return Ok(patch.clone());
+    };
+
+    let target_was_object = matches!(target, Value::Object(_));
+    let mut out: Vec<Option<(String, Value)>> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    if let Value::Object(target_entries) = target {
+        for (k, v) in effective_object_entries(target_entries) {
+            positions.insert(k.to_string(), out.len());
+            out.push(Some((k.to_string(), v.clone())));
+        }
+    }
+
+    let effective_patch = effective_object_entries(patch_entries);
+    if !target_was_object && effective_patch.is_empty() {
+        *edits += 1;
+    }
+
+    for (name, val) in effective_patch {
+        if matches!(val, Value::Null) {
+            *edits += 1;
+            if let Some(idx) = positions.remove(name) {
+                out[idx] = None;
+            }
+        } else if let Some(&idx) = positions.get(name) {
+            if let Some((_, ref mut existing)) = out[idx] {
+                *existing = apply_merge_patch_inner(existing, val, depth + 1, edits)?;
+            }
+        } else {
+            let merged = apply_merge_patch_inner(&Value::Null, val, depth + 1, edits)?;
+            positions.insert(name.to_string(), out.len());
+            out.push(Some((name.to_string(), merged)));
+        }
+    }
+
+    Ok(Value::Object(out.into_iter().flatten().collect()))
+}
+
+fn apply_merge_patch_counted(target: &Value, patch: &Value) -> Result<(Value, usize), PatchError> {
+    let mut edits = 0usize;
+    let merged = apply_merge_patch_inner(target, patch, 0, &mut edits)?;
+    check_value_depth(&merged, 0).map_err(PatchError::Invalid)?;
+    Ok((merged, edits))
+}
+
+/// Apply an RFC 7396 JSON Merge Patch to a cloned copy of `target`.
+///
+/// Object members mapped to `null` are removed; other object members merge
+/// recursively; arrays and scalar values replace the target value wholesale.
+/// The original `target` is never mutated.
+pub fn apply_merge_patch(target: &Value, patch: &Value) -> Result<Value, PatchError> {
+    apply_merge_patch_counted(target, patch).map(|(val, _)| val)
+}
+
+fn load_raw_patch_value(path: &Path) -> Result<(Format, Value), PatchError> {
     if path == Path::new("-") {
         let mut text = String::new();
         std::io::stdin()
@@ -742,8 +810,7 @@ pub fn load_patch_file(path: &Path) -> Result<(Format, Vec<PatchOp>), PatchError
         let parsed = parse_data(&text, Format::Json).map_err(|e| {
             PatchError::Invalid(format!("Failed to parse stdin patch as json: {e}"))
         })?;
-        let ops = parse_patch_ops(&parsed)?;
-        return Ok((Format::Json, ops));
+        return Ok((Format::Json, parsed));
     }
 
     let meta = match fs::metadata(path) {
@@ -791,6 +858,12 @@ pub fn load_patch_file(path: &Path) -> Result<(Format, Vec<PatchOp>), PatchError
             path.display()
         ))
     })?;
+    Ok((fmt, parsed))
+}
+
+/// Load and validate an RFC 6902 patch file (JSON, YAML, or TOML; or stdin `-` as JSON).
+pub fn load_patch_file(path: &Path) -> Result<(Format, Vec<PatchOp>), PatchError> {
+    let (fmt, parsed) = load_raw_patch_value(path)?;
     let normalized = if fmt == Format::Toml {
         unwrap_toml_patch_array(parsed)?
     } else {
@@ -798,6 +871,11 @@ pub fn load_patch_file(path: &Path) -> Result<(Format, Vec<PatchOp>), PatchError
     };
     let ops = parse_patch_ops(&normalized)?;
     Ok((fmt, ops))
+}
+
+/// Load an RFC 7396 JSON Merge Patch document (JSON, YAML, or TOML; or stdin `-` as JSON).
+pub fn load_merge_patch_file(path: &Path) -> Result<(Format, Value), PatchError> {
+    load_raw_patch_value(path)
 }
 
 fn resolve_output_format(
@@ -846,7 +924,18 @@ pub fn patch_file(
         ));
     }
 
-    let (patch_format, ops) = load_patch_file(patch_path)?;
+    enum LoadedPatch {
+        Rfc6902(Vec<PatchOp>),
+        Rfc7396(Value),
+    }
+
+    let (patch_format, loaded_patch) = if opts.merge_patch {
+        let (fmt, val) = load_merge_patch_file(patch_path)?;
+        (fmt, LoadedPatch::Rfc7396(val))
+    } else {
+        let (fmt, ops) = load_patch_file(patch_path)?;
+        (fmt, LoadedPatch::Rfc6902(ops))
+    };
 
     let (input_format, doc_text) = if doc_path == Path::new("-") {
         let fmt = opts.from_format.unwrap_or(Format::Json);
@@ -915,7 +1004,10 @@ pub fn patch_file(
         ))
     })?;
 
-    let patched = apply_patch(&doc, &ops)?;
+    let (patched, ops_applied) = match loaded_patch {
+        LoadedPatch::Rfc6902(ref ops) => (apply_patch(&doc, ops)?, ops.len()),
+        LoadedPatch::Rfc7396(ref val) => apply_merge_patch_counted(&doc, val)?,
+    };
     let rendered = emit_data_with_options(&patched, output_format, &opts.data_format)
         .map_err(PatchError::Invalid)?;
     let output_bytes = rendered.len();
@@ -940,7 +1032,7 @@ pub fn patch_file(
         input_format,
         patch_format,
         output_format,
-        ops_applied: ops.len(),
+        ops_applied,
         rendered,
         output_path,
         output_bytes,

@@ -25,8 +25,8 @@ use convto::desktop::{
 };
 use convto::detect::{find_in_path, Backends};
 use convto::diff::{
-    diff_files, diff_files_to_patch, format_diff_json, format_diff_text, format_patch_json,
-    parse_max_changes, DiffOutputFormat,
+    diff_files, diff_files_to_merge_patch, diff_files_to_patch, format_diff_json, format_diff_text,
+    format_merge_patch_json, format_patch_json, parse_max_changes, DiffOutputFormat,
 };
 use convto::flatten::{
     flatten_file, parse_flatten_output_format, unflatten_file, validate_flatten_output_format,
@@ -137,6 +137,7 @@ enum CliAction {
         data_format: DataFormatOptions,
         out_path: Option<PathBuf>,
         mode: PatchMode,
+        merge_patch: bool,
         json_output: bool,
     },
     Redact {
@@ -408,20 +409,21 @@ OTHER OPTIONS:\n\
         ),
         HelpTopic::Diff => println!(
             "USAGE:\n\
-  convto diff [--format text|json|patch|--patch] [--test-ops] [--max-changes <N>] [--compact|--indent <1-8>] [--sort-keys] [-o <file>] [--] <file_a> <file_b>\n\
+  convto diff [--format text|json|patch|merge-patch|--patch|--merge-patch] [--test-ops] [--max-changes <N>] [--compact|--indent <1-8>] [--sort-keys] [-o <file>] [--] <file_a> <file_b>\n\
 \n\
 Semantically compare any two structured data files (json, jsonl/ndjson, yaml,\n\
 toml, ini, env, xml, csv, tsv), including cross-format pairs. Ignores object key\n\
 ordering and whitespace/formatting, reporting exact added, removed, changed, and\n\
-type_changed paths (e.g. $.server.port, $.items[2].name), or emitting a complete\n\
-RFC 6902 JSON Patch document with --format patch / --patch.\n\
+type_changed paths (e.g. $.server.port, $.items[2].name), or emitting an RFC 6902\n\
+JSON Patch (--patch) or RFC 7396 JSON Merge Patch (--merge-patch).\n\
 \n\
 OPTIONS:\n\
-      --format <fmt>       Output format: text (default), json (alias --json), or patch (aliases json-patch, rfc6902)\n\
+      --format <fmt>       Output format: text (default), json (alias --json), patch (aliases json-patch, rfc6902), or merge-patch (aliases json-merge-patch, rfc7396)\n\
       --patch              Shorthand for --format patch (emit RFC 6902 JSON Patch)\n\
+      --merge-patch        Shorthand for --format merge-patch (emit RFC 7396 JSON Merge Patch; alias --rfc7396)\n\
       --test-ops           Emit guarding RFC 6902 'test' ops before each 'replace'/'remove' (requires --patch)\n\
       --max-changes <N>    Cap displayed changes while still reporting total count (>= 1; text/json only)\n\
-      --compact            Emit minified single-line JSON in patch mode\n\
+      --compact            Emit minified single-line JSON in patch or merge-patch mode\n\
       --indent <1-8>       Indentation width for JSON patch output (default: 2)\n\
       --sort-keys          Sort nested object keys inside emitted patch values\n\
   -o, --out, --output <f>  Atomically write diff or patch output to <f>\n\
@@ -429,12 +431,13 @@ OPTIONS:\n\
 EXIT STATUS:\n\
   0  Files are semantically equal\n\
   1  Semantic differences were found\n\
-  2  Usage, parse, unsupported format, or I/O error\n\
+  2  Usage, parse, unsupported format, unrepresentable null member in --merge-patch, or I/O error\n\
 \n\
 EXAMPLES:\n\
   convto diff config.yaml config.json\n\
   convto diff --format json --max-changes 20 a.toml b.json\n\
-  convto diff --patch --test-ops old.yaml new.toml -o changes.patch.json"
+  convto diff --patch --test-ops old.yaml new.toml -o changes.patch.json\n\
+  convto diff --merge-patch old.yaml new.toml -o overlay.merge.json"
         ),
         HelpTopic::Query => println!(
             "USAGE:\n\
@@ -514,12 +517,15 @@ EXAMPLES:\n\
   convto patch [OPTIONS] [--] <doc|-> <patch>\n\
 \n\
 Apply an RFC 6902 JSON Patch (add, remove, replace, move, copy, test) with\n\
-RFC 6901 JSON Pointers (~1 -> /, ~0 -> ~, '-' array append) atomically to any\n\
-structured data file (json, jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv)\n\
-or stdin (-). Patch files may be JSON, YAML, or TOML ([[ops]]/[[patch]]/[[items]]).\n\
+RFC 6901 JSON Pointers (~1 -> /, ~0 -> ~, '-' array append), or an RFC 7396 JSON\n\
+Merge Patch (--merge-patch / --rfc7396, where null deletes object keys and arrays\n\
+replace wholesale), atomically to any structured data file (json, jsonl/ndjson,\n\
+yaml, toml, ini, env, xml, csv, tsv) or stdin (-). Patch files may be JSON, YAML,\n\
+or TOML ([[ops]]/[[patch]]/[[items]] for RFC 6902; a plain table for RFC 7396).\n\
 If any operation (including test) fails, no output file is modified.\n\
 \n\
 OPTIONS:\n\
+      --merge-patch        Apply <patch> as an RFC 7396 JSON Merge Patch (alias --rfc7396)\n\
   -o, --out <file>         Atomically write patched output to <file> (default: stdout)\n\
   -i, --in-place           Atomically replace <doc> in place (conflicts with -o and --check)\n\
       --check              Dry-run: verify patch applies cleanly without writing output\n\
@@ -538,6 +544,7 @@ EXIT STATUS:\n\
 \n\
 EXAMPLES:\n\
   convto patch config.yaml changes.json -o config.patched.yaml\n\
+  convto patch --merge-patch config.yaml overlay.json -o config.patched.yaml\n\
   convto patch --in-place Cargo.toml bump.yaml\n\
   convto patch --check settings.json guard.patch.json\n\
   cat config.yaml | convto patch --from yaml --to json - changes.json"
@@ -923,6 +930,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut quiet = false;
     let mut max_changes: Option<usize> = None;
     let mut diff_patch = false;
+    let mut merge_patch = false;
     let mut diff_test_ops = false;
     let mut query_where_raw: Vec<String> = Vec::new();
     let mut query_select_raw: Vec<String> = Vec::new();
@@ -1383,6 +1391,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 reject_bool_value(flag, inline_val)?;
                 diff_patch = true;
             }
+            "--merge-patch" | "--rfc7396" => {
+                reject_bool_value(flag, inline_val)?;
+                merge_patch = true;
+            }
             "--test-ops" => {
                 reject_bool_value(flag, inline_val)?;
                 diff_test_ops = true;
@@ -1785,10 +1797,15 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             let diff_format = match format_arg.as_deref() {
                 Some(raw) => Some(DiffOutputFormat::parse(raw).ok_or_else(|| {
-                    format!("invalid --format '{raw}' (expected 'text', 'json', or 'patch')")
+                    format!(
+                        "invalid --format '{raw}' (expected 'text', 'json', 'patch', or 'merge-patch')"
+                    )
                 })?),
                 None => None,
             };
+            if diff_patch && merge_patch {
+                return Err("conflicting options '--patch' and '--merge-patch'".to_string());
+            }
             if diff_patch {
                 if let Some(other) = diff_format {
                     if other != DiffOutputFormat::Patch {
@@ -1800,6 +1817,19 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 if json_output {
                     return Err("conflicting options '--patch' and '--json'".to_string());
+                }
+            }
+            if merge_patch {
+                if let Some(other) = diff_format {
+                    if other != DiffOutputFormat::MergePatch {
+                        return Err(format!(
+                            "conflicting options '--merge-patch' and '--format {}'",
+                            other.as_str()
+                        ));
+                    }
+                }
+                if json_output {
+                    return Err("conflicting options '--merge-patch' and '--json'".to_string());
                 }
             }
             if json_output {
@@ -1814,6 +1844,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             let format = if diff_patch {
                 DiffOutputFormat::Patch
+            } else if merge_patch {
+                DiffOutputFormat::MergePatch
             } else {
                 diff_format.unwrap_or(if json_output {
                     DiffOutputFormat::Json
@@ -1827,11 +1859,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                         .to_string(),
                 );
             }
-            if max_changes.is_some() && format == DiffOutputFormat::Patch {
-                return Err(
-                    "'--max-changes' cannot be combined with '--format patch' (a truncated RFC 6902 patch would be incomplete)"
-                        .to_string(),
-                );
+            if max_changes.is_some()
+                && matches!(format, DiffOutputFormat::Patch | DiffOutputFormat::MergePatch)
+            {
+                return Err(format!(
+                    "'--max-changes' cannot be combined with '--format {}' (a truncated patch would be incomplete)",
+                    format.as_str()
+                ));
             }
             Ok(CliAction::Diff {
                 left: PathBuf::from(&positional[1]),
@@ -2043,6 +2077,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                         .to_string(),
                 );
             }
+            if diff_patch && merge_patch {
+                return Err("conflicting options '--patch' and '--merge-patch'".to_string());
+            }
             if shrink_opts.in_place && fmt_check {
                 return Err("conflicting options '--in-place' and '--check'".to_string());
             }
@@ -2105,6 +2142,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 data_format: opts.data_format,
                 out_path: merge_out,
                 mode,
+                merge_patch,
                 json_output,
             })
         }
@@ -2692,6 +2730,7 @@ fn main() -> ExitCode {
             data_format,
             out_path,
             mode,
+            merge_patch,
             json_output,
         } => {
             let patch_opts = PatchOptions {
@@ -2700,6 +2739,7 @@ fn main() -> ExitCode {
                 data_format,
                 out_path: out_path.as_deref(),
                 mode,
+                merge_patch,
             };
             cmd_patch(&doc_path, &patch_path, &patch_opts, json_output)
         }
@@ -3096,12 +3136,37 @@ fn cmd_diff(
         };
     }
 
+    if format == DiffOutputFormat::MergePatch {
+        return match diff_files_to_merge_patch(left, right) {
+            Ok(result) => {
+                let rendered = format_merge_patch_json(&result.patch, data_format);
+                if let Some(dest) = out_path {
+                    if let Err(e) = write_file_atomic(dest, &rendered) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                } else {
+                    print!("{rendered}");
+                }
+                if result.equal {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     match diff_files(left, right, max_changes) {
         Ok(result) => {
             let rendered = match format {
                 DiffOutputFormat::Text => format_diff_text(&result),
                 DiffOutputFormat::Json => format_diff_json(&result),
-                DiffOutputFormat::Patch => unreachable!(),
+                DiffOutputFormat::Patch | DiffOutputFormat::MergePatch => unreachable!(),
             };
             if let Some(dest) = out_path {
                 if let Err(e) = write_file_atomic(dest, &rendered) {
@@ -3388,11 +3453,27 @@ fn cmd_patch(
         Ok(res) => {
             if opts.mode == PatchMode::Check {
                 if json_output {
+                    let kind_field = if opts.merge_patch {
+                        ",\"merge_patch\":true"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "{{\"status\":\"ok\",\"check\":true,\"ops_applied\":{},\"input_format\":{},\"patch_format\":{}}}",
+                        "{{\"status\":\"ok\",\"check\":true{kind_field},\"ops_applied\":{},\"input_format\":{},\"patch_format\":{}}}",
                         res.ops_applied,
                         json_quote(res.input_format.ext()),
                         json_quote(res.patch_format.ext())
+                    );
+                } else if opts.merge_patch {
+                    let noun = if res.ops_applied == 1 {
+                        "edit"
+                    } else {
+                        "edits"
+                    };
+                    println!(
+                        "OK: merge patch ({} {noun}) applies cleanly to {}",
+                        res.ops_applied,
+                        doc_path.display()
                     );
                 } else {
                     println!(
@@ -3403,14 +3484,33 @@ fn cmd_patch(
                 }
             } else if let Some(ref dest) = res.output_path {
                 if json_output {
+                    let kind_field = if opts.merge_patch {
+                        ",\"merge_patch\":true"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "{{\"status\":\"ok\",\"output\":{},\"ops_applied\":{},\"input_format\":{},\"patch_format\":{},\"format\":{},\"output_bytes\":{}}}",
+                        "{{\"status\":\"ok\",\"output\":{}{kind_field},\"ops_applied\":{},\"input_format\":{},\"patch_format\":{},\"format\":{},\"output_bytes\":{}}}",
                         json_quote(&dest.display().to_string()),
                         res.ops_applied,
                         json_quote(res.input_format.ext()),
                         json_quote(res.patch_format.ext()),
                         json_quote(res.output_format.ext()),
                         res.output_bytes
+                    );
+                } else if opts.merge_patch {
+                    let noun = if res.ops_applied == 1 {
+                        "edit"
+                    } else {
+                        "edits"
+                    };
+                    println!(
+                        "Patched {} -> {} (merge patch, {} {noun}, {}, {})",
+                        doc_path.display(),
+                        dest.display(),
+                        res.ops_applied,
+                        res.output_format,
+                        format_bytes(res.output_bytes as u64)
                     );
                 } else {
                     println!(

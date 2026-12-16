@@ -2,6 +2,17 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.12.0] - 2026-12-16
+
+### Added
+- `convto diff` now generates RFC 7396 JSON Merge Patch documents via `--merge-patch` (alias `--rfc7396`) or `--format merge-patch` (aliases `json-merge-patch` and `rfc7396`) across all 9 structured data formats, with atomic `-o`/`--out` writes, `--compact`/`--indent`/`--sort-keys`, deterministic sorted keys, round-trip-safe handling of equal non-object roots, and exit-2 rejection when an added or modified object member has a literal `null` value (since RFC 7396 reserves `null` for key deletion; unchanged `null` members, root `null`, and `null` elements inside arrays remain valid).
+- `convto patch` now applies RFC 7396 JSON Merge Patch documents via `--merge-patch` (alias `--rfc7396`) from JSON, YAML, plain TOML tables, or stdin (`-`), supporting `--check`, `-i`/`--in-place`, `-o`/`--out`, `--from`, `-t`/`--to`/`--format`, `--json` status output, duplicate-key last-wins normalization, and the existing `MAX_PATCH_DEPTH = 128` nesting guard.
+- Exported `DiffOutputFormat::MergePatch`, `FileMergePatchDiff`, `diff_to_merge_patch`, `diff_files_to_merge_patch`, `format_merge_patch_json`, `PatchOptions::merge_patch`, `apply_merge_patch`, and `load_merge_patch_file`.
+- Updated CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), the `convto(1)` man page, `README.md`, and added `tests/merge_patch.rs` covering all RFC 7396 Appendix A vectors and CLI round-trips.
+
+### Changed
+- Replaced the long README feature-dump bullets with a compact command table (`bb6218e`).
+
 ## [0.11.0] - 2026-12-05
 
 ### Added
