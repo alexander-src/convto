@@ -2,6 +2,13 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.13.0] - 2026-12-20
+
+### Added
+- `convto query` now supports `--distinct` (alias `--unique`) and `--distinct-by <field>` to deduplicate array elements or rows by dotted field path in deterministic first-seen order (after `--where` and `--sort-by`, before `--offset`, `--limit`, `--select`, and `--count`), handling numeric equivalence (`1 == 1.0`, `-0.0 == 0.0`), key-order-independent nested objects, and string-only CSV/TSV/XML/ENV coercion, and defaulting `<expr>` to `$` when omitted.
+- `convto query --group-by <field>` now supports `--median <field>` alongside `--sum`, `--avg`, `--min`, and `--max`, computing exact per-group numeric medians (`Int` when exact, `Float` midpoint for even counts with half-splits to avoid overflow, `null` when a group has no finite numeric values).
+- Updated CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), the `convto(1)` man page, `README.md`, and added `tests/query_distinct_and_median.rs`.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added

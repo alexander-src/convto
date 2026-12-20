@@ -273,7 +273,7 @@ USAGE:\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
   convto diff [--format text|json|patch|--patch] [--test-ops] [--max-changes <N>] [-o <file>] <file_a> <file_b>\n\
-  convto query [--where <expr>] [--group-by <field> [--sum|--avg|--min|--max <field>]] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
+  convto query [--where <expr>] [--group-by <field> [--sum|--avg|--median|--min|--max <field>]] [--distinct|--distinct-by <field>] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto patch [--check|-i|-o <file>] [--from <fmt>] [--to|--format <fmt>] [--compact|--indent <1-8>] [--sort-keys] <doc|-> <patch>\n\
   convto redact [--default-secrets|--presets] [--keys <k1,k2>] [--key-contains <s1,s2>] [--paths <p1,p2>] [--replacement <str>] [--keep-prefix <N>] [--report] [--fail-if-found] [--from <fmt>] [-t|--to <fmt>] [-o <file>] <path|->\n\
@@ -443,6 +443,7 @@ EXAMPLES:\n\
             "USAGE:\n\
   convto query [OPTIONS] [--] <expr> <file|->\n\
   convto query --group-by <field> [OPTIONS] [--] <file|->\n\
+  convto query --distinct|--distinct-by <field> [OPTIONS] [--] <file|->\n\
 \n\
 Extract, filter, group/aggregate, sort, slice, project, or count values from\n\
 any structured data file (json, jsonl/ndjson, yaml, toml, ini, env, xml, csv,\n\
@@ -454,8 +455,11 @@ OPTIONS:\n\
       --group-by <field>   Group array rows by dotted field path (emits [{{key, count, ...}}]; defaults <expr> to $)\n\
       --sum <field>        Kahan-compensated numeric sum per group (requires --group-by)\n\
       --avg <field>        Kahan-compensated numeric mean per group (requires --group-by)\n\
+      --median <field>     Exact numeric median per group (requires --group-by)\n\
       --min <field>        Exact numeric minimum per group (requires --group-by)\n\
       --max <field>        Exact numeric maximum per group (requires --group-by)\n\
+      --distinct           Deduplicate array elements preserving first-seen order (alias --unique)\n\
+      --distinct-by <f>    Deduplicate array rows by dotted field path keeping first seen\n\
       --select <f1,f2,...> Project selected top-level or dotted fields preserving field order (repeatable)\n\
       --sort-by <field>    Stable-sort array or grouped rows by dotted field path (nulls last)\n\
       --desc               Sort descending (requires --sort-by; nulls stay last)\n\
@@ -478,7 +482,8 @@ EXAMPLES:\n\
   convto query -r package.version Cargo.toml\n\
   convto query 'items[*].name' data.json\n\
   convto query '$' logs.jsonl --where status==200 --where latency_ms>=50 --sort-by latency_ms --desc --limit 10\n\
-  convto query metrics.jsonl --where ok==true --group-by arch --avg wall_ms --min wall_ms --max wall_ms --sort-by avg\n\
+  convto query metrics.jsonl --where ok==true --group-by arch --avg wall_ms --median wall_ms --min wall_ms --max wall_ms --sort-by avg\n\
+  convto query events.jsonl --sort-by ts --desc --distinct-by user.id --limit 10\n\
   convto query metrics.csv --group-by region --sum revenue --format csv --sort-by sum --desc\n\
   cat events.jsonl | convto query - --from jsonl --group-by status --sort-by count --desc\n\
   convto query '$' users.csv --where user.role!=guest --select id,user.name,status\n\
@@ -942,8 +947,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut query_group_by_raw: Option<String> = None;
     let mut query_sum_raw: Option<String> = None;
     let mut query_avg_raw: Option<String> = None;
+    let mut query_median_raw: Option<String> = None;
     let mut query_min_raw: Option<String> = None;
     let mut query_max_raw: Option<String> = None;
+    let mut query_distinct = false;
+    let mut query_distinct_by_raw: Option<String> = None;
     let mut schema_title: Option<String> = None;
     let mut schema_strict = false;
     let mut schema_no_formats = false;
@@ -1493,6 +1501,16 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 )?;
                 query_avg_raw = Some(v.to_string());
             }
+            "--median" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--median",
+                    "--median requires a numeric field path (e.g. wall_ms, latency_ms)",
+                )?;
+                query_median_raw = Some(v.to_string());
+            }
             "--min" => {
                 let v = take_opt_value(
                     args,
@@ -1512,6 +1530,20 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     "--max requires a numeric field path (e.g. wall_ms, score)",
                 )?;
                 query_max_raw = Some(v.to_string());
+            }
+            "--distinct" | "--unique" => {
+                reject_bool_value(flag, inline_val)?;
+                query_distinct = true;
+            }
+            "--distinct-by" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--distinct-by",
+                    "--distinct-by requires a field path (e.g. id, user.email)",
+                )?;
+                query_distinct_by_raw = Some(v.to_string());
             }
             "--title" => {
                 let v = take_opt_value(
@@ -1885,8 +1917,17 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 ),
                 None => None,
             };
+            let distinct_by = match query_distinct_by_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --distinct-by field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
             let (expr, path) = match positional.len() {
-                2 if group_by.is_some() => ("$".to_string(), PathBuf::from(&positional[1])),
+                2 if group_by.is_some() || query_distinct || distinct_by.is_some() => {
+                    ("$".to_string(), PathBuf::from(&positional[1]))
+                }
                 3 => (positional[1].clone(), PathBuf::from(&positional[2])),
                 n if n < 3 => {
                     return Err(
@@ -1972,6 +2013,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 ),
                 None => None,
             };
+            let median = match query_median_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --median field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
             let min = match query_min_raw.as_deref() {
                 Some(raw) => Some(
                     parse_query_path(raw)
@@ -1997,8 +2045,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 group_by,
                 sum,
                 avg,
+                median,
                 min,
                 max,
+                distinct: query_distinct,
+                distinct_by,
             };
             query_opts.validate()?;
             let format = parsed_format.unwrap_or(if raw_flag {

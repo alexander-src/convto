@@ -18,7 +18,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-format\fR \fBtext\fR|\fBjson\fR|\fBpatch\fR|\fBmerge\-patch\fR] [\fB\-\-patch\fR|\fB\-\-merge\-patch\fR] [\fB\-\-test\-ops\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
 .br
 .B convto query
-[\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-group\-by\fR \fIFIELD\fR [\fB\-\-sum\fR \fIF\fR] [\fB\-\-avg\fR \fIF\fR] [\fB\-\-min\fR \fIF\fR] [\fB\-\-max\fR \fIF\fR]] [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBcsv\fR|\fBtsv\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
+[\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-group\-by\fR \fIFIELD\fR [\fB\-\-sum\fR \fIF\fR] [\fB\-\-avg\fR \fIF\fR] [\fB\-\-median\fR \fIF\fR] [\fB\-\-min\fR \fIF\fR] [\fB\-\-max\fR \fIF\fR]] [\fB\-\-distinct\fR|\fB\-\-distinct\-by\fR \fIFIELD\fR] [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBcsv\fR|\fBtsv\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
 .br
 .B convto merge
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
@@ -106,7 +106,8 @@ standard input (\fB\-\fR). Supports dotted keys (\fBpackage.version\fR,
 keys (\fB$["weird.key"]\fR), array indices including negative indices
 (\fBitems[0].name\fR, \fBitems[\-1]\fR), wildcard projections
 (\fBitems[*].name\fR), and composable pipeline stages (\fB\-\-where\fR,
-\fB\-\-group\-by\fR with \fB\-\-sum\fR/\fB\-\-avg\fR/\fB\-\-min\fR/\fB\-\-max\fR,
+\fB\-\-group\-by\fR with \fB\-\-sum\fR/\fB\-\-avg\fR/\fB\-\-median\fR/\fB\-\-min\fR/\fB\-\-max\fR,
+\fB\-\-distinct\fR/\fB\-\-distinct\-by\fR,
 \fB\-\-sort\-by\fR, \fB\-\-desc\fR, \fB\-\-offset\fR, \fB\-\-limit\fR,
 \fB\-\-select\fR, and \fB\-\-count\fR). When \fB\-\-group\-by\fR is set,
 \fIEXPR\fR may be omitted and defaults to \fB$\fR.
@@ -396,8 +397,8 @@ paths against string, numeric, boolean, or \fBnull\fR literals.
 In \fBconvto query\fR, group matching array rows by dotted path \fIFIELD\fR in
 deterministic first\-seen order (collecting missing and \fBnull\fR keys into a
 \fBnull\fR bucket) and emit an array of objects with \fBkey\fR, \fBcount\fR, and
-any requested \fBsum\fR, \fBavg\fR, \fBmin\fR, or \fBmax\fR fields. Conflicts
-with \fB\-\-count\fR and \fB\-\-select\fR.
+any requested \fBsum\fR, \fBavg\fR, \fBmedian\fR, \fBmin\fR, or \fBmax\fR fields. Conflicts
+with \fB\-\-count\fR, \fB\-\-select\fR, \fB\-\-distinct\fR, and \fB\-\-distinct\-by\fR.
 .TP
 .B \-\-sum \fIFIELD\fR
 In \fBconvto query\fR, compute a Kahan\-compensated numeric sum of \fIFIELD\fR
@@ -407,6 +408,10 @@ within each group (requires \fB\-\-group\-by\fR).
 In \fBconvto query\fR, compute a Kahan\-compensated numeric mean of \fIFIELD\fR
 within each group (requires \fB\-\-group\-by\fR).
 .TP
+.B \-\-median \fIFIELD\fR
+In \fBconvto query\fR, compute the exact numeric median of \fIFIELD\fR within
+each group (requires \fB\-\-group\-by\fR).
+.TP
 .B \-\-min \fIFIELD\fR
 In \fBconvto query\fR, compute the exact numeric minimum of \fIFIELD\fR within
 each group (requires \fB\-\-group\-by\fR).
@@ -414,6 +419,17 @@ each group (requires \fB\-\-group\-by\fR).
 .B \-\-max \fIFIELD\fR
 In \fBconvto query\fR, compute the exact numeric maximum of \fIFIELD\fR within
 each group (requires \fB\-\-group\-by\fR).
+.TP
+.BR \-\-distinct ", " \-\-unique
+In \fBconvto query\fR, deduplicate array elements preserving first\-seen order
+(after \fB\-\-where\fR and \fB\-\-sort\-by\fR, before \fB\-\-offset\fR,
+\fB\-\-limit\fR, \fB\-\-select\fR, and \fB\-\-count\fR). Conflicts with
+\fB\-\-group\-by\fR and \fB\-\-distinct\-by\fR.
+.TP
+.B \-\-distinct\-by \fIFIELD\fR
+In \fBconvto query\fR, deduplicate array rows by dotted path \fIFIELD\fR,
+keeping the first row seen per distinct key. Conflicts with \fB\-\-group\-by\fR
+and \fB\-\-distinct\fR.
 .TP
 .B \-\-select \fIF1,F2,...\fR
 In \fBconvto query\fR, project selected top\-level or dotted fields from each
@@ -630,7 +646,8 @@ Extract, filter, project, sort, and count values from TOML, JSON, JSONL, CSV, YA
 convto query \-r package.version Cargo.toml
 convto query 'items[*].name' data.json
 convto query '$' logs.jsonl \-\-where status==200 \-\-where latency_ms>=50 \-\-sort\-by latency_ms \-\-desc \-\-limit 10
-convto query metrics.jsonl \-\-where ok==true \-\-group\-by arch \-\-avg wall_ms \-\-min wall_ms \-\-max wall_ms \-\-sort\-by avg
+convto query metrics.jsonl \-\-where ok==true \-\-group\-by arch \-\-avg wall_ms \-\-median wall_ms \-\-min wall_ms \-\-max wall_ms \-\-sort\-by avg
+convto query events.jsonl \-\-sort\-by ts \-\-desc \-\-distinct\-by user.id \-\-limit 10
 convto query metrics.csv \-\-group\-by region \-\-sum revenue \-\-format csv \-\-sort\-by sum \-\-desc
 convto query '$' users.csv \-\-where user.role!=guest \-\-select id,user.name,status
 convto query '$' events.jsonl \-\-where path~=/api \-\-count
@@ -744,8 +761,11 @@ mod tests {
             "\\-\\-group\\-by",
             "\\-\\-sum",
             "\\-\\-avg",
+            "\\-\\-median",
             "\\-\\-min",
             "\\-\\-max",
+            "\\-\\-distinct",
+            "\\-\\-distinct\\-by",
             "\\-\\-select",
             "\\-\\-sort\\-by",
             "\\-\\-desc",

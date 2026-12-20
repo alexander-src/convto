@@ -40,7 +40,7 @@ const OUTPUT_FORMATS: &str = "text json patch merge-patch yaml toml jsonl csv ts
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
-const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --output --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --keys --key-contains --paths --presets --default-secrets --replacement --keep-prefix --report --fail-if-found --pretty --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --patch --merge-patch --rfc7396 --test-ops --max-changes --where --group-by --sum --avg --min --max --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile -t --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
+const GLOBAL_FLAGS: &str = "-h --help -V --version -n --notify -f --overwrite --force -o --out --output --out-dir -r --recursive --raw --ext --exclude --from --schema --array-strategy --delimiter --preserve-empty --no-arrays --keys --key-contains --paths --presets --default-secrets --replacement --keep-prefix --report --fail-if-found --pretty --check --diff --stdout --write --fail-fast --quiet -q --quality --resize --max-dim --fps --audio-bitrate --strip-metadata --strip --keep-metadata --compact --sort-keys --indent --format --patch --merge-patch --rfc7396 --test-ops --max-changes --where --group-by --sum --avg --median --min --max --distinct --unique --distinct-by --select --sort-by --desc --limit --offset --count --title --strict --no-formats -j --jobs --delete-source --dry-run --summary --manifest --json -s --target-size --size -p --percent --lossless --profile -t --to --hevc --preset --no-two-pass -i --in-place --gui --desktop --all-menus --bin";
 
 /// Generate a self-contained tab-completion script for `bash`, `zsh`, `fish`, or `powershell`.
 pub fn generate_completions(shell: Shell) -> String {
@@ -119,7 +119,7 @@ _convto_completions() {{
             COMPREPLY=( $(compgen -W "{ARRAY_STRATEGIES}" -- "${{cur}}") )
             return 0
             ;;
-        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes|--where|--group-by|--sum|--avg|--min|--max|--select|--sort-by|--limit|--offset|--title|--delimiter|--keys|--key-contains|--paths|--replacement|--keep-prefix)
+        -q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--max-dim|--resize|--fps|--audio-bitrate|--exclude|--max-changes|--where|--group-by|--sum|--avg|--median|--min|--max|--distinct-by|--select|--sort-by|--limit|--offset|--title|--delimiter|--keys|--key-contains|--paths|--replacement|--keep-prefix)
             return 0
             ;;
     esac
@@ -130,7 +130,7 @@ _convto_completions() {{
     while [[ $i -lt ${{COMP_CWORD}} ]]; do
         local w="${{COMP_WORDS[$i]}}"
         case "${{w}}" in
-            -o|--out|--output|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|-t|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--schema|--array-strategy|--delimiter|--keys|--key-contains|--paths|--replacement|--keep-prefix|--max-changes|--where|--group-by|--sum|--avg|--min|--max|--select|--sort-by|--limit|--offset|--title|--preset|--desktop|--bin|--ext|--exclude|--manifest)
+            -o|--out|--output|--out-dir|-q|--quality|-j|--jobs|-s|--target-size|--size|-p|--percent|--profile|-t|--to|--max-dim|--resize|--fps|--audio-bitrate|--indent|--format|--from|--schema|--array-strategy|--delimiter|--keys|--key-contains|--paths|--replacement|--keep-prefix|--max-changes|--where|--group-by|--sum|--avg|--median|--min|--max|--distinct-by|--select|--sort-by|--limit|--offset|--title|--preset|--desktop|--bin|--ext|--exclude|--manifest)
                 ((i+=2))
                 continue
                 ;;
@@ -292,8 +292,12 @@ _convto() {{
         '--group-by[Group array elements by dotted field path in query]:field:' \
         '--sum[Kahan-compensated numeric sum per group in query (requires --group-by)]:field:' \
         '--avg[Kahan-compensated numeric mean per group in query (requires --group-by)]:field:' \
+        '--median[Exact numeric median per group in query (requires --group-by)]:field:' \
         '--min[Exact numeric minimum per group in query (requires --group-by)]:field:' \
         '--max[Exact numeric maximum per group in query (requires --group-by)]:field:' \
+        '--distinct[Deduplicate array elements preserving first-seen order in query (alias --unique)]' \
+        '--unique[Alias for --distinct in query]' \
+        '--distinct-by[Deduplicate array rows by dotted field path in query]:field:' \
         '*--select[Project selected top-level or dotted fields in query]:fields:' \
         '--sort-by[Stable-sort array elements by dotted field path in query]:field:' \
         '--desc[Sort descending in query (requires --sort-by)]' \
@@ -472,8 +476,12 @@ complete -c convto -l where -r -d "Filter array elements in query (repeatable, A
 complete -c convto -l group-by -r -d "Group array elements by dotted field path in query"
 complete -c convto -l sum -r -d "Kahan-compensated numeric sum per group in query"
 complete -c convto -l avg -r -d "Kahan-compensated numeric mean per group in query"
+complete -c convto -l median -r -d "Exact numeric median per group in query"
 complete -c convto -l min -r -d "Exact numeric minimum per group in query"
 complete -c convto -l max -r -d "Exact numeric maximum per group in query"
+complete -c convto -l distinct -d "Deduplicate array elements preserving first-seen order in query"
+complete -c convto -l unique -d "Alias for --distinct in query"
+complete -c convto -l distinct-by -r -d "Deduplicate array rows by dotted field path in query"
 complete -c convto -l select -r -d "Project selected top-level or dotted fields in query"
 complete -c convto -l sort-by -r -d "Stable-sort array elements by dotted field path in query"
 complete -c convto -l desc -d "Sort descending in query (requires --sort-by)"
@@ -520,7 +528,7 @@ Register-ArgumentCompleter -Native -CommandName convto -ScriptBlock {{
         '--profile', '-t', '--to', '--max-dim', '--resize', '--fps',
         '--audio-bitrate', '--indent', '--format', '--from', '--schema', '--array-strategy', '--delimiter',
         '--keys', '--key-contains', '--paths', '--replacement', '--keep-prefix', '--max-changes',
-        '--where', '--group-by', '--sum', '--avg', '--min', '--max', '--select', '--sort-by', '--limit', '--offset', '--title',
+        '--where', '--group-by', '--sum', '--avg', '--median', '--min', '--max', '--distinct-by', '--select', '--sort-by', '--limit', '--offset', '--title',
         '--preset', '--desktop', '--bin', '--ext', '--exclude', '--manifest'
     )
 
@@ -713,8 +721,12 @@ mod tests {
             "group-by",
             "sum",
             "avg",
+            "median",
             "min",
             "max",
+            "distinct",
+            "unique",
+            "distinct-by",
             "select",
             "sort-by",
             "desc",

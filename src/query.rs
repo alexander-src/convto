@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
@@ -496,8 +496,11 @@ pub struct QueryOptions {
     pub group_by: Option<QueryPath>,
     pub sum: Option<QueryPath>,
     pub avg: Option<QueryPath>,
+    pub median: Option<QueryPath>,
     pub min: Option<QueryPath>,
     pub max: Option<QueryPath>,
+    pub distinct: bool,
+    pub distinct_by: Option<QueryPath>,
 }
 
 impl QueryOptions {
@@ -512,20 +515,28 @@ impl QueryOptions {
             && self.group_by.is_none()
             && self.sum.is_none()
             && self.avg.is_none()
+            && self.median.is_none()
             && self.min.is_none()
             && self.max.is_none()
+            && !self.distinct
+            && self.distinct_by.is_none()
     }
 
     /// Validate flag combinations (`--desc` requires `--sort-by`, numeric aggregations
-    /// require `--group-by`, and `--group-by` cannot be combined with `--count` or `--select`).
+    /// require `--group-by`, `--distinct` and `--distinct-by` are mutually exclusive, and
+    /// `--group-by` cannot be combined with `--count`, `--select`, `--distinct`, or `--distinct-by`).
     pub fn validate(&self) -> Result<(), String> {
         if self.desc && self.sort_by.is_none() {
             return Err("'--desc' requires '--sort-by <field>'".to_string());
+        }
+        if self.distinct && self.distinct_by.is_some() {
+            return Err("conflicting options '--distinct' and '--distinct-by'".to_string());
         }
         if self.group_by.is_none() {
             for (flag, opt) in [
                 ("--sum", &self.sum),
                 ("--avg", &self.avg),
+                ("--median", &self.median),
                 ("--min", &self.min),
                 ("--max", &self.max),
             ] {
@@ -542,6 +553,15 @@ impl QueryOptions {
             }
             if !self.select.is_empty() {
                 return Err("conflicting options '--group-by' and '--select'".to_string());
+            }
+            if self.distinct {
+                return Err(
+                    "conflicting options '--group-by' and '--distinct' (grouped rows already have distinct keys)"
+                        .to_string(),
+                );
+            }
+            if self.distinct_by.is_some() {
+                return Err("conflicting options '--group-by' and '--distinct-by'".to_string());
             }
         }
         Ok(())
@@ -1155,6 +1175,45 @@ enum GroupKey {
 }
 
 impl GroupKey {
+    fn key_of(val: &Value, coerce_strings: bool) -> Self {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        match val {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Int(i) => Self::Int(*i),
+            Value::Float(f) => {
+                if !f.is_finite() {
+                    return Self::Null;
+                }
+                if f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < TWO_POW_63 {
+                    let fi = *f as i64;
+                    if (fi as f64) == *f {
+                        return Self::Int(fi);
+                    }
+                }
+                Self::Float(clean_zero(*f).to_bits())
+            }
+            Value::Str(s) => {
+                if coerce_strings && s.is_empty() {
+                    Self::Null
+                } else {
+                    Self::Str(s.clone())
+                }
+            }
+            other @ (Value::Array(_) | Value::Object(_)) => {
+                let canon = emit_json_with_options(
+                    other,
+                    &DataFormatOptions {
+                        compact: true,
+                        sort_keys: true,
+                        indent: None,
+                    },
+                );
+                Self::Complex(canon)
+            }
+        }
+    }
+
     fn from_value(val: Value, coerce_strings: bool) -> (Self, Value) {
         const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
         match val {
@@ -1271,8 +1330,41 @@ struct GroupAcc {
     count: u64,
     sum: Option<KahanAcc>,
     avg: Option<KahanAcc>,
+    median: Option<Vec<NumVal>>,
     min: Option<Option<NumVal>>,
     max: Option<Option<NumVal>>,
+}
+
+fn compute_median(mut vals: Vec<NumVal>) -> Value {
+    if vals.is_empty() {
+        return Value::Null;
+    }
+    vals.sort_by(|a, b| cmp_numbers(*a, *b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        return num_to_value(vals[mid]);
+    }
+    match (vals[mid - 1], vals[mid]) {
+        (NumVal::Int(a), NumVal::Int(b)) => {
+            let sum = i128::from(a) + i128::from(b);
+            if sum % 2 == 0 {
+                Value::Int((sum / 2) as i64)
+            } else {
+                Value::Float(clean_zero((sum as f64) * 0.5))
+            }
+        }
+        (lo, hi) => {
+            let a = match lo {
+                NumVal::Int(i) => i as f64,
+                NumVal::Float(f) => f,
+            };
+            let b = match hi {
+                NumVal::Int(i) => i as f64,
+                NumVal::Float(f) => f,
+            };
+            Value::Float(clean_zero(a * 0.5 + b * 0.5))
+        }
+    }
 }
 
 fn extract_field_value(item: &Value, path: &QueryPath) -> Value {
@@ -1315,6 +1407,7 @@ fn aggregate_groups(
                 count: 0,
                 sum: opts.sum.as_ref().map(|_| KahanAcc::new()),
                 avg: opts.avg.as_ref().map(|_| KahanAcc::new()),
+                median: opts.median.as_ref().map(|_| Vec::new()),
                 min: opts.min.as_ref().map(|_| None),
                 max: opts.max.as_ref().map(|_| None),
             });
@@ -1332,6 +1425,11 @@ fn aggregate_groups(
         if let (Some(ref path), Some(ref mut avg_acc)) = (&opts.avg, &mut acc.avg) {
             if let Some(n) = extract_field_num(item, path, coerce_strings) {
                 avg_acc.add(n);
+            }
+        }
+        if let (Some(ref path), Some(ref mut med_vals)) = (&opts.median, &mut acc.median) {
+            if let Some(n) = extract_field_num(item, path, coerce_strings) {
+                med_vals.push(n);
             }
         }
         if let (Some(ref path), Some(ref mut min_slot)) = (&opts.min, &mut acc.min) {
@@ -1363,7 +1461,7 @@ fn aggregate_groups(
     let out = groups
         .into_iter()
         .map(|g| {
-            let mut entries = Vec::with_capacity(6);
+            let mut entries = Vec::with_capacity(7);
             entries.push(("key".to_string(), g.key));
             entries.push(("count".to_string(), Value::Int(g.count as i64)));
             if let Some(sum_acc) = g.sum {
@@ -1371,6 +1469,9 @@ fn aggregate_groups(
             }
             if let Some(avg_acc) = g.avg {
                 entries.push(("avg".to_string(), avg_acc.avg_value()));
+            }
+            if let Some(med_vals) = g.median {
+                entries.push(("median".to_string(), compute_median(med_vals)));
             }
             if let Some(min_slot) = g.min {
                 entries.push((
@@ -1460,6 +1561,39 @@ pub fn apply_query_options_with_coercion(
             .collect();
         keyed.sort_by(|(a, _), (b, _)| a.cmp_nulls_last(b, opts.desc));
         val = Value::Array(keyed.into_iter().map(|(_, item)| item).collect());
+    }
+
+    if opts.distinct {
+        let Value::Array(items) = val else {
+            return Err(format!(
+                "'--distinct' requires an array result (got {})",
+                value_kind_name(&val)
+            ));
+        };
+        let mut seen: HashSet<GroupKey> = HashSet::with_capacity(items.len());
+        let mut unique = Vec::with_capacity(items.len());
+        for item in items {
+            if seen.insert(GroupKey::key_of(&item, coerce_strings)) {
+                unique.push(item);
+            }
+        }
+        val = Value::Array(unique);
+    } else if let Some(ref distinct_path) = opts.distinct_by {
+        let Value::Array(items) = val else {
+            return Err(format!(
+                "'--distinct-by' requires an array result (got {})",
+                value_kind_name(&val)
+            ));
+        };
+        let mut seen: HashSet<GroupKey> = HashSet::with_capacity(items.len());
+        let mut unique = Vec::with_capacity(items.len());
+        for item in items {
+            let field_val = extract_field_value(&item, distinct_path);
+            if seen.insert(GroupKey::key_of(&field_val, coerce_strings)) {
+                unique.push(item);
+            }
+        }
+        val = Value::Array(unique);
     }
 
     if let Some(offset) = opts.offset {

@@ -11,7 +11,7 @@
 | `convto <target> <files...>` | Convert images, GIFs, audio, video, PDFs, structured data, archives, or documents (`-r`, `-j`, `--resize`, `--fps`, `--strip-metadata`, `--dry-run`, `--manifest`). |
 | `convto shrink <files...>` | Size-optimize media and PDFs by target size, percentage, quality, or profile (`discord`, `discord-nitro`, `email`, `web`, `thumbnail`), or open the GTK4/Libadwaita `--gui` dialog. |
 | `convto info` / `probe` | Pure-Rust header inspector for images/EXIF, audio/MP4, PDF, archives (ZIP/TAR/GZIP/Zstd/XZ/Bzip2), Wasm, Parquet, SQLite 3, ELF/Mach-O/PE binaries, fonts, and structured data. |
-| `convto query <expr> <file>` | Filter (`--where`), group/aggregate (`--group-by`, `--sum`, `--avg`, `--min`, `--max`), project (`--select`), sort, and slice across all 9 structured formats or stdin. |
+| `convto query <expr> <file>` | Filter (`--where`), group/aggregate (`--group-by`, `--sum`, `--avg`, `--median`, `--min`, `--max`), deduplicate (`--distinct`, `--distinct-by`), project (`--select`), sort, and slice across all 9 structured formats or stdin. |
 | `convto diff <a> <b>` | Semantic structural diff across any pair of structured data files (including cross-format), with optional RFC 6902 `--patch` or RFC 7396 `--merge-patch` output. |
 | `convto merge <base> <over>...` | Deep-merge multiple structured data files left-to-right across formats (`--array-strategy replace\|append\|unique`). |
 | `convto patch <doc> <patch>` | Transactionally apply RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch (`--merge-patch`) across all 9 structured formats (`--check`, `--in-place`). |
@@ -126,7 +126,9 @@ convto patch --merge-patch old.yaml overlay.merge.json --to toml
 convto query -r package.version Cargo.toml
 convto query 'items[*].name' data.json
 convto query '$' logs.jsonl --where status==200 --where latency_ms>=50 --sort-by latency_ms --desc --limit 10
-convto query metrics.jsonl --where ok==true --group-by arch --avg wall_ms --min wall_ms --max wall_ms --sort-by avg
+convto query metrics.jsonl --where ok==true --group-by arch --avg wall_ms --median wall_ms --min wall_ms --max wall_ms --sort-by avg
+convto query events.jsonl --sort-by ts --desc --distinct-by user.id --limit 10
+convto query 'items[*].tag' catalog.yaml --distinct --count
 convto query metrics.csv --group-by region --sum revenue --format csv --sort-by sum --desc
 cat events.jsonl | convto query - --from jsonl --group-by status --sort-by count --desc
 convto query '$' users.csv --where user.role!=guest --select id,user.name,status
