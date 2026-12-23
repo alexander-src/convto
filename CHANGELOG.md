@@ -2,6 +2,12 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.14.0] - 2026-12-23
+
+### Added
+- `convto query --where` now supports `^=` (prefix match), `$=` (suffix match), and `~*=` (case-insensitive substring and array-element match) alongside `==`, `!=`, `<`, `<=`, `>`, `>=`, and `~=` (`src/query.rs`), keeping `$==val` intact for scalar root comparisons.
+- Updated CLI help, zsh completions, the `convto(1)` man page, `README.md`, and added unit and CLI integration tests (`tests/where_string_ops.rs`).
+
 ## [0.13.0] - 2026-12-20
 
 ### Added

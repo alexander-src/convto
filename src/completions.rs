@@ -288,7 +288,7 @@ _convto() {{
         '--rfc7396[Alias for --merge-patch]' \
         '--test-ops[Emit guarding RFC 6902 test ops before replace/remove in diff --patch]' \
         '--max-changes[Cap displayed diff changes while reporting total count]:count:(10 25 50 100)' \
-        '*--where[Filter array elements in query (AND-combined; == != < <= > >= ~=)]:expr:' \
+        '*--where[Filter array elements in query (AND-combined; == != < <= > >= ~= ~*= ^= $=)]:expr:' \
         '--group-by[Group array elements by dotted field path in query]:field:' \
         '--sum[Kahan-compensated numeric sum per group in query (requires --group-by)]:field:' \
         '--avg[Kahan-compensated numeric mean per group in query (requires --group-by)]:field:' \

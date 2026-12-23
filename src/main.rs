@@ -451,7 +451,7 @@ tsv) or stdin (-) using dotted keys, quoted bracket keys, array indices\n\
 (including negative indices from the end), and wildcard projections.\n\
 \n\
 OPTIONS:\n\
-      --where <expr>       Filter array rows (repeatable, AND-combined; ops: ==, !=, <, <=, >, >=, ~=)\n\
+      --where <expr>       Filter array rows (repeatable, AND-combined; ops: ==, !=, <, <=, >, >=, ~=, ~*=, ^=, $=)\n\
       --group-by <field>   Group array rows by dotted field path (emits [{{key, count, ...}}]; defaults <expr> to $)\n\
       --sum <field>        Kahan-compensated numeric sum per group (requires --group-by)\n\
       --avg <field>        Kahan-compensated numeric mean per group (requires --group-by)\n\

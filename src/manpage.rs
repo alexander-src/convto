@@ -390,7 +390,8 @@ directly (one value per line when projecting an array of scalars).
 .B \-\-where \fIPRED\fR
 In \fBconvto query\fR, filter array elements matching \fIPRED\fR (repeatable,
 AND\-combined). Supports \fB==\fR, \fB!=\fR, \fB<\fR, \fB<=\fR, \fB>\fR,
-\fB>=\fR, and \fB~=\fR (substring or array\-contains match) on dotted field
+\fB>=\fR, \fB~=\fR (substring or array\-contains match), \fB~*=\fR
+(case\-insensitive contains), \fB^=\fR (prefix), and \fB$=\fR (suffix) on dotted field
 paths against string, numeric, boolean, or \fBnull\fR literals.
 .TP
 .B \-\-group\-by \fIFIELD\fR

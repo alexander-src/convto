@@ -443,6 +443,9 @@ pub enum CompareOp {
     Gt,
     Ge,
     Contains,
+    IContains,
+    StartsWith,
+    EndsWith,
 }
 
 /// Typed literal on the right-hand side of a `--where` predicate.
@@ -788,10 +791,34 @@ pub fn parse_where_clause(raw: &str) -> Result<WhereClause, String> {
                         found = Some((CompareOp::Contains, i, i + 2));
                         break;
                     }
+                    if next == Some(b'*') {
+                        if next2 == Some(b'=') {
+                            found = Some((CompareOp::IContains, i, i + 3));
+                            break;
+                        }
+                        return Err(
+                            "invalid operator '~*' in --where expression (use '~*=' for case-insensitive contains match)"
+                                .to_string(),
+                        );
+                    }
                     return Err(
-                        "invalid operator '~' in --where expression (use '~=' for substring/contains match)"
+                        "invalid operator '~' in --where expression (use '~=' or '~*=' for contains match)"
                             .to_string(),
                     );
+                }
+                b'^' => {
+                    if next == Some(b'=') {
+                        found = Some((CompareOp::StartsWith, i, i + 2));
+                        break;
+                    }
+                    return Err(
+                        "invalid operator '^' in --where expression (use '^=' for prefix match)"
+                            .to_string(),
+                    );
+                }
+                b'$' if i > 0 && next == Some(b'=') => {
+                    found = Some((CompareOp::EndsWith, i, i + 2));
+                    break;
                 }
                 b'<' => {
                     if next == Some(b'=') {
@@ -800,7 +827,7 @@ pub fn parse_where_clause(raw: &str) -> Result<WhereClause, String> {
                     }
                     if matches!(next, Some(b'<' | b'>')) {
                         return Err(format!(
-                            "invalid operator '{}' in --where expression (supported: ==, !=, <, <=, >, >=, ~=)",
+                            "invalid operator '{}' in --where expression (supported: ==, !=, <, <=, >, >=, ~=, ~*=, ^=, $=)",
                             &s[i..i + 2]
                         ));
                     }
@@ -814,7 +841,7 @@ pub fn parse_where_clause(raw: &str) -> Result<WhereClause, String> {
                     }
                     if next == Some(b'>') {
                         return Err(
-                            "invalid operator '>>' in --where expression (supported: ==, !=, <, <=, >, >=, ~=)"
+                            "invalid operator '>>' in --where expression (supported: ==, !=, <, <=, >, >=, ~=, ~*=, ^=, $=)"
                                 .to_string(),
                         );
                     }
@@ -829,7 +856,7 @@ pub fn parse_where_clause(raw: &str) -> Result<WhereClause, String> {
 
     let Some((op, op_start, op_end)) = found else {
         return Err(format!(
-            "invalid --where expression '{s}': expected operator (==, !=, <, <=, >, >=, or ~=)"
+            "invalid --where expression '{s}': expected operator (==, !=, <, <=, >, >=, ~=, ~*=, ^=, or $=)"
         ));
     };
     let lhs = s[..op_start].trim();
@@ -1018,6 +1045,32 @@ fn eval_where_on_value(
             Value::Array(items) => items
                 .iter()
                 .any(|item| value_eq_literal(item, rhs, coerce_strings)),
+            _ => false,
+        },
+        CompareOp::IContains => match rhs.as_contains_needle() {
+            Some(needle) => {
+                let needle_lower = needle.to_lowercase();
+                match lhs {
+                    Value::Str(s) => s.to_lowercase().contains(&needle_lower),
+                    Value::Array(items) => items.iter().any(|item| match item {
+                        Value::Str(s) => s.to_lowercase().contains(&needle_lower),
+                        _ => value_eq_literal(item, rhs, coerce_strings),
+                    }),
+                    _ => false,
+                }
+            }
+            None => false,
+        },
+        CompareOp::StartsWith => match lhs {
+            Value::Str(s) => rhs
+                .as_contains_needle()
+                .is_some_and(|needle| s.starts_with(&needle)),
+            _ => false,
+        },
+        CompareOp::EndsWith => match lhs {
+            Value::Str(s) => rhs
+                .as_contains_needle()
+                .is_some_and(|needle| s.ends_with(&needle)),
             _ => false,
         },
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
@@ -2035,6 +2088,23 @@ mod tests {
         assert_eq!(contains.op, CompareOp::Contains);
         assert_eq!(contains.value, WhereLiteral::Str("/api/v2".into()));
 
+        let icontains = parse_where_clause("path ~*= /API/v2").unwrap();
+        assert_eq!(icontains.op, CompareOp::IContains);
+        assert_eq!(icontains.value, WhereLiteral::Str("/API/v2".into()));
+
+        let starts = parse_where_clause("path ^= /api/").unwrap();
+        assert_eq!(starts.op, CompareOp::StartsWith);
+        assert_eq!(starts.value, WhereLiteral::Str("/api/".into()));
+
+        let ends = parse_where_clause("file $= '.rs'").unwrap();
+        assert_eq!(ends.op, CompareOp::EndsWith);
+        assert_eq!(ends.value, WhereLiteral::QuotedStr(".rs".into()));
+
+        // Leading '$' stays a valid root path when followed by '=='.
+        let root_eq = parse_where_clause("$==foo").unwrap();
+        assert_eq!(root_eq.op, CompareOp::Eq);
+        assert_eq!(root_eq.value, WhereLiteral::Str("foo".into()));
+
         let quoted = parse_where_clause(r#"msg == "a>=b == c""#).unwrap();
         assert_eq!(quoted.op, CompareOp::Eq);
         assert_eq!(quoted.value, WhereLiteral::QuotedStr("a>=b == c".into()));
@@ -2073,6 +2143,9 @@ mod tests {
             "status!==200",
             "status=~foo",
             "status~foo",
+            "status~*foo",
+            "status^foo",
+            "$=foo",
             "status!200",
             "status<<2",
             "status>>2",
@@ -2208,6 +2281,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tag_count, Value::Int(2));
+
+        // --where ^= prefix, $= suffix, ~*= case-insensitive contains, and $== scalar root equality.
+        let prefix_count = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("path^=/api/").unwrap()],
+                count: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prefix_count, Value::Int(5));
+
+        let suffix_count = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("path$=orders").unwrap()],
+                count: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(suffix_count, Value::Int(1));
+
+        let icontains_count = apply_query_options(
+            rows.clone(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("tags~*=PROD").unwrap()],
+                count: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(icontains_count, Value::Int(2));
+
+        let scalar_root = apply_query_options(
+            parse_json(r#"["alpha","beta","alpha"]"#).unwrap(),
+            &QueryOptions {
+                where_clauses: vec![parse_where_clause("$==alpha").unwrap()],
+                count: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scalar_root, Value::Int(2));
 
         // Empty filter match yields [] (and count 0), not an error.
         let empty = apply_query_options(

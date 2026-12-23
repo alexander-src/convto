@@ -132,7 +132,7 @@ convto query 'items[*].tag' catalog.yaml --distinct --count
 convto query metrics.csv --group-by region --sum revenue --format csv --sort-by sum --desc
 cat events.jsonl | convto query - --from jsonl --group-by status --sort-by count --desc
 convto query '$' users.csv --where user.role!=guest --select id,user.name,status
-convto query '$' events.jsonl --where path~=/api --count
+convto query '$' events.jsonl --where path^=/api --where host~*=PROD --where file$=.json --count
 convto query -r 'catalog.book[0].@id' catalog.xml
 convto query -r DATABASE_URL .env
 
