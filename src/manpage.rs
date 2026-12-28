@@ -18,7 +18,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-\-format\fR \fBtext\fR|\fBjson\fR|\fBpatch\fR|\fBmerge\-patch\fR] [\fB\-\-patch\fR|\fB\-\-merge\-patch\fR] [\fB\-\-test\-ops\fR] [\fB\-\-max\-changes\fR \fIN\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-\fR] \fIFILE_A\fR \fIFILE_B\fR
 .br
 .B convto query
-[\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-group\-by\fR \fIFIELD\fR [\fB\-\-sum\fR \fIF\fR] [\fB\-\-avg\fR \fIF\fR] [\fB\-\-median\fR \fIF\fR] [\fB\-\-min\fR \fIF\fR] [\fB\-\-max\fR \fIF\fR]] [\fB\-\-distinct\fR|\fB\-\-distinct\-by\fR \fIFIELD\fR] [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBcsv\fR|\fBtsv\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
+[\fB\-\-where\fR \fIPRED\fR]... [\fB\-\-group\-by\fR \fIFIELD\fR [\fB\-\-sum\fR \fIF\fR] [\fB\-\-avg\fR \fIF\fR] [\fB\-\-stddev\fR \fIF\fR] [\fB\-\-median\fR \fIF\fR] [\fB\-\-min\fR \fIF\fR] [\fB\-\-max\fR \fIF\fR] [\fB\-\-count\-distinct\fR \fIF\fR]] [\fB\-\-distinct\fR|\fB\-\-distinct\-by\fR \fIFIELD\fR] [\fB\-\-select\fR \fIFIELDS\fR] [\fB\-\-sort\-by\fR \fIFIELD\fR] [\fB\-\-desc\fR] [\fB\-\-offset\fR \fIN\fR] [\fB\-\-limit\fR \fIN\fR] [\fB\-\-count\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-r\fR|\fB\-\-raw\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR|\fBjsonl\fR|\fBcsv\fR|\fBtsv\fR|\fBenv\fR|\fBxml\fR|\fBraw\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] [\fIEXPR\fR] \fIFILE\fR|\fB\-\fR
 .br
 .B convto merge
 [\fB\-\-array\-strategy\fR \fBreplace\fR|\fBappend\fR|\fBunique\fR] [\fB\-\-to\fR \fIFMT\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-o\fR|\fB\-\-out\fR \fIPATH\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-\-\fR] \fIBASE\fR \fIOVERLAY\fR...
@@ -398,7 +398,8 @@ paths against string, numeric, boolean, or \fBnull\fR literals.
 In \fBconvto query\fR, group matching array rows by dotted path \fIFIELD\fR in
 deterministic first\-seen order (collecting missing and \fBnull\fR keys into a
 \fBnull\fR bucket) and emit an array of objects with \fBkey\fR, \fBcount\fR, and
-any requested \fBsum\fR, \fBavg\fR, \fBmedian\fR, \fBmin\fR, or \fBmax\fR fields. Conflicts
+any requested \fBsum\fR, \fBavg\fR, \fBstddev\fR, \fBmedian\fR, \fBmin\fR, \fBmax\fR, or
+\fBcount_distinct\fR fields. Conflicts
 with \fB\-\-count\fR, \fB\-\-select\fR, \fB\-\-distinct\fR, and \fB\-\-distinct\-by\fR.
 .TP
 .B \-\-sum \fIFIELD\fR
@@ -408,6 +409,11 @@ within each group (requires \fB\-\-group\-by\fR).
 .B \-\-avg \fIFIELD\fR
 In \fBconvto query\fR, compute a Kahan\-compensated numeric mean of \fIFIELD\fR
 within each group (requires \fB\-\-group\-by\fR).
+.TP
+.B \-\-stddev \fIFIELD\fR
+In \fBconvto query\fR, compute the sample numeric standard deviation (\fIn \- 1\fR)
+of \fIFIELD\fR within each group, or \fBnull\fR when fewer than two numeric values
+are present (requires \fB\-\-group\-by\fR).
 .TP
 .B \-\-median \fIFIELD\fR
 In \fBconvto query\fR, compute the exact numeric median of \fIFIELD\fR within
@@ -419,6 +425,10 @@ each group (requires \fB\-\-group\-by\fR).
 .TP
 .B \-\-max \fIFIELD\fR
 In \fBconvto query\fR, compute the exact numeric maximum of \fIFIELD\fR within
+each group (requires \fB\-\-group\-by\fR).
+.TP
+.B \-\-count\-distinct \fIFIELD\fR
+In \fBconvto query\fR, count distinct non\-null values of \fIFIELD\fR within
 each group (requires \fB\-\-group\-by\fR).
 .TP
 .BR \-\-distinct ", " \-\-unique

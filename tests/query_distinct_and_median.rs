@@ -321,4 +321,56 @@ fn cli_query_distinct_unique_distinct_by_and_group_median_across_formats() {
         .output()
         .unwrap();
     assert_eq!(bad_bool.status.code(), Some(2));
+
+    // 5. --stddev and --count-distinct with --group-by across CSV rows + rejection without --group-by
+    let grp_sd = Command::new(CONVTO)
+        .args(["query"])
+        .arg(&csv_path)
+        .args([
+            "--group-by",
+            "region",
+            "--stddev",
+            "ms",
+            "--count-distinct",
+            "user",
+            "--sort-by",
+            "key",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        grp_sd.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&grp_sd.stderr)
+    );
+    let sd_val = parse_json(&String::from_utf8_lossy(&grp_sd.stdout)).unwrap();
+    let convto::data::Value::Array(sd_rows) = sd_val else {
+        panic!("expected array from grouped stddev query");
+    };
+    assert_eq!(sd_rows.len(), 2);
+    let convto::data::Value::Object(ref eu) = sd_rows[0] else {
+        panic!("expected eu object");
+    };
+    assert!(eu.contains(&(
+        "key".to_string(),
+        convto::data::Value::Str("eu".to_string())
+    )));
+    assert!(eu.contains(&("count_distinct".to_string(), convto::data::Value::Int(2))));
+    let sd_num = eu
+        .iter()
+        .find(|(k, _)| k == "stddev")
+        .and_then(|(_, v)| match v {
+            convto::data::Value::Float(f) => Some(*f),
+            _ => None,
+        })
+        .unwrap();
+    assert!((sd_num - 10.0_f64).abs() < 1e-12);
+
+    let bad_sd = Command::new(CONVTO)
+        .args(["query", "$"])
+        .arg(&csv_path)
+        .args(["--stddev", "ms"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_sd.status.code(), Some(2));
 }

@@ -11,7 +11,7 @@
 | `convto <target> <files...>` | Convert images, GIFs, audio, video, PDFs, structured data, archives, or documents (`-r`, `-j`, `--resize`, `--fps`, `--strip-metadata`, `--dry-run`, `--manifest`). |
 | `convto shrink <files...>` | Size-optimize media and PDFs by target size, percentage, quality, or profile (`discord`, `discord-nitro`, `email`, `web`, `thumbnail`), or open the GTK4/Libadwaita `--gui` dialog. |
 | `convto info` / `probe` | Pure-Rust header inspector for images/EXIF, audio/MP4, PDF, archives (ZIP/TAR/GZIP/Zstd/XZ/Bzip2), Wasm, Parquet, SQLite 3, ELF/Mach-O/PE binaries, fonts, and structured data. |
-| `convto query <expr> <file>` | Filter (`--where`), group/aggregate (`--group-by`, `--sum`, `--avg`, `--median`, `--min`, `--max`), deduplicate (`--distinct`, `--distinct-by`), project (`--select`), sort, and slice across all 9 structured formats or stdin. |
+| `convto query <expr> <file>` | Filter (`--where`), group/aggregate (`--group-by`, `--sum`, `--avg`, `--stddev`, `--median`, `--min`, `--max`, `--count-distinct`), deduplicate (`--distinct`, `--distinct-by`), project (`--select`), sort, and slice across all 9 structured formats or stdin. |
 | `convto diff <a> <b>` | Semantic structural diff across any pair of structured data files (including cross-format), with optional RFC 6902 `--patch` or RFC 7396 `--merge-patch` output. |
 | `convto merge <base> <over>...` | Deep-merge multiple structured data files left-to-right across formats (`--array-strategy replace\|append\|unique`). |
 | `convto patch <doc> <patch>` | Transactionally apply RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch (`--merge-patch`) across all 9 structured formats (`--check`, `--in-place`). |

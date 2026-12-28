@@ -273,7 +273,7 @@ USAGE:\n\
   convto [OPTIONS] to <target> <file>...\n\
   convto shrink [SHRINK OPTIONS] <file>...\n\
   convto diff [--format text|json|patch|--patch] [--test-ops] [--max-changes <N>] [-o <file>] <file_a> <file_b>\n\
-  convto query [--where <expr>] [--group-by <field> [--sum|--avg|--median|--min|--max <field>]] [--distinct|--distinct-by <field>] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
+  convto query [--where <expr>] [--group-by <field> [--sum|--avg|--stddev|--median|--min|--max|--count-distinct <field>]] [--distinct|--distinct-by <field>] [--select <fields>] [--sort-by <field>] [--desc] [--limit <N>] [--offset <N>] [--count] [-r|--raw] [--from <fmt>] [--format <fmt>] [<expr>] <file|->\n\
   convto merge [--array-strategy replace|append|unique] [--to <fmt>] [-o <file>] <base> <overlay>...\n\
   convto patch [--check|-i|-o <file>] [--from <fmt>] [--to|--format <fmt>] [--compact|--indent <1-8>] [--sort-keys] <doc|-> <patch>\n\
   convto redact [--default-secrets|--presets] [--keys <k1,k2>] [--key-contains <s1,s2>] [--paths <p1,p2>] [--replacement <str>] [--keep-prefix <N>] [--report] [--fail-if-found] [--from <fmt>] [-t|--to <fmt>] [-o <file>] <path|->\n\
@@ -453,11 +453,13 @@ tsv) or stdin (-) using dotted keys, quoted bracket keys, array indices\n\
 OPTIONS:\n\
       --where <expr>       Filter array rows (repeatable, AND-combined; ops: ==, !=, <, <=, >, >=, ~=, ~*=, ^=, $=)\n\
       --group-by <field>   Group array rows by dotted field path (emits [{{key, count, ...}}]; defaults <expr> to $)\n\
-      --sum <field>        Kahan-compensated numeric sum per group (requires --group-by)\n\
-      --avg <field>        Kahan-compensated numeric mean per group (requires --group-by)\n\
-      --median <field>     Exact numeric median per group (requires --group-by)\n\
-      --min <field>        Exact numeric minimum per group (requires --group-by)\n\
-      --max <field>        Exact numeric maximum per group (requires --group-by)\n\
+      --sum <field>            Kahan-compensated numeric sum per group (requires --group-by)\n\
+      --avg <field>            Kahan-compensated numeric mean per group (requires --group-by)\n\
+      --stddev <field>         Sample numeric standard deviation per group (requires --group-by)\n\
+      --median <field>         Exact numeric median per group (requires --group-by)\n\
+      --min <field>            Exact numeric minimum per group (requires --group-by)\n\
+      --max <field>            Exact numeric maximum per group (requires --group-by)\n\
+      --count-distinct <field> Distinct non-null values per group (requires --group-by)\n\
       --distinct           Deduplicate array elements preserving first-seen order (alias --unique)\n\
       --distinct-by <f>    Deduplicate array rows by dotted field path keeping first seen\n\
       --select <f1,f2,...> Project selected top-level or dotted fields preserving field order (repeatable)\n\
@@ -947,9 +949,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut query_group_by_raw: Option<String> = None;
     let mut query_sum_raw: Option<String> = None;
     let mut query_avg_raw: Option<String> = None;
+    let mut query_stddev_raw: Option<String> = None;
     let mut query_median_raw: Option<String> = None;
     let mut query_min_raw: Option<String> = None;
     let mut query_max_raw: Option<String> = None;
+    let mut query_count_distinct_raw: Option<String> = None;
     let mut query_distinct = false;
     let mut query_distinct_by_raw: Option<String> = None;
     let mut schema_title: Option<String> = None;
@@ -1501,6 +1505,16 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 )?;
                 query_avg_raw = Some(v.to_string());
             }
+            "--stddev" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--stddev",
+                    "--stddev requires a numeric field path (e.g. wall_ms, latency_ms)",
+                )?;
+                query_stddev_raw = Some(v.to_string());
+            }
             "--median" => {
                 let v = take_opt_value(
                     args,
@@ -1530,6 +1544,16 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     "--max requires a numeric field path (e.g. wall_ms, score)",
                 )?;
                 query_max_raw = Some(v.to_string());
+            }
+            "--count-distinct" => {
+                let v = take_opt_value(
+                    args,
+                    &mut i,
+                    inline_val,
+                    "--count-distinct",
+                    "--count-distinct requires a field path (e.g. user.id, region)",
+                )?;
+                query_count_distinct_raw = Some(v.to_string());
             }
             "--distinct" | "--unique" => {
                 reject_bool_value(flag, inline_val)?;
@@ -2013,6 +2037,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 ),
                 None => None,
             };
+            let stddev = match query_stddev_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --stddev field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
             let median = match query_median_raw.as_deref() {
                 Some(raw) => Some(
                     parse_query_path(raw)
@@ -2034,6 +2065,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 ),
                 None => None,
             };
+            let count_distinct = match query_count_distinct_raw.as_deref() {
+                Some(raw) => Some(
+                    parse_query_path(raw)
+                        .map_err(|e| format!("invalid --count-distinct field '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
             let query_opts = QueryOptions {
                 where_clauses,
                 select,
@@ -2045,9 +2083,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 group_by,
                 sum,
                 avg,
+                stddev,
                 median,
                 min,
                 max,
+                count_distinct,
                 distinct: query_distinct,
                 distinct_by,
             };

@@ -499,9 +499,11 @@ pub struct QueryOptions {
     pub group_by: Option<QueryPath>,
     pub sum: Option<QueryPath>,
     pub avg: Option<QueryPath>,
+    pub stddev: Option<QueryPath>,
     pub median: Option<QueryPath>,
     pub min: Option<QueryPath>,
     pub max: Option<QueryPath>,
+    pub count_distinct: Option<QueryPath>,
     pub distinct: bool,
     pub distinct_by: Option<QueryPath>,
 }
@@ -518,9 +520,11 @@ impl QueryOptions {
             && self.group_by.is_none()
             && self.sum.is_none()
             && self.avg.is_none()
+            && self.stddev.is_none()
             && self.median.is_none()
             && self.min.is_none()
             && self.max.is_none()
+            && self.count_distinct.is_none()
             && !self.distinct
             && self.distinct_by.is_none()
     }
@@ -539,9 +543,11 @@ impl QueryOptions {
             for (flag, opt) in [
                 ("--sum", &self.sum),
                 ("--avg", &self.avg),
+                ("--stddev", &self.stddev),
                 ("--median", &self.median),
                 ("--min", &self.min),
                 ("--max", &self.max),
+                ("--count-distinct", &self.count_distinct),
             ] {
                 if opt.is_some() {
                     return Err(format!("'{flag}' requires '--group-by <field>'"));
@@ -1378,14 +1384,61 @@ impl KahanAcc {
     }
 }
 
+struct WelfordAcc {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl WelfordAcc {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+
+    fn add(&mut self, num: NumVal) {
+        let x = match num {
+            NumVal::Int(i) => i as f64,
+            NumVal::Float(f) => f,
+        };
+        if !x.is_finite() {
+            return;
+        }
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    /// Sample standard deviation (`n - 1` denominator; `null` when fewer than 2 numeric values).
+    fn stddev_value(&self) -> Value {
+        if self.count < 2 {
+            return Value::Null;
+        }
+        let var = (self.m2 / ((self.count - 1) as f64)).max(0.0);
+        let sd = var.sqrt();
+        if sd.is_finite() {
+            Value::Float(clean_zero(sd))
+        } else {
+            Value::Null
+        }
+    }
+}
+
 struct GroupAcc {
     key: Value,
     count: u64,
     sum: Option<KahanAcc>,
     avg: Option<KahanAcc>,
+    stddev: Option<WelfordAcc>,
     median: Option<Vec<NumVal>>,
     min: Option<Option<NumVal>>,
     max: Option<Option<NumVal>>,
+    count_distinct: Option<HashSet<GroupKey>>,
 }
 
 fn compute_median(mut vals: Vec<NumVal>) -> Value {
@@ -1460,9 +1513,11 @@ fn aggregate_groups(
                 count: 0,
                 sum: opts.sum.as_ref().map(|_| KahanAcc::new()),
                 avg: opts.avg.as_ref().map(|_| KahanAcc::new()),
+                stddev: opts.stddev.as_ref().map(|_| WelfordAcc::new()),
                 median: opts.median.as_ref().map(|_| Vec::new()),
                 min: opts.min.as_ref().map(|_| None),
                 max: opts.max.as_ref().map(|_| None),
+                count_distinct: opts.count_distinct.as_ref().map(|_| HashSet::new()),
             });
             new_idx
         };
@@ -1478,6 +1533,11 @@ fn aggregate_groups(
         if let (Some(ref path), Some(ref mut avg_acc)) = (&opts.avg, &mut acc.avg) {
             if let Some(n) = extract_field_num(item, path, coerce_strings) {
                 avg_acc.add(n);
+            }
+        }
+        if let (Some(ref path), Some(ref mut sd_acc)) = (&opts.stddev, &mut acc.stddev) {
+            if let Some(n) = extract_field_num(item, path, coerce_strings) {
+                sd_acc.add(n);
             }
         }
         if let (Some(ref path), Some(ref mut med_vals)) = (&opts.median, &mut acc.median) {
@@ -1509,12 +1569,23 @@ fn aggregate_groups(
                 }
             }
         }
+        if let (Some(ref path), Some(ref mut seen)) =
+            (&opts.count_distinct, &mut acc.count_distinct)
+        {
+            let v = extract_field_value(item, path);
+            if !matches!(v, Value::Null) {
+                let key = GroupKey::key_of(&v, coerce_strings);
+                if key != GroupKey::Null {
+                    seen.insert(key);
+                }
+            }
+        }
     }
 
     let out = groups
         .into_iter()
         .map(|g| {
-            let mut entries = Vec::with_capacity(7);
+            let mut entries = Vec::with_capacity(9);
             entries.push(("key".to_string(), g.key));
             entries.push(("count".to_string(), Value::Int(g.count as i64)));
             if let Some(sum_acc) = g.sum {
@@ -1522,6 +1593,9 @@ fn aggregate_groups(
             }
             if let Some(avg_acc) = g.avg {
                 entries.push(("avg".to_string(), avg_acc.avg_value()));
+            }
+            if let Some(sd_acc) = g.stddev {
+                entries.push(("stddev".to_string(), sd_acc.stddev_value()));
             }
             if let Some(med_vals) = g.median {
                 entries.push(("median".to_string(), compute_median(med_vals)));
@@ -1537,6 +1611,9 @@ fn aggregate_groups(
                     "max".to_string(),
                     max_slot.map(num_to_value).unwrap_or(Value::Null),
                 ));
+            }
+            if let Some(seen) = g.count_distinct {
+                entries.push(("count_distinct".to_string(), Value::Int(seen.len() as i64)));
             }
             Value::Object(entries)
         })
@@ -2686,5 +2763,61 @@ mod tests {
             from_reader,
             parse_json(r#"[{"key":"a","count":2,"avg":3.0}]"#).unwrap()
         );
+
+        // 7. --stddev (sample n-1) and --count-distinct per group, plus validation errors.
+        let stats_res = query_reader_with_options(
+            "$",
+            concat!(
+                "{\"g\":\"x\",\"v\":2,\"u\":\"alice\"}\n",
+                "{\"g\":\"x\",\"v\":4,\"u\":\"bob\"}\n",
+                "{\"g\":\"x\",\"v\":4,\"u\":\"alice\"}\n",
+                "{\"g\":\"y\",\"v\":10,\"u\":null}\n",
+                "{\"g\":\"y\",\"u\":\"carol\"}\n",
+            )
+            .as_bytes(),
+            Some(Format::Jsonl),
+            &QueryOptions {
+                group_by: Some(parse_query_path("g").unwrap()),
+                stddev: Some(parse_query_path("v").unwrap()),
+                count_distinct: Some(parse_query_path("u").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let Value::Array(groups) = stats_res else {
+            panic!("expected grouped array");
+        };
+        assert_eq!(groups.len(), 2);
+        let Value::Object(ref gx) = groups[0] else {
+            panic!("expected group object");
+        };
+        let sd_x = gx
+            .iter()
+            .find(|(k, _)| k == "stddev")
+            .and_then(|(_, v)| match v {
+                Value::Float(f) => Some(*f),
+                _ => None,
+            })
+            .unwrap();
+        assert!((sd_x - (4.0_f64 / 3.0).sqrt()).abs() < 1e-12);
+        assert!(gx.contains(&("count_distinct".to_string(), Value::Int(2))));
+        let Value::Object(ref gy) = groups[1] else {
+            panic!("expected group object");
+        };
+        assert!(gy.contains(&("stddev".to_string(), Value::Null)));
+        assert!(gy.contains(&("count_distinct".to_string(), Value::Int(1))));
+
+        for bad_agg in [
+            QueryOptions {
+                stddev: Some(parse_query_path("a").unwrap()),
+                ..Default::default()
+            },
+            QueryOptions {
+                count_distinct: Some(parse_query_path("a").unwrap()),
+                ..Default::default()
+            },
+        ] {
+            assert!(apply_query_options(sample.clone(), &bad_agg).is_err());
+        }
     }
 }

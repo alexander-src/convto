@@ -2,6 +2,12 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.15.0] - 2026-12-28
+
+### Added
+- `convto query --group-by <field>` now supports `--stddev <field>` (sample numeric standard deviation via Welford's online algorithm, emitting `null` when fewer than 2 numeric values are present) and `--count-distinct <field>` (per-group count of distinct non-null values across all 9 structured formats).
+- Updated CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), the `convto(1)` man page, `README.md`, and unit and CLI integration tests (`tests/query_distinct_and_median.rs`).
+
 ## [0.14.0] - 2026-12-23
 
 ### Added
