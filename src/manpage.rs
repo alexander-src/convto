@@ -39,7 +39,7 @@ convto \- file format converter, size\-budget shrinker, and binary file inspecto
 [\fB\-i\fR|\fB\-\-in\-place\fR|\fB\-\-write\fR|\fB\-\-check\fR|\fB\-\-diff\fR|\fB\-\-stdout\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-\-sort\-keys\fR] [\fB\-\-indent\fR \fIN\fR] [\fB\-r\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-\fR] \fIPATH\fR...
 .br
 .B convto stats
-[\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIPATH\fR...
+[\fB\-r\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-format\fR \fBtext\fR|\fBjson\fR|\fBmd\fR|\fBcsv\fR] [\fB\-o\fR|\fB\-\-out\fR \fIFILE\fR] [\fB\-\-ext\fR \fIEXTS\fR] [\fB\-\-exclude\fR \fIGLOB\fR] [\fB\-\-json\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR...
 .br
 .B convto schema
 [\fB\-\-title\fR \fITITLE\fR] [\fB\-\-strict\fR] [\fB\-\-no\-formats\fR] [\fB\-\-format\fR \fBjson\fR|\fByaml\fR|\fBtoml\fR] [\fB\-\-from\fR \fIFMT\fR] [\fB\-\-compact\fR] [\fB\-o\fR|\fB\-\-out\fR \fIFILE\fR] [\fB\-\-\fR] \fIPATH\fR|\fB\-\fR
@@ -170,12 +170,15 @@ unchanged files to preserve mtime), checks formatting as a read\-only CI gate
 with \fB\-\-check\fR, previews unified line diffs with \fB\-\-diff\fR, or
 streams a single formatted file to standard output with \fB\-\-stdout\fR.
 .TP
-.B stats \fIPATH\fR...
-Compute schema and numeric summaries across structured data files: record or
-top\-level key counts, maximum nesting depth, per\-column inferred types
-(\fBnull\fR, \fBbool\fR, \fBint\fR, \fBfloat\fR, \fBstring\fR, \fBarray\fR,
-\fBobject\fR, or \fBmixed\fR), non\-null/null/unique counts, and exact
-\fBmin\fR, \fBmax\fR, \fBmean\fR, and \fBmedian\fR for numeric columns.
+.B stats \fIPATH\fR|\fB\-\fR...
+Compute schema and numeric summaries across structured data files or standard
+input (\fB\-\fR): record or top\-level key counts, maximum nesting depth,
+per\-column inferred types (\fBnull\fR, \fBbool\fR, \fBint\fR, \fBfloat\fR,
+\fBstring\fR, \fBarray\fR, \fBobject\fR, or \fBmixed\fR),
+non\-null/null/unique counts, and exact \fBmin\fR, \fBmax\fR, \fBmean\fR,
+and \fBmedian\fR for numeric columns in \fBtext\fR, \fBjson\fR,
+\fBmd\fR/\fBmarkdown\fR, or RFC 4180 \fBcsv\fR format (with optional
+\fB\-o\fR/\fB\-\-out\fR atomic file export).
 .TP
 .B schema \fIPATH\fR|\fB\-\fR
 Infer a deterministic JSON Schema (Draft 2020\-12) from any structured data
@@ -700,6 +703,7 @@ Check canonical formatting in CI, summarize tabular stats, or infer a Draft 2020
 .EX
 convto fmt \-\-check \-r \-\-sort\-keys ./configs
 convto stats \-\-json metrics.csv events.jsonl
+cat metrics.csv | convto stats \-\-from csv \-\-format md \-o stats.md
 convto schema \-\-title Users \-\-strict users.jsonl \-o users.schema.json
 .EE
 .TP

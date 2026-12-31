@@ -52,7 +52,10 @@ use convto::shrink::{
     format_bytes, parse_size_bytes, savings_percent, shrink_file_with_reservations,
     validate_shrink_pair, ShrinkGoal, ShrinkOptions, ShrinkOutcome, ShrinkProfile, VideoPreset,
 };
-use convto::stats::{format_stats_json_line, format_stats_text, stats_file};
+use convto::stats::{
+    format_stats_csv, format_stats_json_line, format_stats_markdown, format_stats_text, stats_file,
+    FileStats, StatsOutputFormat,
+};
 use convto::validate::{
     format_validation_json, format_validation_text, parse_data_format, validate_paths_with_schema,
 };
@@ -188,6 +191,8 @@ enum CliAction {
         recursive: bool,
         ext_filter: Vec<String>,
         excludes: Vec<String>,
+        output_format: StatsOutputFormat,
+        out_path: Option<PathBuf>,
         json_output: bool,
     },
     Schema {
@@ -280,7 +285,7 @@ USAGE:\n\
   convto flatten [--delimiter <str>] [--preserve-empty] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
   convto unflatten [--delimiter <str>] [--no-arrays] [--from <fmt>] [--to|--format <fmt>] [-o <file>] <path|->\n\
   convto fmt [--check|--diff|--stdout|-i] [--compact|--indent <1-8>] [--sort-keys] [-r] <path>...\n\
-  convto stats [-r] [--from <fmt>] [--json] <path>...\n\
+  convto stats [-r] [--from <fmt>] [--format text|json|md|csv] [-o <file>] [--json] <path|->...\n\
   convto schema [--title <title>] [--strict] [--no-formats] [--format json|yaml|toml] [--compact] [-o <file>] [--from <fmt>] <path|->\n\
   convto validate [--schema <file>] [-r] [--from <fmt>] [--json] [--fail-fast] [--quiet] <path|->...\n\
   convto info [--json] <file>...\n\
@@ -691,29 +696,32 @@ EXAMPLES:\n\
         ),
         HelpTopic::Stats => println!(
             "USAGE:\n\
-  convto stats [-r|--recursive] [--from <fmt>] [--ext <exts>] [--exclude <glob>] [--json] [--] <path>...\n\
+  convto stats [OPTIONS] [--] <path|->...\n\
 \n\
 Compute schema and numeric summaries across structured data files (json,\n\
-jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv): record/row or key counts,\n\
-max nesting depth, per-column inferred types (null, bool, int, float, string,\n\
-array, object, mixed), non-null/null/unique counts, and exact min/max/mean/median\n\
-for numeric columns.\n\
+jsonl/ndjson, yaml, toml, ini, env, xml, csv, tsv) or standard input (-):\n\
+record/row or key counts, max nesting depth, per-column inferred types (null,\n\
+bool, int, float, string, array, object, mixed), non-null/null/unique counts,\n\
+and exact min/max/mean/median for numeric columns.\n\
 \n\
 OPTIONS:\n\
   -r, --recursive          Recursively inspect structured data files in directories\n\
-      --from <fmt>         Force parser format for all inputs\n\
+      --from <fmt>         Force parser format for all inputs (stdin '-' defaults to json)\n\
+      --format <fmt>       Output format: text (default), json, md, markdown, or csv\n\
+  -o, --out <file>         Atomically write stats report to <file> (default: stdout)\n\
       --ext <exts>         Filter walked files by extension (comma-separated or repeatable)\n\
       --exclude <glob>     Exclude files or dirs matching glob (*, ?, **; repeatable)\n\
-      --json               Print newline-delimited JSON stats records\n\
+      --json               Emit newline-delimited JSON records (or JSON status with -o)\n\
 \n\
 EXIT STATUS:\n\
-  0  All files summarized cleanly\n\
-  1  One or more files failed to parse or read\n\
+  0  All inputs summarized cleanly\n\
+  1  One or more inputs failed to parse or read\n\
   2  Invalid CLI options or missing input paths\n\
 \n\
 EXAMPLES:\n\
   convto stats metrics.csv events.jsonl\n\
-  convto stats --json --from json payload.txt"
+  convto stats --format csv metrics.csv -o stats.csv\n\
+  cat payload.json | convto stats --format md -"
         ),
         HelpTopic::Schema => println!(
             "USAGE:\n\
@@ -2509,11 +2517,49 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "stats" => {
             let files = positional[1..].to_vec();
             if files.is_empty() {
-                return Err("'convto stats' requires at least one file or directory".to_string());
+                return Err(
+                    "'convto stats' requires at least one file, directory, or '-' for stdin"
+                        .to_string(),
+                );
+            }
+            if used_out_dir {
+                return Err(
+                    "'convto stats' writes a single report file: use -o/--out <file> instead of --out-dir"
+                        .to_string(),
+                );
+            }
+            let stdin_count = files.iter().filter(|f| f.as_str() == "-").count();
+            if stdin_count > 1 {
+                return Err("stdin '-' may only be specified once in 'convto stats'".to_string());
+            }
+            if stdin_count > 0 && (recursive || !ext_filter.is_empty() || !excludes.is_empty()) {
+                return Err(
+                    "cannot combine stdin '-' with directory walking options in 'convto stats'"
+                        .to_string(),
+                );
             }
             let from_format = match from_format_arg.as_deref() {
                 Some(raw) => Some(parse_data_format(raw)?),
                 None => None,
+            };
+            let parsed_format = match format_arg.as_deref() {
+                Some(raw) => Some(StatsOutputFormat::parse(raw)?),
+                None => None,
+            };
+            if json_output && merge_out.is_none() {
+                if let Some(f) = parsed_format {
+                    if f != StatsOutputFormat::Json {
+                        return Err(format!(
+                            "conflicting options '--json' and '--format {}'",
+                            f.as_str()
+                        ));
+                    }
+                }
+            }
+            let output_format = match parsed_format {
+                Some(f) => f,
+                None if json_output && merge_out.is_none() => StatsOutputFormat::Json,
+                None => StatsOutputFormat::Text,
             };
             Ok(CliAction::Stats {
                 files,
@@ -2521,6 +2567,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 recursive,
                 ext_filter,
                 excludes,
+                output_format,
+                out_path: merge_out,
                 json_output,
             })
         }
@@ -2924,6 +2972,8 @@ fn main() -> ExitCode {
             recursive,
             ext_filter,
             excludes,
+            output_format,
+            out_path,
             json_output,
         } => {
             let cfg = StatsCliConfig {
@@ -2931,6 +2981,8 @@ fn main() -> ExitCode {
                 recursive,
                 ext_filter: &ext_filter,
                 excludes: &excludes,
+                output_format,
+                out_path: out_path.as_deref(),
                 json_output,
             };
             cmd_stats(&files, &cfg)
@@ -3464,6 +3516,8 @@ struct StatsCliConfig<'a> {
     recursive: bool,
     ext_filter: &'a [String],
     excludes: &'a [String],
+    output_format: StatsOutputFormat,
+    out_path: Option<&'a Path>,
     json_output: bool,
 }
 
@@ -3477,7 +3531,7 @@ fn cmd_stats(files: &[String], cfg: &StatsCliConfig<'_>) -> ExitCode {
     ) {
         Ok(v) => v,
         Err(msg) => {
-            if cfg.json_output {
+            if cfg.json_output || cfg.output_format == StatsOutputFormat::Json {
                 println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&msg));
             } else {
                 eprintln!("error: {msg}");
@@ -3487,45 +3541,102 @@ fn cmd_stats(files: &[String], cfg: &StatsCliConfig<'_>) -> ExitCode {
     };
 
     if resolved_paths.is_empty() {
-        if !cfg.json_output {
+        if cfg.out_path.is_none()
+            && !cfg.json_output
+            && cfg.output_format == StatsOutputFormat::Text
+        {
             println!("No matching structured data files found.");
         }
         return ExitCode::SUCCESS;
     }
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
     let mut had_error = false;
+    let mut stats_ok: Vec<FileStats> = Vec::with_capacity(resolved_paths.len());
+    let mut json_lines: Vec<String> = Vec::new();
+    let mut error_msgs: Vec<String> = Vec::new();
 
-    for (idx, path) in resolved_paths.iter().enumerate() {
+    for path in &resolved_paths {
         match stats_file(path, cfg.from_format) {
             Ok(st) => {
-                if cfg.json_output {
-                    let _ = writeln!(out, "{}", format_stats_json_line(&st));
-                } else {
-                    if idx > 0 {
-                        let _ = writeln!(out);
-                    }
-                    let _ = write!(out, "{}", format_stats_text(&st));
+                if cfg.output_format == StatsOutputFormat::Json {
+                    json_lines.push(format_stats_json_line(&st));
                 }
+                stats_ok.push(st);
             }
             Err(err) => {
                 had_error = true;
-                if cfg.json_output {
-                    let _ = writeln!(
-                        out,
+                if cfg.output_format == StatsOutputFormat::Json {
+                    json_lines.push(format!(
                         "{{\"status\":\"error\",\"path\":{},\"error\":{}}}",
                         json_quote(&path.display().to_string()),
                         json_quote(&err)
-                    );
+                    ));
                 } else {
-                    let _ = out.flush();
-                    eprintln!("error: {err}");
+                    error_msgs.push(err);
                 }
             }
         }
     }
-    let _ = out.flush();
+
+    let rendered = match cfg.output_format {
+        StatsOutputFormat::Text => {
+            let mut body = String::new();
+            for (idx, st) in stats_ok.iter().enumerate() {
+                if idx > 0 {
+                    body.push('\n');
+                }
+                body.push_str(&format_stats_text(st));
+            }
+            body
+        }
+        StatsOutputFormat::Json => {
+            let mut body = json_lines.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body
+        }
+        StatsOutputFormat::Markdown => format_stats_markdown(&stats_ok),
+        StatsOutputFormat::Csv => format_stats_csv(&stats_ok),
+    };
+
+    for err in &error_msgs {
+        eprintln!("error: {err}");
+    }
+
+    if let Some(dest) = cfg.out_path {
+        if let Err(err) = write_manifest_atomic(dest, &rendered) {
+            if cfg.json_output {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json_quote(&err));
+            } else {
+                eprintln!("error: {err}");
+            }
+            return ExitCode::from(1);
+        }
+        if cfg.json_output {
+            println!(
+                "{{\"status\":\"{}\",\"output\":{},\"format\":{},\"files\":{},\"bytes\":{}}}",
+                if had_error { "partial" } else { "ok" },
+                json_quote(&dest.display().to_string()),
+                json_quote(cfg.output_format.as_str()),
+                stats_ok.len(),
+                rendered.len()
+            );
+        } else {
+            println!(
+                "Wrote {} stats ({} file(s), {} bytes) to {}",
+                cfg.output_format.as_str(),
+                stats_ok.len(),
+                rendered.len(),
+                dest.display()
+            );
+        }
+    } else {
+        let stdout = io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        let _ = out.write_all(rendered.as_bytes());
+        let _ = out.flush();
+    }
 
     if had_error {
         ExitCode::from(1)
@@ -7030,9 +7141,20 @@ mod tests {
             CliAction::Stats {
                 from_format: Some(Format::Csv),
                 recursive: true,
+                output_format: StatsOutputFormat::Json,
+                out_path: None,
                 json_output: true,
                 ..
             }
+        ));
+        let s2 = parse_args(&svec(&["stats", "--format=md", "-o", "report.md", "-"])).unwrap();
+        assert!(matches!(
+            s2,
+            CliAction::Stats {
+                output_format: StatsOutputFormat::Markdown,
+                out_path: Some(ref p),
+                ..
+            } if p == Path::new("report.md")
         ));
         assert!(matches!(
             parse_args(&svec(&["stats", "--help"])).unwrap(),
@@ -7056,6 +7178,11 @@ mod tests {
             vec!["fmt", "--check=1", "a.json"],
             vec!["stats"],
             vec!["stats", "--from", "png", "a.json"],
+            vec!["stats", "--format=xml", "a.json"],
+            vec!["stats", "--json", "--format=csv", "a.json"],
+            vec!["stats", "--out-dir", "out", "a.json"],
+            vec!["stats", "-", "-"],
+            vec!["stats", "-r", "-"],
             vec!["schema"],
             vec!["schema", "a.json", "b.json"],
             vec!["schema", "--out-dir", "out", "a.json"],

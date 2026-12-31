@@ -18,7 +18,7 @@
 | `convto redact <file>` | Redact secret keys, value prefixes (`--default-secrets`), or JSON pointers with `--fail-if-found` CI exit codes. |
 | `convto flatten` / `unflatten` | Convert between nested structured data and flat delimited key-value pairs (`.env`, CSV, INI). |
 | `convto fmt <files...>` | Canonically format structured files in place or gate CI with `--check` / `--diff`. |
-| `convto stats <files...>` | Summarize record counts, nesting depth, inferred column types, and numeric `min`/`max`/`mean`/`median`. |
+| `convto stats <files\|->` | Summarize record counts, nesting depth, inferred column types, and numeric `min`/`max`/`mean`/`median` (`text\|json\|md\|csv`, `-o`/`--out`). |
 | `convto schema` / `validate` | Infer or enforce Draft 2020-12 JSON Schemas across all 9 structured data formats or stdin. |
 | `convto install` / `uninstall` | Manage right-click menus for KDE Dolphin, GNOME Nautilus, Cinnamon Nemo, and XFCE Thunar. |
 | `convto completions` / `man` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`) or the `convto(1)` manpage. |
@@ -164,9 +164,10 @@ convto fmt --sort-keys config.json settings.yaml catalog.xml
 convto fmt --check -r --exclude 'build/**' ./configs
 convto fmt --diff --indent 4 config.json
 
-# Summarize schema, types, null/unique counts, and numeric stats (min/max/mean/median)
+# Summarize schema, types, null/unique counts, and numeric stats (text, json, md, csv, or stdin '-')
 convto stats metrics.csv events.jsonl
-convto stats --json config.toml
+convto stats --format csv metrics.csv -o stats.csv
+cat payload.json | convto stats --format md -
 
 # Infer a Draft 2020-12 JSON Schema from any structured data file or stdin (-)
 convto schema --title Users --strict users.jsonl -o users.schema.json

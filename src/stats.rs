@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::batch::write_json_quoted;
@@ -697,8 +698,82 @@ fn stream_stats_delimited(
     })
 }
 
-/// Inspect a structured data file on disk and compute schema + numeric statistics.
+/// Output format for `convto stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsOutputFormat {
+    Text,
+    Json,
+    Markdown,
+    Csv,
+}
+
+impl StatsOutputFormat {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
+            other => Err(format!(
+                "invalid --format '{other}' for stats (expected text, json, md, markdown, or csv)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+            Self::Csv => "csv",
+        }
+    }
+}
+
+fn stats_from_str(path: PathBuf, fmt: Format, text: &str) -> Result<FileStats, String> {
+    let byte_len = text.len() as u64;
+    if fmt == Format::Jsonl {
+        match stream_stats_jsonl(&path, byte_len, text) {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) => {}
+            Err(e) => return Err(format!("Failed to parse {} as {fmt}: {e}", path.display())),
+        }
+    } else if matches!(fmt, Format::Csv | Format::Tsv) {
+        return stream_stats_delimited(&path, fmt, byte_len, text)
+            .map_err(|e| format!("Failed to parse {} as {fmt}: {e}", path.display()));
+    }
+    let val = parse_data(text, fmt)
+        .map_err(|e| format!("Failed to parse {} as {fmt}: {e}", path.display()))?;
+    Ok(stats_value(path, fmt, byte_len, &val))
+}
+
+/// Inspect a structured data stream (such as stdin) and compute schema + numeric statistics.
+pub fn stats_reader<R: Read>(
+    mut reader: R,
+    forced_format: Option<Format>,
+) -> Result<FileStats, String> {
+    let fmt = match forced_format {
+        Some(f) if f.family() == Family::Data => f,
+        Some(f) => {
+            return Err(format!(
+                "Unsupported format '{f}' ({}): stats supports json, jsonl, yaml, toml, ini, env, xml, csv, tsv",
+                f.family()
+            ));
+        }
+        None => Format::Json,
+    };
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|e| format!("Failed to read stdin: {e}"))?;
+    stats_from_str(PathBuf::from("-"), fmt, &text)
+}
+
+/// Inspect a structured data file on disk (or stdin when `path == "-"`) and compute schema + numeric statistics.
 pub fn stats_file(path: &Path, forced_format: Option<Format>) -> Result<FileStats, String> {
+    if path == Path::new("-") {
+        return stats_reader(std::io::stdin().lock(), forced_format);
+    }
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -738,19 +813,7 @@ pub fn stats_file(path: &Path, forced_format: Option<Format>) -> Result<FileStat
     };
     let text =
         fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    if fmt == Format::Jsonl {
-        match stream_stats_jsonl(path, meta.len(), &text) {
-            Ok(Some(st)) => return Ok(st),
-            Ok(None) => {}
-            Err(e) => return Err(format!("Failed to parse {} as {fmt}: {e}", path.display())),
-        }
-    } else if matches!(fmt, Format::Csv | Format::Tsv) {
-        return stream_stats_delimited(path, fmt, meta.len(), &text)
-            .map_err(|e| format!("Failed to parse {} as {fmt}: {e}", path.display()));
-    }
-    let val = parse_data(&text, fmt)
-        .map_err(|e| format!("Failed to parse {} as {fmt}: {e}", path.display()))?;
-    Ok(stats_value(path.to_path_buf(), fmt, meta.len(), &val))
+    stats_from_str(path.to_path_buf(), fmt, &text)
 }
 
 fn push_json_num(v: f64, out: &mut String) {
@@ -912,6 +975,202 @@ pub fn format_stats_text(stats: &FileStats) -> String {
             "  {:<name_w$}  {:<7}  {:>8}  {:>6}  {:>8}  {stat_str}",
             col.name, col.inferred_type, col.non_null, col.null_count, uniq_str
         );
+    }
+    out
+}
+
+fn md_inline_code(s: &str) -> String {
+    let mut sanitized = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '|' => sanitized.push_str("\\|"),
+            '\r' | '\n' => sanitized.push(' '),
+            c => sanitized.push(c),
+        }
+    }
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in sanitized.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if sanitized.starts_with('`') || sanitized.ends_with('`') {
+        format!("{fence} {sanitized} {fence}")
+    } else {
+        format!("{fence}{sanitized}{fence}")
+    }
+}
+
+fn write_csv_field(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+        out.push_str(s);
+        return;
+    }
+    out.push('"');
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+}
+
+fn push_csv_num(v: f64, out: &mut String) {
+    if !v.is_finite() {
+        return;
+    }
+    let clean = if v == 0.0 { 0.0 } else { v };
+    let _ = write!(out, "{clean}");
+}
+
+/// Render one or more `FileStats` records as GitHub-flavored Markdown tables.
+pub fn format_stats_markdown(stats_list: &[FileStats]) -> String {
+    let mut out = String::new();
+    for (idx, st) in stats_list.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let path_str = st.path.display().to_string();
+        let _ = writeln!(out, "### {}\n", md_inline_code(&path_str));
+        let rec_str = st
+            .record_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "n/a".to_string());
+        let key_str = st
+            .key_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "n/a".to_string());
+        let _ = writeln!(
+            out,
+            "- Format: `{}`, size: {} ({} B), root: `{}`, records: `{}`, keys: `{}`, max depth: `{}`",
+            st.format.ext(),
+            format_bytes(st.bytes),
+            st.bytes,
+            st.root_kind,
+            rec_str,
+            key_str,
+            st.max_depth
+        );
+        if st.columns.is_empty() {
+            continue;
+        }
+        let col_heading = if st.root_kind == "array" {
+            "Column"
+        } else {
+            "Field"
+        };
+        let _ = writeln!(
+            out,
+            "\n| {col_heading} | Type | Non-null | Null | Unique | Min | Max | Mean | Median |"
+        );
+        let _ = writeln!(
+            out,
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+        for col in &st.columns {
+            let uniq = if col.unique_capped {
+                format!("{}+", col.unique_count)
+            } else {
+                col.unique_count.to_string()
+            };
+            let (min_s, max_s, mean_s, med_s) = match col.numeric {
+                Some(num) => (
+                    fmt_human_num(num.min),
+                    fmt_human_num(num.max),
+                    fmt_human_num(num.mean),
+                    fmt_human_num(num.median),
+                ),
+                None => (
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                ),
+            };
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} |",
+                md_inline_code(&col.name),
+                col.inferred_type,
+                col.non_null,
+                col.null_count,
+                uniq,
+                min_s,
+                max_s,
+                mean_s,
+                med_s
+            );
+        }
+    }
+    out
+}
+
+/// Render one or more `FileStats` records as strict RFC 4180 CSV.
+pub fn format_stats_csv(stats_list: &[FileStats]) -> String {
+    let mut out = String::with_capacity(256 + stats_list.len() * 256);
+    out.push_str(
+        "path,format,bytes,root_kind,record_count,key_count,max_depth,column,type,non_null,null_count,unique_count,unique_capped,min,max,mean,median\n",
+    );
+    for st in stats_list {
+        let path_str = st.path.display().to_string();
+        let rec_str = st.record_count.map(|n| n.to_string()).unwrap_or_default();
+        let key_str = st.key_count.map(|n| n.to_string()).unwrap_or_default();
+        if st.columns.is_empty() {
+            write_csv_field(&mut out, &path_str);
+            let _ = writeln!(
+                out,
+                ",{},{},{},{},{},{},,,,,,,,,,",
+                st.format.ext(),
+                st.bytes,
+                st.root_kind,
+                rec_str,
+                key_str,
+                st.max_depth
+            );
+            continue;
+        }
+        for col in &st.columns {
+            write_csv_field(&mut out, &path_str);
+            let _ = write!(
+                out,
+                ",{},{},{},{},{},{},",
+                st.format.ext(),
+                st.bytes,
+                st.root_kind,
+                rec_str,
+                key_str,
+                st.max_depth
+            );
+            write_csv_field(&mut out, &col.name);
+            let _ = write!(
+                out,
+                ",{},{},{},{},{},",
+                col.inferred_type,
+                col.non_null,
+                col.null_count,
+                col.unique_count,
+                col.unique_capped
+            );
+            if let Some(num) = col.numeric {
+                push_csv_num(num.min, &mut out);
+                out.push(',');
+                push_csv_num(num.max, &mut out);
+                out.push(',');
+                push_csv_num(num.mean, &mut out);
+                out.push(',');
+                push_csv_num(num.median, &mut out);
+            } else {
+                out.push_str(",,,");
+            }
+            out.push('\n');
+        }
     }
     out
 }
@@ -1089,5 +1348,56 @@ mod tests {
             format_stats_json_line(&streamed_c),
             format_stats_json_line(&ast_c)
         );
+    }
+
+    #[test]
+    fn stats_reader_markdown_and_csv_handle_stdin_escaping_and_nonfinite_safety() {
+        let input = b"[{\"a|b, \\\"c\\\"\":1,\"ms\":10},{\"a|b, \\\"c\\\"\":2,\"ms\":20.5}]";
+        let st = stats_reader(&input[..], Some(Format::Json)).unwrap();
+        assert_eq!(st.path, PathBuf::from("-"));
+        assert_eq!(st.format, Format::Json);
+        assert_eq!(st.record_count, Some(2));
+
+        let md = format_stats_markdown(std::slice::from_ref(&st));
+        assert!(md.contains("### `-`"));
+        assert!(md.contains("| `a\\|b, \"c\"` |"));
+        assert!(md.contains("| `ms` | `float` | 2 | 0 | 2 | 10 | 20.5 | 15.25 | 15.25 |"));
+
+        let csv = format_stats_csv(std::slice::from_ref(&st));
+        assert!(csv.starts_with("path,format,bytes,root_kind,"));
+        assert!(csv.contains("-,json,"));
+        assert!(csv.contains("\"a|b, \"\"c\"\"\",int,2,0,2,false,1,2,1.5,1.5"));
+        assert!(csv.contains(",ms,float,2,0,2,false,10,20.5,15.25,15.25"));
+
+        // Escapes column commas/quotes and strips NaN/Infinity without emitting "NaN"
+        let hostile = FileStats {
+            path: PathBuf::from("dir,1/bad.json"),
+            format: Format::Json,
+            bytes: 12,
+            root_kind: "array",
+            record_count: Some(0),
+            key_count: Some(1),
+            max_depth: 1,
+            columns: vec![ColumnStats {
+                name: "x, \"y\"".to_string(),
+                inferred_type: "float",
+                non_null: 1,
+                null_count: 0,
+                unique_count: 1,
+                unique_capped: false,
+                numeric: Some(NumericSummary {
+                    min: f64::NAN,
+                    max: f64::INFINITY,
+                    mean: 1.5,
+                    median: -0.0,
+                }),
+            }],
+        };
+        let hostile_csv = format_stats_csv(&[hostile]);
+        assert!(hostile_csv.contains(
+            "\"dir,1/bad.json\",json,12,array,0,1,1,\"x, \"\"y\"\"\",float,1,0,1,false,,,1.5,0\n"
+        ));
+        assert!(!hostile_csv.contains("NaN"));
+        assert!(!hostile_csv.contains("inf"));
     }
 }

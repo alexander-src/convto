@@ -2,6 +2,12 @@
 
 All notable changes to `convto` are documented in this file.
 
+## [0.16.0] - 2026-12-31
+
+### Added
+- `convto stats` now supports reading structured data from standard input (`-` with `--from <fmt>`, defaulting to `json` via `stats_reader()`), `--format <text|json|md|markdown|csv>` (`StatsOutputFormat`, `format_stats_markdown()`, and RFC 4180 `format_stats_csv()` with non-finite float safety), and atomic `-o`/`--out <FILE>` report writes.
+- Updated CLI help, shell completions, `convto(1)` man page, `README.md`, and unit and CLI integration tests (`tests/stats_formats_and_stdin.rs`).
+
 ## [0.15.0] - 2026-12-28
 
 ### Added

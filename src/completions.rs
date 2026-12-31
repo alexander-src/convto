@@ -36,7 +36,8 @@ const SHELLS: &str = "bash zsh fish powershell";
 const PROFILES: &str = "discord discord-nitro email web thumbnail";
 const PRESETS: &str = "fast medium slow discord discord-nitro email web thumbnail";
 const INDENTS: &str = "1 2 3 4 6 8";
-const OUTPUT_FORMATS: &str = "text json patch merge-patch yaml toml jsonl csv tsv ini env xml raw";
+const OUTPUT_FORMATS: &str =
+    "text json md markdown patch merge-patch yaml toml jsonl csv tsv ini env xml raw";
 const DATA_FORMATS: &str = "json jsonl ndjson yaml yml toml ini env dotenv xml csv tsv";
 const ARRAY_STRATEGIES: &str = "replace append unique";
 const ALL_FORMATS: &str = "png jpg webp avif heic jxl gif bmp tiff ico svg tga psd qoi ppm mp3 wav flac ogg opus m4a aac wma aiff mka mp4 mkv webm mov avi flv wmv mpg 3gp pdf txt md html docx odt epub rtf json jsonl ndjson yaml toml ini env dotenv xml csv tsv zip tar tar.gz tar.zst tar.xz tar.bz2 7z rar";
@@ -260,7 +261,7 @@ _convto() {{
         '--sort-keys[Recursively sort object keys and derived CSV/TSV headers]' \
         '(--compact --indent)--indent[Indentation spaces for JSON/YAML (1-8)]:spaces:(1 2 3 4 6 8)' \
         '--raw[Print unquoted scalar output for query]' \
-        '--format[Output format for diff, query, schema, flatten, or unflatten]:format:(text json yaml toml jsonl csv tsv ini env xml raw)' \
+        '--format[Output format for diff, query, schema, stats, flatten, or unflatten]:format:(text json md markdown yaml toml jsonl csv tsv ini env xml raw)' \
         '--from[Force structured data parser format for query, flatten, unflatten, validate, merge, fmt, stats, or schema]:format:({DATA_FORMATS})' \
         '--schema[Validate against a Draft 2020-12 JSON Schema file]:schema:_files' \
         '--array-strategy[How to merge arrays in merge]:strategy:({ARRAY_STRATEGIES})' \
